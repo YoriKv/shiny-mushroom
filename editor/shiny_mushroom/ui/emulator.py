@@ -78,15 +78,25 @@ class SupervisorHost(QObject):
         still running would block on the lock that call is holding, and the
         wait is the bounded version of the same thing.
 
-        **The worker is closed even when the bound ran out.** A wait that
-        expired means a call is not coming back, and the choice is then between
-        a pipe shut under it and a worker process that outlives the editor
-        which started it. The second is worse: it holds a core, a window handle
-        and a sound device, and nothing is left that would ever close it.
+        **A wait that runs out is answered by killing the worker**, not by
+        waiting again. The call is not coming back on its own, and the lock it
+        holds would otherwise hold this thread -- the UI's -- for the whole of
+        the supervisor's own deadline. :meth:`EmulatorSupervisor.abort` takes
+        no lock: it kills the process, which ends the blocked read with an end
+        of file, and the call raises and lets go. The alternative, a worker
+        that outlives the editor which started it, is worse still: it holds a
+        core, a window handle and a sound device, and nothing is left that
+        would ever close it.
         """
         if self._thread.isRunning():
             self._thread.quit()
-            self._thread.wait(SHUTDOWN_TIMEOUT_MS)
+            if not self._thread.wait(SHUTDOWN_TIMEOUT_MS):
+                _log.warning(
+                    "the %s thread did not finish its call; stopping the worker",
+                    self._thread.objectName(),
+                )
+                self._supervisor.abort()
+                self._thread.wait(SHUTDOWN_TIMEOUT_MS)
         self._supervisor.close()
 
 
@@ -140,7 +150,7 @@ class LevelLoader(SupervisorHost):
         target_id: str | None = None,
         role_addresses: Mapping[str, int] | None = None,
         features: Iterable[str] = (),
-        art_cache: Path | None = None,
+        cache: Path | None = None,
         role_counts: Mapping[str, int] | None = None,
     ) -> None:
         # The application's cache directory unless a caller says otherwise. This
@@ -154,7 +164,7 @@ class LevelLoader(SupervisorHost):
                 target_id=target_id,
                 role_addresses=role_addresses,
                 features=features,
-                art_cache=cache_root() if art_cache is None else art_cache,
+                cache=cache_root() if cache is None else cache,
                 role_counts=role_counts,
             ),
             "shiny-mushroom-emu",

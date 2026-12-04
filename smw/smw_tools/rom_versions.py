@@ -5,8 +5,8 @@ that alters any of them has changed the ROM, and is wrong unless it was meant
 to. ``smw check`` compares against these and nothing else -- they are the truth,
 not the build log (see check.py).
 
-U's CRC32/SHA-1 are the No-Intro entry for "Super Mario World (USA)", so a
-passing U build is independently verifiable against any clean cart dump.
+Every CRC32/SHA-1 here is the No-Intro entry for that release, so a passing
+build of any of the five is independently verifiable against a clean cart dump.
 """
 
 from __future__ import annotations

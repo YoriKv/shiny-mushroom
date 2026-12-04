@@ -28,10 +28,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QWidget
 
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.overworld import (
-    MapShape,
-    world_checks,
-)
+from shiny_mushroom.overworld_checks import world_checks
 from shiny_mushroom.overworld_fields import (
     DESTROY_ROW_DELETE,
     EVENT_ROW_DELETE,
@@ -40,8 +37,6 @@ from shiny_mushroom.overworld_fields import (
     SILENT_ROW_DELETE,
     SWAP_ROW_DELETE,
     WARP_ROW_DELETE,
-    ExitEntry,
-    WarpEntry,
     all_event_placement_rows,
     all_event_row_fields,
     all_silent_row_fields,
@@ -65,12 +60,16 @@ from shiny_mushroom.overworld_fields import (
     warp_trigger_fields,
     warp_trigger_rows,
 )
+from shiny_mushroom.overworld_regions import MapShape
 from shiny_mushroom.ui.dialogs import inform, warn
+from shiny_mushroom.ui.overworld_mode import Kind
 from shiny_mushroom.ui.table_editor import TableEditorDialog
+from shiny_mushroom.words import counted
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from shiny_mushroom.overworld import WorldMap
     from shiny_mushroom.ui.overworld_mode import OverworldMode, Refusal
 
 #: The footer actions of the tables whose rows add -- dialog-level keys, not
@@ -104,6 +103,11 @@ class _Table:
     #: toolbar's focus -- the two views carry different columns, so a focus
     #: change crossing the line re-shows the rows rather than refreshing them.
     follows_focus: bool = False
+    #: The column whose commit is a row **deletion**, for a table whose rows
+    #: delete -- a delete renumbers the rows the records were built over, so
+    #: the mode commits it itself (:meth:`delete_row`) and keeps a canvas
+    #: selection honest; every other column takes the generic field path.
+    delete_key: str | None = None
 
     def __init__(self, tables: WorldTables) -> None:
         self._tables = tables
@@ -139,14 +143,29 @@ class _Table:
         -- meaningful where :attr:`follows_focus`."""
         return self._world.focus_event is None
 
+    def delete_row(self, record: object) -> None:
+        """Take ``record``'s row out of the table, through the mode -- for a
+        table with a :attr:`delete_key`."""
+        raise NotImplementedError
+
     def commit(self, row: int, key: str, value: int) -> None:
-        """Apply a committed cell through the mode."""
+        """Apply a committed cell through the mode: the delete column as the
+        row's deletion, everything else as a field edit."""
         if not self._world.ready:
             return
         records = self.records()
         if not 0 <= row < len(records):
             return
-        self._world.commit_table_field(records[row], self.fields(), key, value)
+        if key == self.delete_key:
+            self.delete_row(records[row])
+            return
+        self._world.commit_table_field(
+            records[row],
+            self.fields(),
+            key,
+            value,
+            label=f"Edit {self.title.removeprefix('Overworld ')}",
+        )
 
     def wire(self, dialog: TableEditorDialog) -> None:
         """Connect whatever this table offers beyond editing a cell."""
@@ -208,39 +227,37 @@ class _Table:
             self.dialog.set_heading(heading)
 
 
-class _WarpTable(_Table):
-    title = "Overworld Warp Triggers"
-    note = (
-        "Where each star and pipe warp triggers. The map column is the game's "
-        "own byte: overlapping submap viewports mean it cannot be read off "
-        "the cell. The search walks the tables from the last entry down, so "
-        "entries add and delete. Clicking a row's index selects its trigger "
-        "cell on the map."
-    )
+class _TransferRows(_Table):
+    """One transfer table's rows -- the warps' or the path exits' -- keyed by
+    entry: a row is an entry, and clicking a row's index shows its trigger
+    cell on the map. The two tables differ in what the mode is asked to do
+    with them, and in nothing this dialog does."""
+
+    kind: Kind
+    add_key: str
+    rows: Callable[[WorldMap], list]
+    columns: Callable[[object], list]
     selectable = True
-    actions = ((WARP_ROW_ADD, "Add entry"),)
 
     def records(self) -> list:
-        return warp_trigger_rows(self._world.document)
+        return self.rows(self._world.document)
 
     def fields(self):  # noqa: ANN201 - a fields mapping
-        return warp_trigger_fields
+        return self.columns
+
+    def offered(self) -> bool:
+        return bool(self._world.document.exits) if self.kind is Kind.EXITS else True
 
     def heading(self) -> str | None:
-        entries = self._world.document.shape.warps
-        return f"{entries} warp{'' if entries == 1 else 's'}, the last tried first"
+        table = self._world.transfer_table(self.kind)
+        entries = table.entries(self._world.document)
+        return f"{counted(entries, table.noun)}, the last tried first"
 
-    def commit(self, row: int, key: str, value: int) -> None:
-        """Keyed by row rather than by record: a row is an entry. The delete
-        column renumbers the entries after it, so the mode commits it itself
-        and keeps a canvas selection and the Warps/Exits tab honest."""
-        if not self._world.ready:
-            return
-        if key == WARP_ROW_DELETE:
-            self._world.delete_warp_row(row)
-            return
-        record = WarpEntry(self._world.document, row)
-        self._world.commit_table_field(record, warp_trigger_fields, key, value)
+    def delete_row(self, record: object) -> None:
+        """The delete column renumbers the entries after it, so the mode
+        commits it itself and keeps a canvas selection and the Warps/Exits
+        tab honest."""
+        self._world.delete_transfer_row(self.kind, record.entry)  # type: ignore[attr-defined]
 
     def wire(self, dialog: TableEditorDialog) -> None:
         dialog.selected.connect(self._selected)
@@ -248,8 +265,8 @@ class _WarpTable(_Table):
 
     def _acted(self, key: str) -> None:
         """The footer: append a copy of the last entry."""
-        if key == WARP_ROW_ADD and self._world.ready:
-            self._refused(self._world.add_warp_row())
+        if key == self.add_key and self._world.ready:
+            self._refused(self._world.add_transfer_row(self.kind))
 
     def _selected(self, row: object) -> None:
         """A selected row shows its trigger on the map: the cell wears the
@@ -259,10 +276,27 @@ class _WarpTable(_Table):
         if row is None or not self._world.ready:
             return
         assert isinstance(row, int)
-        self._world.show_warp_trigger(row)
+        self._world.show_transfer_trigger(self.kind, row)
 
 
-class _ExitTable(_Table):
+class _WarpTable(_TransferRows):
+    title = "Overworld Warp Triggers"
+    note = (
+        "Where each star and pipe warp triggers. The map column is the game's "
+        "own byte: overlapping submap viewports mean it cannot be read off "
+        "the cell. The search walks the tables from the last entry down, so "
+        "entries add and delete. Clicking a row's index selects its trigger "
+        "cell on the map."
+    )
+    kind = Kind.WARPS
+    actions = ((WARP_ROW_ADD, "Add entry"),)
+    add_key = WARP_ROW_ADD
+    delete_key = WARP_ROW_DELETE
+    rows = staticmethod(warp_trigger_rows)
+    columns = staticmethod(warp_trigger_fields)
+
+
+class _ExitTable(_TransferRows):
     title = "Overworld Path Exits"
     note = (
         "Where each path exit triggers -- the cell a walking player is "
@@ -273,47 +307,12 @@ class _ExitTable(_Table):
         "last entry down, so entries add and delete. Clicking a row's index "
         "selects its trigger cell on the map."
     )
-    selectable = True
+    kind = Kind.EXITS
     actions = ((EXIT_ROW_ADD, "Add entry"),)
-
-    def offered(self) -> bool:
-        return bool(self._world.document.exits)
-
-    def records(self) -> list:
-        return exit_trigger_rows(self._world.document)
-
-    def fields(self):  # noqa: ANN201 - a fields mapping
-        return exit_trigger_fields
-
-    def heading(self) -> str | None:
-        entries = self._world.document.shape.exits
-        return f"{entries} path exit{'' if entries == 1 else 's'}, the last tried first"
-
-    def commit(self, row: int, key: str, value: int) -> None:
-        """Keyed by row, as the warp table is, and the delete the mode's."""
-        if not self._world.ready:
-            return
-        if key == EXIT_ROW_DELETE:
-            self._world.delete_exit_row(row)
-            return
-        record = ExitEntry(self._world.document, row)
-        self._world.commit_table_field(record, exit_trigger_fields, key, value)
-
-    def wire(self, dialog: TableEditorDialog) -> None:
-        dialog.selected.connect(self._selected)
-        dialog.acted.connect(self._acted)
-
-    def _selected(self, row: object) -> None:
-        """A selected row shows its trigger cell on the map, on
-        :class:`_WarpTable`'s terms."""
-        if row is None or not self._world.ready:
-            return
-        assert isinstance(row, int)
-        self._world.show_exit_trigger(row)
-
-    def _acted(self, key: str) -> None:
-        if key == EXIT_ROW_ADD and self._world.ready:
-            self._refused(self._world.add_exit_row())
+    add_key = EXIT_ROW_ADD
+    delete_key = EXIT_ROW_DELETE
+    rows = staticmethod(exit_trigger_rows)
+    columns = staticmethod(exit_trigger_fields)
 
 
 class _LevelTable(_Table):
@@ -352,6 +351,7 @@ class _EventTable(_Table):
     reorderable = True
     selectable = True
     follows_focus = True
+    delete_key = EVENT_ROW_DELETE
 
     def offered(self) -> bool:
         return bool(self._world.document.events)
@@ -374,7 +374,7 @@ class _EventTable(_Table):
     def heading(self) -> str:
         if not self._world.document.events:
             return "This map carries no event placements."
-        meter = self._world.stamp_meter()
+        meter = self._world.placement_meter()
         event = self._world.focus_event
         if event is None:
             return (
@@ -382,7 +382,7 @@ class _EventTable(_Table):
                 f"to work on its rows alone."
             )
         rows = len(self._world.document.events[event])
-        return f"Event {hexnum(event)} -- {rows} row{'' if rows == 1 else 's'}; {meter}"
+        return f"Event {hexnum(event)} -- {counted(rows, 'row')}; {meter}"
 
     def wire(self, dialog: TableEditorDialog) -> None:
         dialog.acted.connect(self._acted)
@@ -424,25 +424,24 @@ class _EventTable(_Table):
         if 0 <= row < len(records):
             self._world.preview_event_step(records[row].entry)
 
+    def delete_row(self, record: object) -> None:
+        """The record carries its own event, so both views delete the same
+        way."""
+        self._world.delete_event_row(record.event, record.entry)  # type: ignore[attr-defined]
+
     def commit(self, row: int, key: str, value: int) -> None:
-        """The delete column renumbers the rows the records were built over,
-        and the Event column moves one to another event's end, so the mode
-        commits both itself and keeps the canvas selection honest;
-        everything else takes the generic field path. The record carries its
-        own event, so both views dispatch the same way."""
+        """The Event column moves a row to another event's end, so the mode
+        commits it itself and keeps the canvas selection honest -- as it does
+        the delete column; everything else takes the generic field path."""
+        if key != EVENT_ROW_EVENT:
+            super().commit(row, key, value)
+            return
         if not self._world.ready:
             return
         records = self.records()
-        if not 0 <= row < len(records):
-            return
-        record = records[row]
-        if key == EVENT_ROW_DELETE:
-            self._world.delete_event_row(record.event, record.entry)
-            return
-        if key == EVENT_ROW_EVENT:
+        if 0 <= row < len(records):
+            record = records[row]
             self._world.rehome_event_row(record.event, record.entry, value)
-            return
-        self._world.commit_table_field(record, self.fields(), key, value)
 
     def _reordered(self, row: int, to: int) -> None:
         """A row handle dragged to a new place: reveal order is the table's row
@@ -486,6 +485,7 @@ class _SilentTable(_Table):
     )
     actions = ((SILENT_ROW_ADD, "Add slot"),)
     follows_focus = True
+    delete_key = SILENT_ROW_DELETE
 
     def offered(self) -> bool:
         return bool(self._world.document.silent)
@@ -498,22 +498,11 @@ class _SilentTable(_Table):
         if key == SILENT_ROW_ADD and self._world.ready:
             self._refused(self._world.add_silent_row())
 
-    def commit(self, row: int, key: str, value: int) -> None:
-        """The delete column renumbers the slots the records were built over,
-        so the mode commits it itself and keeps a canvas selection honest;
-        everything else takes the generic field path."""
-        if not self._world.ready:
-            return
-        records = self.records()
-        if not 0 <= row < len(records):
-            return
-        if key == SILENT_ROW_DELETE:
-            self._world.delete_silent_row(records[row].slot)
-            return
-        self._world.commit_table_field(records[row], self.fields(), key, value)
+    def delete_row(self, record: object) -> None:
+        self._world.delete_silent_row(record.slot)  # type: ignore[attr-defined]
 
     def records(self) -> list:
-        """The focused event's slots, or all $2C."""
+        """The focused event's slots, or every slot of the block."""
         if not self._world.document.silent:
             return []
         return silent_rows(self._world.document, self._world.focus_event)
@@ -535,7 +524,7 @@ class _SilentTable(_Table):
             )
         count = len(self.records())
         return (
-            f"Event {hexnum(event)} -- {count} silent slot{'' if count == 1 else 's'} "
+            f"Event {hexnum(event)} -- {counted(count, 'silent slot')} "
             f"of the block's {slots}"
         )
 
@@ -554,6 +543,7 @@ class _DestroyTable(_Table):
     )
     selectable = True
     actions = ((DESTROY_ROW_ADD, "Add slot"),)
+    delete_key = DESTROY_ROW_DELETE
 
     def offered(self) -> bool:
         return bool(self._world.document.destroy)
@@ -570,21 +560,11 @@ class _DestroyTable(_Table):
         if not self._world.document.destroy:
             return "This map carries no destroyed-tiles block."
         slots = self._world.document.shape.destroy
-        return f"{slots} slot{'' if slots == 1 else 's'}, the last tried first"
+        return f"{counted(slots, 'slot')}, the last tried first"
 
-    def commit(self, row: int, key: str, value: int) -> None:
-        """The delete column renumbers the slots after it, so the mode commits
-        it itself -- and refuses it where this cartridge's scan does not
-        follow the rows."""
-        if not self._world.ready:
-            return
-        records = self.records()
-        if not 0 <= row < len(records):
-            return
-        if key == DESTROY_ROW_DELETE:
-            self._refused(self._world.delete_destroy_row(records[row].slot))
-            return
-        self._world.commit_table_field(records[row], self.fields(), key, value)
+    def delete_row(self, record: object) -> None:
+        """Refused where this cartridge's scan does not follow the rows."""
+        self._refused(self._world.delete_destroy_row(record.slot))  # type: ignore[attr-defined]
 
     def wire(self, dialog: TableEditorDialog) -> None:
         dialog.selected.connect(self._selected)
@@ -690,6 +670,7 @@ class _SwapsTable(_Table):
         "two cells is the routine's, not the table's."
     )
     actions = ((SWAP_ROW_ADD, "Add pair"),)
+    delete_key = SWAP_ROW_DELETE
 
     def offered(self) -> bool:
         return bool(self._world.document.subs)
@@ -706,7 +687,7 @@ class _SwapsTable(_Table):
         if not self._world.document.subs:
             return "This map carries no substitution tables."
         pairs = self._world.document.shape.swaps
-        return f"{pairs} pair{'' if pairs == 1 else 's'}, the last tried first"
+        return f"{counted(pairs, 'pair')}, the last tried first"
 
     def wire(self, dialog: TableEditorDialog) -> None:
         dialog.acted.connect(self._acted)
@@ -716,19 +697,8 @@ class _SwapsTable(_Table):
         if key == SWAP_ROW_ADD and self._world.ready:
             self._refused(self._world.add_swap_row())
 
-    def commit(self, row: int, key: str, value: int) -> None:
-        """The delete column renumbers the pairs the records were built over,
-        so the mode commits it itself; everything else takes the generic
-        field path."""
-        if not self._world.ready:
-            return
-        records = self.records()
-        if not 0 <= row < len(records):
-            return
-        if key == SWAP_ROW_DELETE:
-            self._world.delete_swap_row(records[row].pair)
-            return
-        self._world.commit_table_field(records[row], self.fields(), key, value)
+    def delete_row(self, record: object) -> None:
+        self._world.delete_swap_row(record.pair)  # type: ignore[attr-defined]
 
 
 class WorldTables:
@@ -812,7 +782,7 @@ class WorldTables:
             return
         inform(
             self.parent,
-            f"{len(found)} finding{'' if len(found) == 1 else 's'}:",
+            f"{counted(len(found), 'finding')}:",
             title="World Map Checks",
             detail="\n".join(found),
         )

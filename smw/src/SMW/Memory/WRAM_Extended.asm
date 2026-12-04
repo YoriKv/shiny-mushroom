@@ -66,7 +66,54 @@ endif
 ; level, it may be used to hold additional data for the level's AN2 GFX
 ; file.
 !RAM_SMW_Blocks_Layer2TilesHi #= !RAM_SMW_Blocks_Layer2TilesLo+$0400
-;Empty $7EC100-$7EC67F
+;Empty $7EC100-$7EC65D
+; A word: the bytes from a background's left half to its right half in the
+; two tilemap buffers above -- $01B0 for the stock background's twenty-seven
+; rows, $0200 for a paged background's thirty-two -- and so also how far
+; down a half runs. Only a cartridge assembled with !Define_SMW_CustomTiles
+; writes it, at every level load's Layer 2 decision, and the background's
+; column builder and a compact level's background copy read it in the same
+; load (Config/CustomTiles.asm). Empty in the stock game.
+!RAM_SMW_CustomTiles_BackgroundHalf #= $7EC65E
+; Which file each of the four Layer 3 graphics slots holds, LG1-LG4, a word
+; each, then the same four words complemented. Only a cartridge assembled
+; with !Define_SMW_LevelGraphics writes them: every load that clears Layer 3
+; squares the slots with what it wants -- a level's own files, or GFX28-
+; GFX2B -- and rewrites a slot's pair when it uploads one
+; (Config/LevelGraphics.asm). Nothing clears this RAM, so a slot whose two
+; words are not each other's complement is one to upload rather than
+; believe.
+!RAM_SMW_LevelGraphics_Layer3Files #= $7EC660
+!RAM_SMW_LevelGraphics_Layer3FilesCheck #= !RAM_SMW_LevelGraphics_Layer3Files+$08
+; The high parts of the graphics files the uploader is handling, beside the
+; low bytes the stock game keeps, for a cartridge assembled with
+; !Define_SMW_LevelGraphics, where a level may name a file numbered past
+; $FF in a slot (Config/LevelGraphics.asm). Never cleared: the stubs write
+; every byte of a half before anything reads it, and the animated tiles'
+; record is a word and its complement for that reason. Four bytes, one per
+; entry of $04-$07, the four files the upload loop is about to load: zero
+; for a tileset's file, the level's own word's high part otherwise.
+!RAM_SMW_LevelGraphics_SlotFilesHi #= $7EC670
+; Four bytes each, one per entry of the upload cache
+; (!RAM_SMW_Misc_CurrentlyLoadedSpriteGraphicsFiles and
+; !RAM_SMW_Misc_CurrentlyLoadedLayerGraphicsFiles), in the same order and
+; four bytes apart as those are: the high part of the file each slot holds.
+; A layer slot marked as holding no file holds $FFF, $0F here and $FF there.
+!RAM_SMW_LevelGraphics_LoadedSpriteFilesHi #= $7EC674
+!RAM_SMW_LevelGraphics_LoadedLayerFilesHi #= !RAM_SMW_LevelGraphics_LoadedSpriteFilesHi+$04
+; Which graphics file is expanded into the animated tiles, a word, and the
+; same word complemented. Only a cartridge assembled with
+; !Define_SMW_LevelGraphics writes them: the boot's hook plants $0033 as
+; soon as GFX33 is expanded, and the stub that gives a level the animated
+; tiles its row asks for rewrites them after reloading, which costs two
+; decompressions and so is done only when this record disagrees with what
+; the level wants. The complement is what makes the record answer for
+; itself, since nothing clears this RAM -- a cartridge that has just
+; powered on holds whatever it holds here until the boot reaches the hook,
+; and two words that are not each other's complement are a record to
+; reload rather than believe.
+!RAM_SMW_LevelGraphics_AnimatedFile #= $7EC67C
+!RAM_SMW_LevelGraphics_AnimatedFileCheck #= !RAM_SMW_LevelGraphics_AnimatedFile+$02
 ; Tilemap of Mode 7 bosses (Ludwig, Roy, Morton and Bowser).
 !RAM_SMW_Misc_Mode7BossTilemap #= $7EC680
 ;Empty $7EC6E0-$7EC7FF
@@ -163,7 +210,60 @@ if defined("Define_SMW_WigglerSegmentTableLocation") == 0
 !Define_SMW_WigglerSegmentTableLocation #= $7F9A7B
 endif
 !RAM_SMW_NorSpr086_Wiggler_SegmentPosTable #= !Define_SMW_WigglerSegmentTableLocation
-;Empty $7F9C7B-$7F9C7FF
+;Empty $7F9C7B-$7F9CFF
+; A compact level's state, for a cartridge assembled with
+; !Define_SMW_LevelGraphics (Config/LevelGraphics.asm): a level whose row
+; names a BG2 or BG3 file keeps Layer 1's tilemap at $3000 and Layer 2's
+; at $3800, each 64x32, and streams them from here. Read by the frame code,
+; which SA-1 Pack runs on the SA-1, and by the NMI, so on the SA-1 base it
+; is in BW-RAM, in the free run the pack leaves behind the widened sprite
+; flags. Never cleared by the boot: the decision is a word and its
+; complement, and every load that clears Layer 3 writes both zero.
+if defined("Define_SMW_SA1")
+!Define_SMW_LevelGraphics_CompactLocation #= $419000
+endif
+if defined("Define_SMW_LevelGraphics_CompactLocation") == 0
+!Define_SMW_LevelGraphics_CompactLocation #= $7F9D00
+endif
+; Word: nonzero while a compact level is up -- its level mode's two layer
+; kinds, Layer 1's in the low nibble and Layer 2's in the next -- and the
+; same word complemented beside it.
+!RAM_SMW_LevelGraphics_Compact #= !Define_SMW_LevelGraphics_CompactLocation
+!RAM_SMW_LevelGraphics_CompactCheck #= !RAM_SMW_LevelGraphics_Compact+$02
+; Two words each, Layer 1's then Layer 2's: the layer's kind (1 drawn from
+; horizontal-level objects, 2 from vertical-level objects, 3 the
+; background, 0 not drawn); the block column and the block row the tilemap
+; holds the window around; which uploads are owed (bit 0 a column, bit 1 a
+; row); the two uploads' VRAM word addresses; the palette bits every tile
+; of the layer is drawn with.
+!RAM_SMW_LevelGraphics_CompactKinds #= !RAM_SMW_LevelGraphics_Compact+$04
+!RAM_SMW_LevelGraphics_CompactColumns #= !RAM_SMW_LevelGraphics_Compact+$08
+!RAM_SMW_LevelGraphics_CompactRows #= !RAM_SMW_LevelGraphics_Compact+$0C
+!RAM_SMW_LevelGraphics_CompactPending #= !RAM_SMW_LevelGraphics_Compact+$10
+!RAM_SMW_LevelGraphics_CompactColumnVRAM #= !RAM_SMW_LevelGraphics_Compact+$14
+!RAM_SMW_LevelGraphics_CompactRowVRAM #= !RAM_SMW_LevelGraphics_Compact+$18
+!RAM_SMW_LevelGraphics_CompactPalette #= !RAM_SMW_LevelGraphics_Compact+$1C
+; The builders' own scratch, +$02 to +$0B: the slot being drawn, the row
+; or column the buffer is of, the window's first column, the screen whose
+; start is in the pointers.
+!RAM_SMW_LevelGraphics_CompactWork #= !RAM_SMW_LevelGraphics_Compact+$20
+; A word: the background copy's shape, the bytes from its left half to its
+; right -- $01B0 for the stock background's twenty-seven rows, $0200 for a
+; paged background's thirty-two -- written beside the copy.
+!RAM_SMW_LevelGraphics_CompactBackgroundHalf #= !RAM_SMW_LevelGraphics_Compact+$2C
+; The upload buffers: a row is two tile rows of sixty-four tiles, $100
+; bytes, and a column two tile columns of thirty-two, $80 bytes; one of
+; each per layer, Layer 1's first.
+!RAM_SMW_LevelGraphics_CompactRowBuffers #= !RAM_SMW_LevelGraphics_Compact+$0100
+!RAM_SMW_LevelGraphics_CompactColumnBuffers #= !RAM_SMW_LevelGraphics_Compact+$0300
+; The Layer 2 background's Map16 numbers, low bytes then high, copied out
+; of !RAM_SMW_Blocks_Layer2TilesLo and _TilesHi at the load before the
+; graphics upload overruns those: each buffer whole, $400 bytes, which
+; holds a paged background's two halves of thirty-two rows and the stock
+; background's of twenty-seven.
+!RAM_SMW_LevelGraphics_CompactBackgroundLo #= !RAM_SMW_LevelGraphics_Compact+$0400
+!RAM_SMW_LevelGraphics_CompactBackgroundHi #= !RAM_SMW_LevelGraphics_Compact+$0800
+;Empty $7FA900-$7FAB0F
 ; The custom sprites' per-slot tables (Config/CustomSprites.asm), at the
 ; addresses every sprite tool in the wild keeps them, so that a routine
 ; reading !extra_bits or !new_sprite_num through the dialect's defines
@@ -296,9 +396,46 @@ endif
 !RAM_SMW_LM_Misc_OldGFXBypassSpriteGFXList #= !Define_SMW_DirectPageLocation+$FD
 !RAM_SMW_LM_Misc_CurrentLevelMinusOneLo #= !Define_SMW_DirectPageLocation+$FE
 !RAM_SMW_LM_Misc_CurrentLevelMinusOneHi #= !RAM_SMW_LM_Misc_CurrentLevelMinusOneLo+$01
+; The level's height in pixels, which is also each screen's bytes in the
+; Map16 tables: $01B0 on every level but a tall horizontal one under
+; Config/LevelDimensions.asm, which writes it at every load. Kept in the
+; two direct page bytes Lunar Magic's cartridges keep the level number in,
+; empty in the stock game, so that every stock immediate it stands in for
+; is replaced by an operand of the same length.
+!RAM_SMW_LevelDimensions_Height #= !Define_SMW_DirectPageLocation+$FE
+!RAM_SMW_LevelDimensions_HeightHi #= !RAM_SMW_LevelDimensions_Height+$01
 ; 100 bytes used in LM 1.70+ for VRAM modification. In the clean ROM, it's
 ; empty (cleared on reset and titlescreen load).
 !RAM_SMW_LM_Table_UnknownRAM7E0695 #= !Define_SMW_LowRAMLocation+$0695									; Note: 100 bytes
+; The level dimensions' work RAM (Config/LevelDimensions.asm), in the same
+; hundred bytes -- a cartridge runs Lunar Magic's code or this, never both.
+; Written at every level load and read by the collision routines, the
+; object loader, the camera and the tile buffering; empty in the stock game.
+!RAM_SMW_LevelDimensions_ScreenLo #= !Define_SMW_LowRAMLocation+$0695						; Note: 32 bytes: the low byte of each horizontal screen's start in the Map16 tables; entries $10-$1F are Layer 2's sixteen screens
+!RAM_SMW_LevelDimensions_ScreenHi #= !RAM_SMW_LevelDimensions_ScreenLo+$20					; Note: 32 bytes: the high byte
+!RAM_SMW_LevelDimensions_CameraFloor #= !RAM_SMW_LevelDimensions_ScreenLo+$40					; Note: 3 words: the lowest camera Y by scrolling direction -- the top, the top, and where the camera already is
+!RAM_SMW_LevelDimensions_RowJump #= !RAM_SMW_LevelDimensions_ScreenLo+$46					; Note: the vertical screen jump in force in the object pass, in units of $200 bytes, added to a screen pointer's high byte
+!RAM_SMW_LevelDimensions_Tall #= !RAM_SMW_LevelDimensions_ScreenLo+$47						; Note: nonzero for a level taller than the tilemap's thirty-two rows
+!RAM_SMW_LevelDimensions_ColumnDma1 #= !RAM_SMW_LevelDimensions_ScreenLo+$48					; Note: word: the bytes of a tilemap column's first transfer
+!RAM_SMW_LevelDimensions_ColumnDma2 #= !RAM_SMW_LevelDimensions_ScreenLo+$4A					; Note: word: and its second
+!RAM_SMW_LevelDimensions_LastRowL1 #= !RAM_SMW_LevelDimensions_ScreenLo+$4C					; Note: word: the camera Y, rounded to a row, Layer 1's last row was buffered at
+!RAM_SMW_LevelDimensions_LastRowL2 #= !RAM_SMW_LevelDimensions_ScreenLo+$4E					; Note: word: the same for Layer 2
+!RAM_SMW_LevelDimensions_UploadKindL1 #= !RAM_SMW_LevelDimensions_ScreenLo+$50					; Note: nonzero while the pending Layer 1 tilemap upload is a row
+!RAM_SMW_LevelDimensions_UploadKindL2 #= !RAM_SMW_LevelDimensions_ScreenLo+$51					; Note: the same for Layer 2
+!RAM_SMW_LevelDimensions_Record #= !RAM_SMW_LevelDimensions_ScreenLo+$52						; Note: 6 bytes: one screen's pointer pair, low table then high, handed to the stock pointer readers
+!RAM_SMW_LevelDimensions_GenerateBound #= !RAM_SMW_LevelDimensions_ScreenLo+$58				; Note: word: the Y a generated block must stay above -- the tilemap's height, or a tall level's own
+!RAM_SMW_LevelDimensions_SpriteRowBase #= !RAM_SMW_LevelDimensions_ScreenLo+$5A				; Note: the sprite list's vertical base in force, in units of $200 pixels, added to a spawned sprite's Y high byte
+!RAM_SMW_LevelDimensions_SpriteList #= !RAM_SMW_LevelDimensions_ScreenLo+$5B					; Note: $20 while the level's sprite header names Lunar Magic's list format, else zero
+!RAM_SMW_LevelDimensions_SpawnWindow #= !RAM_SMW_LevelDimensions_ScreenLo+$5C					; Note: which of the four vertical spawn windows the level's sprites keep to, 0-3
+!RAM_SMW_LevelDimensions_SpriteVerticalPass #= !RAM_SMW_LevelDimensions_ScreenLo+$5D				; Note: nonzero while the sprite walker is on its vertical pass, spawning at the window's entering row
+!RAM_SMW_LevelDimensions_LastSpawnY #= !RAM_SMW_LevelDimensions_ScreenLo+$5E					; Note: word: the camera Y the last vertical pass ran at, which says which way the camera moved
+!RAM_SMW_LevelDimensions_MaxCameraY #= !RAM_SMW_LevelDimensions_ScreenLo+$60					; Note: word: the floor: how far down the camera may go
+; The arrival the level was entered by: the six bytes of its row of the
+; arrival table, staged at every load by Config/LunarMagicLevels.asm and
+; read by its stubs through the rest of the load. In the same hundred bytes
+; as the level dimensions' work RAM, behind it; empty in the stock game.
+!RAM_SMW_LunarMagicLevels_Arrival #= !RAM_SMW_LevelDimensions_ScreenLo+$62					; Note: 6 bytes
+!RAM_SMW_LunarMagicLevels_Redirected #= !RAM_SMW_LunarMagicLevels_Arrival+$06					; Note: nonzero while a load is the second pass of a midway entrance redirected to another level
 !RAM_SMW_LM_Misc_UnknownRAM7E0BF0 #= !Define_SMW_LowRAMLocation+$0BF0
 !RAM_SMW_LM_Misc_UnknownRAM7E0BF1 #= !Define_SMW_LowRAMLocation+$0BF1
 !RAM_SMW_LM_Misc_UnknownRAM7E0BF2 #= !Define_SMW_LowRAMLocation+$0BF2
@@ -360,6 +497,13 @@ endif
 !RAM_SMW_LM_Misc_Layer3TilemapDecompressionBuffer #= $7EBD00
 RAM_SMW_LM_Misc_TitleScreenMovementDataBuffer = $7F0000
 !RAM_SMW_LM_Misc_UnknownDecompressionBuffer #= $7F2000
+; Where a cartridge assembled with !Define_SMW_LevelGraphics decompresses a
+; level's own Layer 3 tilemap, up to $2000 bytes, at the level's load
+; (Config/LevelGraphics.asm). The stock game leaves $7F1344-$7F3FFF unused --
+; between the overworld's event properties and dynamic sprite buffer below
+; and its Layer 2 tilemap at $7F4000, both of which persist across levels --
+; and Lunar Magic decompresses a Layer 3 tilemap here too.
+!RAM_SMW_Graphics_Layer3TilemapBuffer #= !RAM_SMW_LM_Misc_UnknownDecompressionBuffer
 ; Empty, untouched RAM. ~420 bytes used in LM 1.70+ for VRAM modification
 ; (see details).
 !RAM_SMW_LM_VRAMPatch_L1HorizVRAMLocLo #= $7F8183
@@ -388,10 +532,13 @@ RAM_SMW_LM_Misc_TitleScreenMovementDataBuffer = $7F0000
 !RAM_SMW_LM_Misc_UnknownRAM7FC009 #= $7FC009
 !RAM_SMW_LM_Flag_ExAnimationSettings #= $7FC00A
 !RAM_SMW_LM_Misc_Layer2Properties #= $7FC00B
-!RAM_SMW_LM_Misc_TotalLocalExAnimationsLo #= $7FC00C								;\ Todo: I'm 99% sure that this is what these addresses are for.
-!RAM_SMW_LM_Misc_TotalLocalExAnimationsHi #= !RAM_SMW_LM_Misc_TotalLocalExAnimationsLo+$01				;|
-!RAM_SMW_LM_Misc_TotalGlobalExAnimationsLo #= $7FC00E								;|
-!RAM_SMW_LM_Misc_TotalGlobalExAnimationsHi #= !RAM_SMW_LM_Misc_TotalGlobalExAnimationsLo+$01			;/
+; The level's and the global table's slot counts, each doubled: one more
+; than the highest slot in use, times two, the bound the frame routine walks
+; each table's slot list to.
+!RAM_SMW_LM_Misc_TotalLocalExAnimationsLo #= $7FC00C
+!RAM_SMW_LM_Misc_TotalLocalExAnimationsHi #= !RAM_SMW_LM_Misc_TotalLocalExAnimationsLo+$01
+!RAM_SMW_LM_Misc_TotalGlobalExAnimationsLo #= $7FC00E
+!RAM_SMW_LM_Misc_TotalGlobalExAnimationsHi #= !RAM_SMW_LM_Misc_TotalGlobalExAnimationsLo+$01
 !RAM_SMW_LM_Pointer_LocalAltExGFXLocLo #= $7FC010
 !RAM_SMW_LM_Pointer_LocalAltExGFXLocHi #= !RAM_SMW_LM_Pointer_LocalAltExGFXLocLo+$01
 !RAM_SMW_LM_Pointer_LocalAltExGFXLocBank #= !RAM_SMW_LM_Pointer_LocalAltExGFXLocLo+$02
@@ -434,10 +581,10 @@ RAM_SMW_LM_Misc_TitleScreenMovementDataBuffer = $7F0000
 ; animations, the low byte holds the base CGRAM address while the high byte
 ; is unused. Bytes 4-6: 24-bit source. For GFX animations, this generally
 ; points to RAM, but may be ROM for ExGFX60-63. For "palette + working"
-; animations, this points to the corresponding color to update in the table
-; at $0903. For palette animations with only one color (i.e. header =
-; #$8001), bytes 4/5 hold the raw 16-bit SNES RGB color while byte 6 is
-; unused. For any other palette animation, all three bytes form a 24-bit
+; animations, this points to the first colour to update in the palette
+; mirror's copy, at $0905 plus twice the colour. For a colour animation of
+; one colour (header #$8001) it points at the colour itself, in the slot's
+; frame list. For any other palette animation, all three bytes form a 24-bit
 ; pointer to the color data.
 !RAM_SMW_LM_Misc_ExAnimationDMAParametersTable #= $7FC0C0
 ; Used by Lunar Magic v1.70+ as bitwise flags for One Shot ExAnimation
@@ -450,6 +597,35 @@ RAM_SMW_LM_Misc_TitleScreenMovementDataBuffer = $7F0000
 ; that these addresses are uninitialized unless specified by the "Trigger
 ; Init" settings in Lunar Magic.
 !RAM_SMW_LM_Misc_ExAnimationCustomTriggers #= $7FC0FC
+
+; The level animations' engine (Config/LevelAnimations.asm), at Lunar
+; Magic's own addresses above, the same on both bases: the S-CPU runs it,
+; and this is its work RAM. Nothing else in this cartridge reads or writes
+; $7FC000-$7FC0FF.
+!RAM_SMW_LevelAnimations_LevelTable #= !RAM_SMW_LM_Pointer_LocalExAnimationAddressLo	;> the level's slot list, 24-bit
+!RAM_SMW_LevelAnimations_Last #= !RAM_SMW_LM_Counter_LocalExAnimationFrames		;> the $14 the frame routine last ran on
+!RAM_SMW_LevelAnimations_RunsOver8 #= !RAM_SMW_LM_Misc_UnknownRAM7FC004			;> the runs since the load, over eight
+!RAM_SMW_LevelAnimations_Settings #= !RAM_SMW_LM_Flag_ExAnimationSettings			;> PTLG: the level's settings, G and L set for a table missing
+!RAM_SMW_LevelAnimations_LevelSlots #= !RAM_SMW_LM_Misc_TotalLocalExAnimationsLo		;> the level's slot count, doubled, a word
+!RAM_SMW_LevelAnimations_GlobalSlots #= !RAM_SMW_LM_Misc_TotalGlobalExAnimationsLo		;> the global table's, a word
+!RAM_SMW_LevelAnimations_GlobalTable #= !RAM_SMW_LM_Pointer_GlobalExAnimationAddressLo	;> the global table's slot list, 24-bit
+!RAM_SMW_LevelAnimations_Runs #= !RAM_SMW_LM_Misc_UnknownRAM7FC019				;> the runs since the load, from $FF
+!RAM_SMW_LevelAnimations_Manual #= !RAM_SMW_LM_Misc_ExAnimationManualFrames			;> 16 manual trigger frames
+!RAM_SMW_LevelAnimations_LevelCounters #= !RAM_SMW_LM_Misc_ExAnimationLevelFrameCount	;> 32 frame counters
+!RAM_SMW_LevelAnimations_GlobalCounters #= !RAM_SMW_LM_Misc_ExAnimationGlobalFrameCount	;> 32 frame counters
+!RAM_SMW_LevelAnimations_Queue #= !RAM_SMW_LM_Misc_ExAnimationDMAParametersTable		;> 8 entries of 7 bytes
+!RAM_SMW_LevelAnimations_OneShot #= !RAM_SMW_LM_Misc_ExAnimationOneShotTriggers		;> 32 one-shot bits
+!RAM_SMW_LevelAnimations_Custom #= !RAM_SMW_LM_Misc_ExAnimationCustomTriggers		;> 16 custom bits
+; The frame routine's own scratch, in the run Lunar Magic leaves unnamed
+; between its records and its conditional flags.
+!RAM_SMW_LevelAnimations_Type #= $7FC020			;> the slot's type
+!RAM_SMW_LevelAnimations_Trigger #= $7FC021			;> its trigger
+!RAM_SMW_LevelAnimations_LastFrame #= $7FC022		;> its frame count less one
+!RAM_SMW_LevelAnimations_On #= $7FC023			;> 1 for its frames' second run
+!RAM_SMW_LevelAnimations_Entry #= $7FC024			;> its queue entry's offset, a word
+!RAM_SMW_LevelAnimations_CounterBase #= $7FC026		;> the table's first counter, a word
+!RAM_SMW_LevelAnimations_EntryBase #= $7FC028		;> the table's first queue entry, a word
+!RAM_SMW_LevelAnimations_Slots #= $7FC02A			;> the table's slot count, doubled, a word
 !RAM_SMW_LM_Blocks_Layer2TilesLo #= $7FC300									; Note: 1024 bytes. Used by the VRAM patch
 !RAM_SMW_LM_Misc_UnknownRAM7FFFF8 #= $7FFFF8
 !RAM_SMW_LM_Misc_UnknownRAM7FFFF9 #= $7FFFF9

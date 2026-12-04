@@ -31,17 +31,20 @@ the same relative path under the overlay.
 
 **A project is more than one subject, and each has a module.** Here are the
 folder and its ``project.json``, the overlay primitives every subject writes
-through, the Map16 tables, the game's colours, the editable asm regions and
-the listing. The rest are mixed into :class:`Project` from beside it --
-:mod:`shiny_mushroom.project_levels`,
-:mod:`shiny_mushroom.project_graphics` and
-:mod:`shiny_mushroom.project_overworld` -- so a caller still asks the
-project for all of it and each subject is read in one place. The write and
-cache primitives they share are :mod:`shiny_mushroom.project_files`; the four
-of those a caller outside the package asks for -- :class:`ProjectError`,
+through, the Map16 tables, the custom tiles, the patch and feature manifests
+and the listing. The rest are mixed into :class:`Project` from beside it --
+:mod:`shiny_mushroom.project_levels`, :mod:`shiny_mushroom.project_graphics`,
+:mod:`shiny_mushroom.project_music`, :mod:`shiny_mushroom.project_overworld`,
+:mod:`shiny_mushroom.project_palettes` and
+:mod:`shiny_mushroom.project_regions` -- so a caller still asks the project
+for all of it and each subject is read in one place. The write and cache
+primitives they share are :mod:`shiny_mushroom.project_files`; the four of
+those a caller outside the package asks for -- :class:`ProjectError`,
 :data:`RAW_NAME`, :func:`forget_readings` and :func:`scanning_once` -- are
 published here as well, because this module is the face and that one is the
-plumbing. A name of that module nothing outside it asks for is not.
+plumbing, as is :class:`HandEditedRegion` from
+:mod:`shiny_mushroom.project_regions`, which the windows catch. A name of
+either module nothing outside it asks for is not.
 """
 
 from __future__ import annotations
@@ -54,17 +57,19 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from shiny_mushroom import custom_tiles as custom_tiles_model
-from shiny_mushroom import level_graphics, level_palettes, map16, palettes
+from shiny_mushroom import map16
 
-# Every `x as x` from `project_files` is published from here on purpose, and
-# the redundant alias is what says so -- see the module docstring. The plain
-# names from it are this module's own use of it, and nothing else.
+# Every `x as x` from `project_files` and `project_regions` is published from
+# here on purpose, and the redundant alias is what says so -- see the module
+# docstring. The plain names are this module's own use, and nothing else.
+from shiny_mushroom.project_files import OUTPUT_DIR as OUTPUT_DIR
 from shiny_mushroom.project_files import RAW_NAME as RAW_NAME
 from shiny_mushroom.project_files import ProjectError as ProjectError
 from shiny_mushroom.project_files import (
+    _capture,
     _now,
     _remembered,
-    _scanned,
+    _restore,
     _string_list,
     _write_atomic,
 )
@@ -74,7 +79,12 @@ from shiny_mushroom.project_graphics import GraphicsFiles, is_sidecar
 from shiny_mushroom.project_levels import LevelFiles
 from shiny_mushroom.project_music import MusicFiles
 from shiny_mushroom.project_overworld import WorldMapFiles
-from smw_tools import asm_codec, asm_regions, asm_room
+from shiny_mushroom.project_palettes import PaletteFiles
+from shiny_mushroom.project_regions import AsmRegionFiles
+from shiny_mushroom.project_regions import HandEditedRegion as HandEditedRegion
+from smw_tools import custom_tiles as custom_tiles_tools
+from smw_tools import growable_banks
+from smw_tools import music as music_tools
 from smw_tools.bases import (
     BASES,
     DEFAULT_BASE,
@@ -83,7 +93,7 @@ from smw_tools.bases import (
     RomBase,
 )
 from smw_tools.bases import base as rom_base
-from smw_tools.features import FEATURES, applied
+from smw_tools.features import FEATURES, FeatureError, applied
 from smw_tools.paths import ASSETS_DIR, GAME_DIR, data_dir
 from smw_tools.rom_sizes import ROM_SIZES, STOCK, RomSize
 
@@ -93,9 +103,6 @@ OVERLAY_DIR = "overlay"
 
 #: Where the project's asm patches live -- see :attr:`Project.patches_dir`.
 PATCHES_DIR = "patches"
-
-#: Where its build puts the ROM, the symbol file and the state below.
-OUTPUT_DIR = "build"
 
 #: What the build records about the cartridge it produced -- the base, the
 #: target, the size, the features and the fingerprint of its inputs. Written
@@ -114,15 +121,6 @@ MERGED_FEATURES = {
     "global-code": "uberasm",
     "pixi": "custom-sprites",
 }
-
-#: Where the custom level palettes live inside the game tree's namespace --
-#: overlay files that shadow nothing, like the added containers, one
-#: ``<level>.pal`` of :data:`shiny_mushroom.level_palettes.SIZE` bytes per
-#: level that wears one. Deleting the file *is* the removal.
-LEVEL_PALETTES_DIR = Path("palettes/levels")
-
-#: What such a file is called: the level number, three upper-case hex digits.
-LEVEL_PALETTE_NAME = re.compile(r"^[0-9A-F]{3}\.pal$")
 
 #: What the overlay files the extracted graphics, music and samples under. They
 #: live outside the source tree, so the overlay needs a name for them that cannot
@@ -150,31 +148,6 @@ RESERVED_NAMES = frozenset(
 DEFAULT_NAME = "new-shiny"
 
 
-class HandEditedRegion(ProjectError):
-    """A region the editor owns whose overlay fragment has been hand-edited
-    past the emitter's grammar, so a structured save refuses to write over it.
-
-    The editor's fragments are whole-file overlay entries it rewrites from a
-    model, so a save is an overwrite -- and for a region whose document
-    *defaults* rather than carries (the warp, exit and sprite-disable tables),
-    a fragment that did not parse leaves the document holding vanilla, which
-    would otherwise be written back as a revert and **delete** the hand-edited
-    file. Refusing here is what keeps the grammar the ownership fence: what
-    the editor can read it may rewrite, and what it cannot it leaves alone.
-    """
-
-    def __init__(self, region_id: str, path: Path, reason: str) -> None:
-        self.region_id = region_id
-        #: The overlay fragment, which is the file to fix or revert.
-        self.path = path
-        #: The parse failure, which names the line.
-        self.reason = reason
-        super().__init__(
-            f"{region_id} is hand-edited past what the editor can read "
-            f"({reason}). Fix or revert {path}; nothing was saved."
-        )
-
-
 def valid_name(name: str) -> bool:
     """Whether ``name`` can be a project folder on every platform."""
     return bool(NAME_PATTERN.match(name)) and name not in RESERVED_NAMES
@@ -188,6 +161,29 @@ def _stock_size(base_id: str) -> str:
     something for the size column.
     """
     return BASES[base_id].stock_size if base_id in BASES else STOCK
+
+
+def _read_metadata(root: Path) -> tuple[dict, str]:
+    """What ``project.json`` under ``root`` holds, and why it could not be read.
+
+    The reason is ``""`` when the file parsed or is absent -- a project made
+    before a field was recorded reads as an empty mapping, which every reader
+    of it already allows for. Anything else is a file that exists and cannot
+    be trusted: unreadable, not UTF-8, not JSON, or not a JSON object.
+    """
+    try:
+        text = (root / PROJECT_FILE).read_text("utf-8")
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError) as error:
+        return {}, str(error)
+    try:
+        found = json.loads(text)
+    except ValueError as error:
+        return {}, str(error)
+    if not isinstance(found, dict):
+        return {}, "it does not hold a JSON object"
+    return found, ""
 
 
 def _check_rom_size(base_id: str, rom_size_id: str, of: str = "a project") -> None:
@@ -257,7 +253,9 @@ def cache_root() -> Path:
 
     Beside the projects rather than inside one, because what is filed here is a
     property of a **cartridge** and several projects can share one -- the player
-    capture (:mod:`shiny_mushroom.emu.player_cache`) is the whole of it today.
+    capture (:mod:`shiny_mushroom.emu.player_cache`), the booted cartridge
+    (:mod:`shiny_mushroom.emu.boot_cache`) and the sprite captures
+    (:mod:`shiny_mushroom.emu.art_cache`).
 
     Deleting it costs time and nothing else, which is the property that decides
     what may live here: anything a person would miss belongs in their project.
@@ -279,7 +277,24 @@ def _data_dir() -> Path:
 
 
 @dataclass(frozen=True)
-class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
+class CustomTilesSaved:
+    """What :meth:`Project.save_custom_tiles` did."""
+
+    #: The overlay files written or taken away: the container, the fragment.
+    moved: tuple[Path, ...]
+    #: The project that builds the cartridge the pages need -- the one saved
+    #: to, unless the cartridge had to grow.
+    project: Project
+    #: The pages the cartridge holds for the container saved.
+    pages: tuple[int, ...]
+    #: Whether the cartridge grew to hold them.
+    grown: bool
+
+
+@dataclass(frozen=True)
+class Project(
+    AsmRegionFiles, GraphicsFiles, LevelFiles, MusicFiles, PaletteFiles, WorldMapFiles
+):
     """One project folder, and what can be written into it.
 
     The **folder name is the identity**, not anything stored inside it. A
@@ -364,32 +379,47 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
 
     @property
     @_remembered
-    def features(self) -> tuple[str, ...]:
-        """Which capabilities this project's **cartridge** has beyond the stock
-        game, as ids into :data:`smw_tools.features.FEATURES`.
+    def build_state(self) -> dict:
+        """What the last build recorded of this project's **cartridge**
+        (:data:`BUILD_STATE`), or an empty mapping for a project never built
+        or a record that cannot be read.
 
-        Its build's own record, in :data:`BUILD_STATE`: what a cartridge is was
-        decided when it was assembled, and a patch turned on since is a claim
-        about the next one. A project with no build answers with its base's own
-        features, which is what a cartridge assembled from the stock tree has.
+        Nothing is not an error: a project built before a field existed, or
+        not built at all, answers the same way -- with each reader's own
+        fallback. This is the record of the cartridge, so a missing entry is
+        always "the stock answer", never "unknown". :attr:`features` and
+        :attr:`rom_size_built` are the two readers here;
+        :func:`shiny_mushroom.build.needs_build` is the third, comparing the
+        whole record against what the next build would make.
 
         Asked once per project write (:func:`_remembered`), because
         :attr:`cartridge_base` is asked of every editable asm region a patch
         gather touches and this is a file read apiece. The record is written
         by a build rather than by a save, so
-        :func:`shiny_mushroom.build.merge` drops the readings when it lays
+        :func:`shiny_mushroom.build.build` drops the readings when it lays
         one down.
         """
         try:
             held = json.loads((self.root / OUTPUT_DIR / BUILD_STATE).read_text("utf-8"))
         except (OSError, ValueError):
-            held = None
-        if not isinstance(held, dict) or not isinstance(held.get("features"), list):
+            return {}
+        return held if isinstance(held, dict) else {}
+
+    @property
+    def features(self) -> tuple[str, ...]:
+        """Which capabilities this project's **cartridge** has beyond the stock
+        game, as ids into :data:`smw_tools.features.FEATURES`.
+
+        Its build's own record (:attr:`build_state`): what a cartridge is was
+        decided when it was assembled, and a patch turned on since is a claim
+        about the next one. A project with no build answers with its base's own
+        features, which is what a cartridge assembled from the stock tree has.
+        """
+        held = self.build_state.get("features")
+        if not isinstance(held, list):
             return rom_base(self.base_id).features if self.buildable else ()
         return tuple(
-            dict.fromkeys(
-                MERGED_FEATURES.get(one, one) for one in _string_list(held["features"])
-            )
+            dict.fromkeys(MERGED_FEATURES.get(one, one) for one in _string_list(held))
         )
 
     @property
@@ -398,19 +428,13 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         :mod:`smw_tools.rom_sizes` id.
 
         Its build's own record, exactly as :attr:`features` is and read out of
-        the same file: what a cartridge is was decided when it was assembled,
-        and :attr:`rom_size_id` is a claim about the next one. A project with
-        no build answers with its base's stock size, which is what a cartridge
-        assembled from the stock tree is.
+        the same :attr:`build_state`: what a cartridge is was decided when it
+        was assembled, and :attr:`rom_size_id` is a claim about the next one.
+        A project with no build answers with its base's stock size, which is
+        what a cartridge assembled from the stock tree is.
         """
-        try:
-            held = json.loads((self.root / OUTPUT_DIR / BUILD_STATE).read_text("utf-8"))
-        except (OSError, ValueError):
-            held = None
         stock = rom_base(self.base_id).stock_size if self.buildable else STOCK
-        if not isinstance(held, dict):
-            return stock
-        size = held.get("rom_size")
+        size = self.build_state.get("rom_size")
         return size if isinstance(size, str) and size in ROM_SIZES else stock
 
     @property
@@ -527,6 +551,15 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         """
         if not (folder / PROJECT_FILE).is_file():
             raise ProjectError(f"{folder} is not a project folder")
+        # Refused rather than read as empty: the file names the base, the
+        # patch and feature state and the deleted levels, so an empty reading
+        # would open the overlay as a stock `vanilla/U` project -- and the
+        # first save would then write that reading back over the real one.
+        if problem := _read_metadata(folder)[1]:
+            raise ProjectError(
+                f"{folder.name}/{PROJECT_FILE} cannot be read ({problem}). "
+                f"Fix it or restore it; nothing was opened."
+            )
         project = cls(
             root=folder, base=base, assets_base=assets_base
         )._with_stored_ids()
@@ -611,7 +644,21 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         self._write_metadata({"modified": _now(), "rom_size": rom_size_id})
         return replace(self, rom_size_id=rom_size_id)
 
-    def features_refuse_size(self, rom_size_id: str) -> str:
+    def size_refusals(self) -> dict[str, str]:
+        """:meth:`features_refuse_size` for every size of this project's
+        base's ladder, by size id, with the growable banks priced once --
+        what the ROM Size menu fills its rows from, since pricing them packs
+        every level the project holds."""
+        try:
+            wanted = self.cartridge_needed()
+        except ProjectError:
+            wanted = None
+        return {
+            size_id: self.features_refuse_size(size_id, needed=wanted)
+            for size_id in rom_base(self.base_id).sizes
+        }
+
+    def features_refuse_size(self, rom_size_id: str, *, needed: str | None = "") -> str:
         """Why a feature this project asks for could not be built into a
         cartridge of ``rom_size_id``, or ``""`` where every one could.
 
@@ -622,6 +669,10 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         while the feature is on, with the feature named, rather than left to
         fail the build. What the ROM size menu greys a row out with, and what
         :meth:`set_rom_size` refuses on.
+
+        ``needed`` is :meth:`cartridge_needed`'s answer where the caller has
+        it already (:meth:`size_refusals`), ``None`` for one that could not
+        be had; left out, it is asked here.
         """
         size = ROM_SIZES[rom_size_id].size
         needing = [
@@ -632,7 +683,24 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
             and FEATURES[held].needs.size > size
         ]
         if not needing:
-            return ""
+            wanted_id = needed
+            if wanted_id == "":
+                try:
+                    wanted_id = self.cartridge_needed()
+                except ProjectError:
+                    wanted_id = None
+            if wanted_id is None:
+                # No size holds the runs, this one no more than any other;
+                # the build says why, and resizing is not what fixes it.
+                return ""
+            wanted = ROM_SIZES[wanted_id]
+            if wanted.size <= size:
+                return ""
+            return (
+                f"The growable banks this project reserves -- its graphics, "
+                f"music, custom tiles, animations and level streams -- need a "
+                f"{wanted.label} cartridge or larger."
+            )
         names = ", ".join(one.name for one in needing)
         wanted = max((one.needs for one in needing), key=lambda one: one.size)
         return (
@@ -640,26 +708,184 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
             f"under Project > Features first."
         )
 
+    # -- the growable banks ---------------------------------------------------
+
+    def custom_tiles_pages(self) -> tuple[int, ...]:
+        """The pages this project's custom tiles hold: the held-pages
+        fragment the build reads (``GFX/Map16/held-pages.asm``, the overlay's
+        copy where it has one), which is what the assembler counts the
+        custom tiles' banks from -- or the four always held, where the tree
+        has no such file to read."""
+        path = self.source(self.base / custom_tiles_tools.HELD_PAGES_FRAGMENT)
+        if not path.is_file():
+            return custom_tiles_tools.ALWAYS_HELD
+        try:
+            return custom_tiles_tools.parse_held_pages(path.read_text(encoding="utf-8"))
+        except (OSError, custom_tiles_tools.CustomTilesError) as error:
+            raise ProjectError(
+                f"{custom_tiles_tools.HELD_PAGES_FRAGMENT} cannot be read: {error}"
+            ) from error
+
+    def cartridge_needed(
+        self,
+        *,
+        features: Iterable[str] | None = None,
+        graphics_banks: int | None = None,
+        music_bytes: int | None = None,
+        tile_pages: Iterable[int] | None = None,
+        animation_banks: int | None = None,
+        stream_banks: int | None = None,
+    ) -> str:
+        """The smallest cartridge every growable run this project's next
+        build reserves exists in -- the managed graphics, the music, the
+        custom tiles, the level animations and the level streams, each where
+        its feature is on -- as a :mod:`smw_tools.rom_sizes` id
+        (:func:`smw_tools.growable_banks.rom_size_for`).
+
+        **The one answer to "what cartridge do the reservations need".**
+        Each run opens past the one below whether or not that one is
+        reserved, so a size worked out from one run alone can leave the runs
+        above it past the cartridge's end; everything that sizes or grows
+        the cartridge for a run asks this. Every argument is a *what if*,
+        and the project's own state answers the rest: ``features`` the
+        features switched on (by default :attr:`feature_state`),
+        ``graphics_banks`` the graphics count (:attr:`graphics_banks`),
+        ``music_bytes`` the imported soundtrack's blobs
+        (:meth:`imported_music_bytes`), ``tile_pages`` the custom tiles'
+        held pages (:meth:`custom_tiles_pages`), ``animation_banks`` the
+        banks the level animations compile to
+        (:func:`shiny_mushroom.level_animations.banks_needed`),
+        ``stream_banks`` the level streams' banks the managed level banks
+        overflow into (:meth:`level_stream_banks`).
+
+        :class:`ProjectError` -- before anything is written, which is the
+        point of asking -- where a run would pass the highest bank it may
+        reach: a sentence naming the run and what to lower.
+        """
+        held = self.feature_state if features is None else tuple(features)
+        try:
+            base = applied(rom_base(self.base_id), held, self.rom_size_id)
+        except FeatureError as error:
+            raise ProjectError(str(error)) from error
+        counts = self.growable_counts(
+            base,
+            graphics_banks=graphics_banks,
+            music_bytes=music_bytes,
+            tile_pages=tile_pages,
+            animation_banks=animation_banks,
+        )
+        if (
+            stream_banks is None
+            and growable_banks.LEVEL_STREAMS_FEATURE in base.features
+        ):
+            stream_banks = self.level_stream_banks(base)
+        try:
+            return growable_banks.rom_size_for(base, *counts, stream_banks)
+        except growable_banks.GrowableBanksError as error:
+            raise ProjectError(str(error)) from error
+
+    def growable_counts(
+        self,
+        base: RomBase,
+        *,
+        graphics_banks: int | None = None,
+        music_bytes: int | None = None,
+        tile_pages: Iterable[int] | None = None,
+        animation_banks: int | None = None,
+    ) -> tuple[int | None, int | None, tuple[int, ...] | None, int | None]:
+        """What the four growable runs below the level streams' take on
+        ``base``, in the order :func:`smw_tools.growable_banks.layout` reads
+        them -- the graphics count, the music banks, the custom tiles' held
+        pages, the animations' banks -- each argument a *what if* and the
+        project's own state the rest, as :meth:`cartridge_needed` reads them.
+        Where the level streams' banks open follows from these."""
+        # Each run's own reading only where its feature is on: a count the
+        # build would not hand over is a file not worth reading.
+        if graphics_banks is None:
+            graphics_banks = self.graphics_banks
+        if music_bytes is None and growable_banks.MUSIC_FEATURE in base.features:
+            music_bytes = self.imported_music_bytes()
+        music_banks = music_tools.banks_needed(music_bytes) if music_bytes else None
+        if tile_pages is None and growable_banks.CUSTOM_TILES_FEATURE in base.features:
+            tile_pages = self.custom_tiles_pages()
+        if (
+            animation_banks is None
+            and growable_banks.ANIMATIONS_FEATURE in base.features
+        ):
+            animation_banks = self.level_animation_banks()
+        pages = None if tile_pages is None else tuple(tile_pages)
+        return graphics_banks, music_banks, pages, animation_banks
+
+    @_remembered
+    def level_animation_banks(self) -> int:
+        """How many banks the level animations compile to
+        (:func:`shiny_mushroom.level_animations.banks_needed`): every
+        level's container and the project file read and compiled, so
+        remembered per write."""
+        from shiny_mushroom import level_animations
+
+        return level_animations.banks_needed(self)
+
+    def grown_for(
+        self,
+        *,
+        features: Iterable[str] | None = None,
+        graphics_banks: int | None = None,
+        music_bytes: int | None = None,
+        tile_pages: Iterable[int] | None = None,
+        animation_banks: int | None = None,
+        stream_banks: int | None = None,
+    ) -> Project:
+        """This project at the cartridge :meth:`cartridge_needed` names for
+        the same *what if*, and the project that builds it -- itself where
+        its cartridge is already that large, since the cartridge is never
+        shrunk. :class:`ProjectError` as there, with nothing written."""
+        wanted = self.cartridge_needed(
+            features=features,
+            graphics_banks=graphics_banks,
+            music_bytes=music_bytes,
+            tile_pages=tile_pages,
+            animation_banks=animation_banks,
+            stream_banks=stream_banks,
+        )
+        if ROM_SIZES[self.rom_size_id].size >= ROM_SIZES[wanted].size:
+            return self
+        return self.set_rom_size(wanted)
+
     @property
     @_remembered
     def metadata(self) -> dict:
         """What ``project.json`` says, or an empty mapping if it cannot be read.
 
-        A file someone has hand-edited, or one written by a newer build, must
-        not stop a project from opening -- the folder and the overlay are what
-        the project actually is, and everything here is description.
+        Tolerant here so that :func:`projects` can still list a project whose
+        file is broken -- it is :meth:`open` that refuses one, naming the
+        reason, and :meth:`_write_metadata` that refuses to write over it. A
+        file written by a newer build still parses, so it still opens; a key
+        this build does not know survives the merge-on-write below.
         """
-        try:
-            found = json.loads((self.root / PROJECT_FILE).read_text("utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return found if isinstance(found, dict) else {}
+        return _read_metadata(self.root)[0]
+
+    def mark_modified(self) -> None:
+        """Stamp ``modified``: the project's work has changed on disk. What
+        every write into the overlay ends with, this class's own and a
+        module's beside it (:mod:`shiny_mushroom.project_code`,
+        :mod:`shiny_mushroom.project_sprites`)."""
+        self._write_metadata({"modified": _now()})
 
     def _write_metadata(self, extra: dict) -> None:
+        # Read afresh rather than from the remembered copy: a file that stopped
+        # parsing while the project was open must not be replaced by a merge
+        # over an empty reading, which would drop everything it held.
+        held, problem = _read_metadata(self.root)
+        if problem:
+            raise ProjectError(
+                f"{self.name}/{PROJECT_FILE} cannot be read ({problem}), so it "
+                f"was not written over; nothing was saved to it."
+            )
         # The folder's name last, over whatever the file claimed: the folder is
         # the identity, and a stored name that has drifted from it is stale
         # rather than authoritative.
-        merged = {**self.metadata, **extra, "name": self.name}
+        merged = {**held, **extra, "name": self.name}
         _write_atomic(self.root / PROJECT_FILE, json.dumps(merged, indent=2) + "\n")
 
     # -- what is in the overlay ---------------------------------------------
@@ -774,6 +1000,26 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         found = root.joinpath(*rest)
         return found if found.is_file() else None
 
+    def in_game_folder(self, relative: Path) -> Path | None:
+        """The game folder's own spelling of one overlay entry, by its
+        :attr:`changed` spelling -- and ``None`` for an entry that is not
+        under the game folder at all.
+
+        **The one step between the two ways a file is named here**, and the
+        reason it is a method rather than a slice repeated wherever it is
+        wanted. The overlay is rooted above the trees it lies over
+        (:attr:`roots`), so everything read off it -- :attr:`changed`, the
+        Source Files rows, the stamps the window watches -- names a file
+        ``SMW/levels/...``; every registry the editor asks *about* a file
+        names it as the game folder does, with no tree in front: an asm
+        region's files, the palettes, the Map16 set, the level containers.
+        Both are a :class:`Path`, so asking one with the other's spelling
+        raises nothing and quietly matches nothing, which is a defect that
+        can only be found by noticing the answer is wrong.
+        """
+        name, *rest = relative.parts
+        return Path(*rest) if name == self.base.name and rest else None
+
     def materialize_source(self, path: Path) -> Path:
         """Copy one of the base trees' files into the overlay, to be edited by
         hand, and say where it landed.
@@ -808,7 +1054,7 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
             return destination
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(found, destination)
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return destination
 
     def revert_source(self, relative: Path) -> Path | None:
@@ -829,7 +1075,7 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         if not held.is_file():
             return None
         held.unlink()
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return held
 
     def _sync_fragments(self, wanted: Mapping[Path, str | None]) -> list[Path]:
@@ -883,272 +1129,6 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         _write_atomic(destination, data)
         return destination
 
-    # -- the game's colours ---------------------------------------------------
-
-    def _palette_files(self, *, stock: bool = False) -> dict[Path, bytes]:
-        """Every file the palette table is assembled out of.
-
-        The build reads the table from six files -- a ``.tpl`` per set where
-        Lunar Magic exported one, ``palettes/smw.pal`` for the rest -- so this
-        is where "the palettes" stops being one file. Through :meth:`source`
-        unless ``stock``, which is what makes an edited project reopen as the
-        edit; the disassembly's own copy is read either way, because its length
-        is the room check every one of them has to pass.
-        """
-        out: dict[Path, bytes] = {}
-        for relative in palettes.FILES:
-            original = (self.base / relative).read_bytes()
-            if stock:
-                out[relative] = original
-                continue
-            found = self.source(self.base / relative).read_bytes()
-            if len(found) != len(original):
-                raise ProjectError(
-                    f"{relative} is {len(found):#x} bytes, not {len(original):#x}"
-                )
-            out[relative] = found
-        return out
-
-    def palette(self) -> bytes:
-        """The palette table the build would assemble -- this project's colours
-        where it has saved any, and the disassembly's own everywhere else.
-
-        Every palette in the game is in here; see
-        :mod:`shiny_mushroom.palettes` for what the runs inside it are and why
-        an edit to one is global.
-        """
-        return palettes.assemble(self._palette_files())
-
-    def stock_palette(self) -> bytes:
-        """The **disassembly's** palette table, whatever this project has saved.
-
-        The base the held document's changes are measured from, so that putting
-        a colour back means the game's own colour and not whatever was saved
-        last. :meth:`palette` is the other question -- what the build would
-        read -- and the two differ exactly where this project has edited.
-        """
-        return palettes.assemble(self._palette_files(stock=True))
-
-    def save_palette(self, blob: bytes) -> list[Path]:
-        """Write the game's colours into the overlay, and say which files moved.
-
-        The table is cut out of several files, so a saved blob is **split back
-        the way the table reads it**: a colour edited in the back area colours
-        lands in ``Sky.tpl``, one in the ending palettes in ``smw.pal``, and a
-        file no edit reached is not written at all. Everything a ``.tpl`` holds
-        outside the ranges the table reads -- its header, the columns of a row
-        the game never loads -- is copied through untouched, so the file stays
-        one Lunar Magic opens.
-
-        Each file is a fixed-size ``incbin``, so the size check
-        :meth:`_save_plain` makes is the whole of the room check: a same-size
-        file cannot move a byte of the ROM map, and there is no region to price
-        and nothing to roll back.
-
-        **Colours edited back to the game's own leave no file.** The overlay is
-        the diff, so a file that matches the disassembly's is taken out of it
-        rather than written as a copy -- the same rule :meth:`save_raw` keeps
-        for a compressed resource, and what makes :attr:`palette_edited` mean
-        what it says.
-        """
-        if len(blob) != palettes.BLOB_SIZE:
-            raise ProjectError(
-                f"the palette table is {palettes.BLOB_SIZE:#x} bytes, "
-                f"not {len(blob):#x}"
-            )
-        stock = self._palette_files(stock=True)
-        wanted = palettes.split(blob, stock)
-        touched: list[Path] = []
-        for relative, data in wanted.items():
-            if moved := self._shadow_or_revert(relative, data, stock[relative]):
-                touched.append(moved)
-        if touched:
-            self._write_metadata({"modified": _now()})
-        return touched
-
-    def revert_palette(self) -> list[Path]:
-        """Put the game's colours back to the disassembly's own, and say what
-        was removed. Deleting the files is the revert, exactly as it is for a
-        level; a project that never saved any reverts to nothing.
-
-        The custom level palettes go with them: the disassembly dresses no
-        level in its own colours, so "the disassembly's own" takes every one
-        of those files out too.
-        """
-        gone = [
-            held
-            for held in self._palette_overlays()
-            + self._level_palette_files()
-            + [
-                self.overlaid(self.base / relative)
-                for relative in (
-                    level_palettes.POINTERS_FRAGMENT,
-                    level_palettes.DATA_FRAGMENT,
-                )
-            ]
-            if held.is_file()
-        ]
-        for held in gone:
-            held.unlink()
-        if gone:
-            self._write_metadata({"modified": _now()})
-        return gone
-
-    def _palette_overlays(self) -> list[Path]:
-        """Where this project's copy of each palette file would live."""
-        return [self.overlaid(self.base / relative) for relative in palettes.FILES]
-
-    @property
-    def palette_edited(self) -> bool:
-        """Whether this project has saved colours of its own -- the global
-        files or any level's."""
-        return any(
-            held.is_file()
-            for held in self._palette_overlays() + self._level_palette_files()
-        )
-
-    def _level_palette_dir(self) -> Path:
-        """Where the custom level palettes live: overlay files that shadow
-        nothing, like the added containers."""
-        return self.overlaid(self.base / LEVEL_PALETTES_DIR)
-
-    def _level_palette_files(self) -> list[Path]:
-        """Every saved level palette, in level order."""
-        folder = self._level_palette_dir()
-        if not folder.is_dir():
-            return []
-        return sorted(
-            path for path in folder.glob("*.pal") if LEVEL_PALETTE_NAME.match(path.name)
-        )
-
-    def level_palettes(self) -> dict[int, bytes]:
-        """The palettes this project's levels wear, by level number.
-
-        Derived from the overlay rather than recorded, on the overlay's own
-        principle; a file of the wrong size is refused by name rather than
-        read into a patch that would misplace every colour after it.
-        """
-        out: dict[int, bytes] = {}
-        for path in self._level_palette_files():
-            data = path.read_bytes()
-            if len(data) != level_palettes.SIZE:
-                raise ProjectError(
-                    f"{path.name} is {len(data):#x} bytes, and a level palette "
-                    f"is {level_palettes.SIZE:#x}"
-                )
-            out[int(path.stem, 16)] = data
-        return out
-
-    def save_level_palettes(self, held: Mapping[int, bytes]) -> list[Path]:
-        """Make ``held`` the saved level palettes, and say which files moved.
-
-        The whole answer at once -- a level absent from ``held`` loses its
-        file -- because the document is saved whole: which levels wear one is
-        as much the state as what each one holds.
-
-        The ``.pal`` blobs and the two fragments the build assembles them
-        through move together: the pointer rows and the incbins are derived
-        from exactly the set being saved, so writing them here is what keeps
-        a build from ever seeing the two disagree
-        (``Config/LevelCustomPalettes.asm``). A save back to no palettes
-        takes the overlay fragments out too, and the disassembly's stock
-        copies -- zero rows, no blobs -- answer again.
-
-        Refused past the level bank's room -- :meth:`level_bank_spare` with
-        this many blobs at the bank's head. The bank alone holds
-        :data:`shiny_mushroom.level_palettes.CAPACITY`; one the expanded
-        level memory has packed level streams into holds fewer, and a
-        palette that would push those streams out of the bank is refused
-        here rather than at the build.
-        """
-        for level, blob in held.items():
-            level_palettes.check_level(level)
-            level_palettes.check(blob)
-        if self.level_bank_spare(len(held)) < 0:
-            raise ProjectError(
-                f"{len(held)} levels wear a custom palette, and the level "
-                f"bank holds {self.level_palette_capacity()} beside the "
-                f"level streams packed into it"
-            )
-        folder = self._level_palette_dir()
-        touched: list[Path] = []
-        wanted = {level_palettes.pal_name(level): blob for level, blob in held.items()}
-        for name, blob in sorted(wanted.items()):
-            path = folder / name
-            if path.is_file() and path.read_bytes() == blob:
-                continue
-            folder.mkdir(parents=True, exist_ok=True)
-            _write_atomic(path, blob)
-            touched.append(path)
-        fragments: dict[Path, str | None] = {
-            level_palettes.POINTERS_FRAGMENT: None,
-            level_palettes.DATA_FRAGMENT: None,
-        }
-        if held:
-            fragments[level_palettes.POINTERS_FRAGMENT] = (
-                level_palettes.pointer_fragment(held)
-            )
-            fragments[level_palettes.DATA_FRAGMENT] = level_palettes.data_fragment(held)
-        touched.extend(self._sync_fragments(fragments))
-        # Stale blobs go last, once everything the new state needs is on
-        # disk: a save cut short mid-way then leaves extra files nothing
-        # references -- which the next save removes -- rather than fragments
-        # naming incbins that are gone, which is a build that fails.
-        for path in self._level_palette_files():
-            if path.name not in wanted:
-                path.unlink()
-                touched.append(path)
-        if touched:
-            self._write_metadata({"modified": _now()})
-        return touched
-
-    # -- the per-level graphics -----------------------------------------------
-
-    @_remembered
-    def level_graphics(self) -> dict[int, bytes]:
-        """The graphics rows this project's levels carry, by level number --
-        the eight bytes the ``level-graphics`` feature reads for each
-        (:mod:`shiny_mushroom.level_graphics`) -- for every level whose row
-        names a file.
-
-        Read off the containers as the build would read them
-        (:meth:`level_file`, then :meth:`source`): the row is the Layer 1
-        container's, so the level numbers sharing a container -- ``$015``,
-        ``$016`` and ``$017`` -- share a row, exactly as they share the
-        level. What the build's derived fragment names
-        (:func:`smw_tools.level_graphics.fragment_from_containers`).
-
-        There is no cheap way of saying "no level has one" -- the row is in
-        each level's own container, so the answer is a read of every
-        container, about 600 ms on the DrvFs a Windows checkout is under --
-        and a patch gather asks on every redraw, so it is remembered
-        (:func:`_remembered`). Treat what comes back as read-only: every
-        caller after the first shares it.
-        """
-        return level_graphics.rows_for(self._level_containers())
-
-    def level_graphics_record(self, level: int) -> bytes:
-        """``level``'s graphics row as its container holds it, or empty for
-        none -- what a document is read with, ahead of the cartridge's own
-        row. One level's answer through the same reader as the whole
-        project's (:func:`shiny_mushroom.level_graphics.rows_for`), so the
-        two cannot disagree about what a row is."""
-        where = self.level_file(level)
-        if where is None:
-            return b""
-        return level_graphics.rows_for({level: self.source(where.layer1)}).get(
-            level, b""
-        )
-
-    def _level_containers(self) -> dict[int, Path]:
-        """Every level number and the container its Layer 1 comes out of, as
-        the build would read it -- the resolution the graphics rows are read
-        through."""
-        return {
-            level: self.source(where.layer1)
-            for level, where in self.level_map().items()
-        }
-
     # -- the Map16 tables -----------------------------------------------------
 
     def map16_tables(self) -> map16.Map16Tables:
@@ -1188,7 +1168,7 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
             touched.append(self._save_plain(relative, data, len(stock)))
         tables.mark_saved()
         if touched:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return touched
 
     def revert_map16(self) -> list[Path]:
@@ -1198,7 +1178,7 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         for held in gone:
             held.unlink()
         if gone:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return gone
 
     def _map16_overlays(self) -> list[Path]:
@@ -1222,40 +1202,85 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         See :mod:`shiny_mushroom.custom_tiles`."""
         return self.source(self.base / custom_tiles_model.CONTAINER).read_bytes()
 
-    def save_custom_tiles(self, container: bytes) -> Path | None:
-        """Write the held container into the overlay, and say where -- or
-        ``None`` where nothing moved.
+    def save_custom_tiles(self, container: bytes) -> CustomTilesSaved:
+        """Write the held container into the overlay, the held-pages fragment
+        after it, and the cartridge grown to hold the pages -- and say what
+        moved.
+
+        **The container is the one source of truth**; which pages the
+        cartridge holds is derived from it (:func:`smw_tools.custom_tiles.held_pages`)
+        and written as ``GFX/Map16/held-pages.asm`` on every save that
+        changes it (:meth:`sync_custom_tiles_fragment`), the way the
+        graphics fragments follow their files. The pages are priced before
+        anything is written: a set no cartridge holds is :class:`ProjectError`
+        with the sentence :meth:`cartridge_needed` gives, and a set that
+        needs a larger one grows the cartridge, the project handed back being
+        the one that builds it. Any failure after the first write puts every
+        path back.
 
         The container is a fixed-size plain ``incbin``, so :meth:`_save_plain`'s
-        exact-size check is the whole room check, as it is for a Map16
-        table. A container equal to the disassembly's leaves no copy -- it is
-        taken out of the overlay, so the overlay stays the diff -- and one
-        the overlay already holds as saved is left alone.
+        exact-size check is the whole room check for the file. A container
+        equal to the disassembly's leaves no copy -- it is taken out of the
+        overlay, so the overlay stays the diff.
         """
         custom_tiles_model.check(container)
+        pages = custom_tiles_tools.held_pages(container)
+        self.cartridge_needed(tile_pages=pages)
         relative = custom_tiles_model.CONTAINER
         held = self.overlaid(self.base / relative)
+        fragment = self.overlaid(self.base / custom_tiles_tools.HELD_PAGES_FRAGMENT)
+        before = _capture([held, fragment, self.root / PROJECT_FILE])
         stock = (self.base / relative).read_bytes()
-        if container == stock:
-            if not held.is_file():
-                return None
-            held.unlink()
-            self._write_metadata({"modified": _now()})
-            return held
-        if held.is_file() and held.read_bytes() == container:
-            return None
-        written = self._save_plain(relative, container, len(stock))
-        self._write_metadata({"modified": _now()})
-        return written
+        moved: list[Path] = []
+        try:
+            if container == stock:
+                if held.is_file():
+                    held.unlink()
+                    moved.append(held)
+            elif before[held] != container:
+                moved.append(self._save_plain(relative, container, len(stock)))
+            moved += self.sync_custom_tiles_fragment(pages)
+            project = self.grown_for(tile_pages=pages)
+        except BaseException:
+            _restore(before)
+            raise
+        if moved or project is not self:
+            project.mark_modified()
+        return CustomTilesSaved(tuple(moved), project, pages, project is not self)
+
+    def sync_custom_tiles_fragment(
+        self, pages: Iterable[int] | None = None
+    ) -> list[Path]:
+        """Bring ``GFX/Map16/held-pages.asm`` in step with the pages the
+        container holds -- ``pages`` where the caller has them -- and say
+        which file moved. A fragment naming what the disassembly's copy
+        names, the four always held, has no overlay copy."""
+        if pages is None:
+            path = self.source(self.base / custom_tiles_model.CONTAINER)
+            if not path.is_file():
+                return []
+            pages = custom_tiles_tools.held_pages(path.read_bytes())
+        pages = tuple(pages)
+        text = (
+            None
+            if pages == custom_tiles_tools.ALWAYS_HELD
+            else custom_tiles_tools.held_pages_fragment(pages)
+        )
+        return self._sync_fragments(
+            {Path(custom_tiles_tools.HELD_PAGES_FRAGMENT): text}
+        )
 
     def revert_custom_tiles(self) -> Path | None:
         """Put the container back to the disassembly's, and say what was
-        removed. Deleting the file is the revert."""
+        removed. Deleting the file is the revert, and the held-pages fragment
+        goes with it: the disassembly's container holds the four always held.
+        The cartridge keeps its size -- it is never shrunk."""
         held = self.overlaid(self.base / custom_tiles_model.CONTAINER)
         if not held.is_file():
             return None
         held.unlink()
-        self._write_metadata({"modified": _now()})
+        self.sync_custom_tiles_fragment(custom_tiles_tools.ALWAYS_HELD)
+        self.mark_modified()
         return held
 
     @property
@@ -1356,314 +1381,6 @@ class Project(GraphicsFiles, LevelFiles, MusicFiles, WorldMapFiles):
         if kept == self.build_needed:
             return
         self._write_metadata({"needs_build": list(kept), "modified": _now()})
-
-    # -- editable asm regions -------------------------------------------------
-
-    def asm_rows(self, region_id: str):
-        """A region's rows as the build would read them: the overlay's fragment
-        if this project saved one, the disassembly's otherwise.
-
-        The model is whatever the region's codec speaks -- see
-        :mod:`smw_tools.asm_regions`. A hand-edited overlay fragment that has
-        left the emitter's grammar raises
-        :class:`~smw_tools.asm_codec.AsmRegionError` naming the file and
-        line, which the caller surfaces rather than guessing around.
-        """
-        region = self._applicable_region(region_id)
-        return region.parse(self._region_text(region), self.cartridge_base)
-
-    @_scanned
-    def _region_text(self, region: asm_codec.AsmRegion) -> str:
-        """``region``'s fragment as the build would assemble it: every file
-        it spans, each the overlay's where this project saved one and the
-        disassembly's otherwise, joined in ROM order. A region of one file is
-        that file; one split an entry a file (the messages) reads as the
-        index splices it, so a shadowed entry sits among unshadowed ones.
-
-        **Read once inside a :func:`scanning_once` block and no longer**
-        (:func:`_scanned`), because half of what it reads is the overlay and
-        a hand edit lands there without this process writing anything. What
-        the block buys is the repetition: pricing one fragment reads every
-        other member of the run it shares, so a pass over all twenty-one
-        regions asks for the same handful of fragments dozens of times, and
-        on a checkout under a mounted Windows drive a read is milliseconds.
-        Outside a block every caller reads the disk, which is the answer that
-        cannot be stale.
-        """
-        return region.read(
-            lambda path: self.source(self.base / path).read_text("utf-8")
-        )
-
-    def _region_overlays(self, region: asm_codec.AsmRegion) -> list[Path]:
-        """Every overlay file ``region`` owns, held or not: its declared
-        files, plus any the overlay holds of its shape -- a grown region's
-        added entries, which no declaration lists."""
-        declared = [self.overlaid(self.base / path) for path in region.files]
-        if region.fixed_files:
-            # Nothing else can be the region's, so the walk could only turn
-            # up files already listed -- and it is a directory walk and a
-            # stat a file, once per region, on the pass that asks all
-            # twenty-one whether they are edited.
-            return declared
-        folder = self.overlaid(self.base / region.path.parent)
-        found = [
-            path
-            for path in (sorted(folder.rglob("*")) if folder.is_dir() else ())
-            if path.is_file()
-            and region.owns(path.relative_to(self.overlaid(self.base)))
-            and path not in declared
-        ]
-        return declared + found
-
-    def _applicable_region(
-        self, region_id: str, base: RomBase | None = None
-    ) -> asm_codec.AsmRegion:
-        """The region, or a refusal for a target whose build routes around
-        its fragment -- an overlay written there would be silently ignored,
-        the stock-build failure the overlay must never allow."""
-        region = asm_regions.region_for(region_id, base or self.cartridge_base)
-        if not region.applies_to(self.target_id):
-            raise asm_codec.AsmRegionError(
-                f"{region_id} does not apply to target {self.target_id}: "
-                f"its build assembles a different payload"
-            )
-        return region
-
-    def save_asm_regions(
-        self,
-        models: dict[str, object],
-        runs: dict[str, asm_room.Run],
-        base: RomBase | None = None,
-    ) -> list[Path]:
-        """Write asm regions into the overlay: every region given, or nothing.
-
-        ``runs`` is per region the run of ROM the project's own build put its
-        fragment in, and who else is in it --
-        :func:`shiny_mushroom.build.asm_runs` reads that out of the build's
-        symbol file. Every region is emitted (and so priced) before anything
-        is written, which is what makes a refused save not a save without any
-        rollback: :class:`~smw_tools.asm_codec.AsmRegionFull` can only be
-        raised while the overlay is still untouched.
-
-        A region whose rows equal the disassembly's is *reverted* rather than
-        written -- the overlay is the diff, and an edit that puts the stock
-        rows back is not a diff worth keeping. Only the regions that differ
-        are emitted, so only those need a run.
-
-        ``base`` is the cartridge the fragment is being written *for*,
-        defaulting to :attr:`cartridge_base` -- which is what every save
-        means. It is passed only while a feature is being switched: the
-        project is then between two cartridges, and the overlay has to be
-        re-fitted to the one it is going to rather than to the one its last
-        build produced (:mod:`shiny_mushroom.features`).
-        """
-        return self._write_asm_regions(self._emit_asm_regions(models, runs, base))
-
-    def _emit_asm_regions(
-        self,
-        models: dict[str, object],
-        runs: dict[str, asm_room.Run],
-        base: RomBase | None = None,
-    ) -> list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]]:
-        """Price every region, and say what each one would be written as.
-
-        ``None`` for a region whose rows are the disassembly's own: that is a
-        revert rather than a write, and it needs no run.
-
-        **Pure**: nothing has moved when this returns and nothing has moved
-        when it raises, which is what lets a save that will not fit be refused
-        whole. :meth:`save_world_map` calls this before it writes its own parts
-        for exactly that reason, and hands what comes back to
-        :meth:`_write_asm_regions` afterwards rather than emitting a second
-        time. The hand-edit check belongs here for the same reason: the write
-        runs last, after the raw and plain parts have landed, so a refusal
-        there would leave those written.
-        """
-        for_cart = base if base is not None else self.cartridge_base
-        emitted: list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]] = []
-        wrote: dict[str, int] = {}
-        reverted: dict[str, int] = {}
-        for region_id, model in models.items():
-            region = self._applicable_region(region_id, for_cart)
-            self._check_readable(region_id, region, for_cart)
-            stock = self.asm_region_stock(region_id, for_cart)
-            if model == stock:
-                emitted.append((region, None))
-                # Priced all the same: its overlay fragment is about to be
-                # deleted, so what it takes of a run it shares is the
-                # disassembly's rows and not the ones still on disk.
-                reverted[region_id] = region.fits(model, None)
-                continue
-            if region_id not in runs:
-                raise ProjectError(
-                    f"saving {region_id} needs its run -- "
-                    "see shiny_mushroom.build.asm_runs"
-                )
-            # Emitted unpriced, then priced by the run below: a fragment that
-            # shares one is bounded by what the others leave, and that is not a
-            # number this can ask of the fragment alone. Handed the stock rows
-            # so a region of several files writes the ones that differ.
-            emitted.append((region, region.emit_files(model, None, for_cart, stock)))
-            wrote[region_id] = region.fits(model, None)
-        self._price_runs(wrote, reverted, runs, for_cart)
-        return emitted
-
-    def _price_runs(
-        self,
-        wrote: dict[str, int],
-        reverted: dict[str, int],
-        runs: dict[str, asm_room.Run],
-        base: RomBase,
-    ) -> None:
-        """Refuse a save whose fragments no longer fit the runs they share.
-
-        Priced per **run** and not per fragment. Two that share one may each fit
-        on its own and not together, which is the whole of what a shared run
-        means -- and a fragment nothing is saving still occupies its rows, so
-        the members left alone are counted at what the project holds for them.
-
-        **What this save is giving back counts too.** A member of the same save
-        whose rows went back to the disassembly's is a revert rather than a
-        write, so it is not in ``wrote`` -- and reading it off disk would price
-        it at the overlay fragment the write is about to delete. A save that
-        shrinks one member to stock while growing another would be refused for
-        room it is handing over in the same breath.
-        """
-        held = {**reverted, **wrote}
-        for region_id in wrote:
-            run = runs[region_id]
-            used = dict(held)
-            for member in run.members:
-                if member in used:
-                    continue
-                other = self._applicable_region(member, base)
-                used[member] = other.fits(
-                    other.parse(self._region_text(other), base), None
-                )
-            spare = run.spare(used)
-            if spare < 0:
-                needed = sum(used.get(m, 0) for m in run.members)
-                changed = ", ".join(sorted(set(wrote) & set(run.members)))
-                # What the members may have, so the run's reservation comes off
-                # it -- `spare` subtracts that too, and a room that did not
-                # would report an overflow smaller than the reservation as a
-                # negative number of bytes to take back out.
-                raise asm_codec.AsmRegionFull(changed, needed, run.size - run.reserved)
-
-    def _check_readable(
-        self,
-        region_id: str,
-        region: asm_codec.AsmRegion,
-        base: RomBase | None = None,
-    ) -> None:
-        """Refuse to write over a fragment the editor can no longer read.
-
-        Only an overlay fragment can be hand-edited -- the base tree's own is
-        the disassembly's and this project never writes there -- so a region
-        with nothing in the overlay is always writable.
-        """
-        held = [path for path in self._region_overlays(region) if path.is_file()]
-        if not held:
-            return
-        try:
-            region.parse(self._region_text(region), base or self.cartridge_base)
-        except asm_codec.AsmRegionError as error:
-            raise HandEditedRegion(region_id, held[0], str(error)) from error
-
-    def _write_asm_regions(
-        self, emitted: list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]]
-    ) -> list[Path]:
-        """Write what :meth:`_emit_asm_regions` priced, and say which files
-        moved. Infallible by then: the pricing is where a save is refused.
-
-        A region's files not among the emitted ones are the disassembly's --
-        a revert whole, the entries of a split region that came back to
-        stock, or the added entries of a grown one that shrank -- and any
-        overlay copy of them goes, for the same reason a stock save is a
-        delete: the overlay is the diff."""
-        written: list[Path] = []
-        touched = False
-        for region, texts in emitted:
-            kept = (
-                set()
-                if texts is None
-                else {self.overlaid(self.base / path) for path in texts}
-            )
-            for destination in self._region_overlays(region):
-                if destination not in kept and destination.is_file():
-                    destination.unlink()
-                    touched = True
-            if texts is None:
-                continue
-            for path, text in texts.items():
-                destination = self.overlaid(self.base / path)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                _write_atomic(destination, text)
-                written.append(destination)
-                touched = True
-        if touched:
-            self._write_metadata({"modified": _now()})
-        return written
-
-    def save_asm_region(
-        self,
-        region_id: str,
-        model: object,
-        run: asm_room.Run,
-        base: RomBase | None = None,
-    ) -> list[Path]:
-        """One region of :meth:`save_asm_regions`."""
-        return self.save_asm_regions({region_id: model}, {region_id: run}, base)
-
-    def revert_asm_region(self, region_id: str) -> Path | None:
-        """Take one region's edit back out of the overlay. Deleting the
-        fragment is the revert, exactly as it is for a level."""
-        region = asm_regions.declared_region(region_id)
-        held = [path for path in self._region_overlays(region) if path.is_file()]
-        if not held:
-            return None
-        for path in held:
-            path.unlink()
-        self._write_metadata({"modified": _now()})
-        return held[0]
-
-    def asm_region_edited(self, region_id: str) -> bool:
-        """Whether this project has saved ``region_id``."""
-        # The declared lookup: edited-ness is a fact about the overlay file,
-        # and a feature's own region still names its fragment on a cartridge
-        # without the feature -- where the answer is simply "no".
-        region = asm_regions.declared_region(region_id)
-        if not region.applies_to(self.target_id):
-            return False
-        return any(path.is_file() for path in self._region_overlays(region))
-
-    def asm_region_stock(self, region_id: str, base: RomBase | None = None):
-        """A region's rows as the disassembly ships them, the overlay ignored
-        -- what a model is compared against to decide whether a save is an
-        edit at all. ``None`` when the base tree does not carry the fragment:
-        a minimal base has nothing to edit, and nothing to compare against --
-        as does a region whose fragment this project's target never
-        assembles.
-
-        ``base`` is the cartridge to read them as, defaulting to this
-        project's own -- see :meth:`save_asm_regions` for the one caller that
-        passes another."""
-        for_cart = base if base is not None else self.cartridge_base
-        try:
-            region = asm_regions.region_for(region_id, for_cart)
-        except asm_codec.AsmRegionError:
-            # A feature's own region on a cartridge without the feature --
-            # nothing assembles the fragment, so there is nothing to edit.
-            return None
-        if not region.applies_to(self.target_id):
-            return None
-        try:
-            text = asm_room.tree_text(region, self.base)
-        except OSError:
-            # The base tree does not carry the fragment -- a minimal base has
-            # nothing to edit and nothing to compare against.
-            return None
-        return region.parse(text, for_cart)
 
 
 def projects(root: Path | None = None) -> list[Project]:

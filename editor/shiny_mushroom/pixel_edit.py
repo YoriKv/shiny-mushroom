@@ -21,7 +21,7 @@ surface -- and keeps the fill's walk apart from the write, so a fill of the
 colour already there paints nothing and costs no step.
 
 **A surface is immutable, and every operation returns a new one or ``self``.**
-Undo is :class:`shiny_mushroom.edit.History` over it, which recognises a
+Undo is :class:`shiny_mushroom.history.History` over it, which recognises a
 no-op by identity, exactly as it does over a level.
 
 Qt-free, like every module a document lives in.
@@ -32,7 +32,8 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
-from shiny_mushroom.graphics import Colour, redmean
+from shiny_mushroom.graphics import Colour, nearest_index
+from shiny_mushroom.raster import flip_tile
 from smw_tools.graphics import TILE_PIXELS, TILE_SIDE
 
 __all__ = [
@@ -42,7 +43,6 @@ __all__ = [
     "Surface",
     "ellipse_filled",
     "ellipse_outline",
-    "flip_tile",
     "flood_fill",
     "line",
     "rect_filled",
@@ -53,23 +53,6 @@ Coord = tuple[int, int]
 
 #: Colours in one palette row, and how many rows a surface may draw through.
 ROW_COLOURS = 16
-
-
-# -- tiles ----------------------------------------------------------------------
-
-
-def flip_tile(pixels: bytes, x_flip: bool, y_flip: bool) -> bytes:
-    """``pixels`` -- 64 indices, row by row -- with the flips applied. Each
-    flip is its own inverse, so this both puts a word's flips on and takes
-    them off."""
-    if not (x_flip or y_flip):
-        return pixels
-    rows = [pixels[y * TILE_SIDE : (y + 1) * TILE_SIDE] for y in range(TILE_SIDE)]
-    if x_flip:
-        rows = [row[::-1] for row in rows]
-    if y_flip:
-        rows.reverse()
-    return b"".join(rows)
 
 
 # -- the shapes -----------------------------------------------------------------
@@ -375,11 +358,6 @@ class Surface:
     def cell_at(self, x: int, y: int) -> Cell:
         return self.cells[self.cell_index(x, y)]
 
-    def cells_showing(self, tile: Hashable) -> tuple[int, ...]:
-        """The indices of every cell drawing ``tile`` -- the cells an edit to
-        one of them reaches."""
-        return tuple(n for n, cell in enumerate(self.cells) if cell.tile == tile)
-
     # -- reading -----------------------------------------------------------------
 
     def cell_pixels(self, n: int) -> bytes:
@@ -402,9 +380,6 @@ class Surface:
 
     def colour(self, row: int, index: int) -> Colour:
         return self.palette[row][index]
-
-    def colour_at(self, x: int, y: int) -> Colour:
-        return self.colour(self.cell_at(x, y).row, self.get(x, y))
 
     def indices(self) -> bytes:
         """The picture as one index a pixel, row by row -- the colour index
@@ -529,11 +504,8 @@ class Surface:
         cell's row."""
         if cell.allowed is None or index in cell.allowed:
             return index
-        wanted = self.colour(cell.row, index)
-        return min(
-            cell.allowed,
-            key=lambda other: redmean(wanted, self.colour(cell.row, other)),
-        )
+        row = self.palette[cell.row]
+        return nearest_index(row[index], row, among=cell.allowed)
 
     def filled(self, pixels: Iterable[Coord], index: int) -> Surface:
         """Every pixel of ``pixels`` painted ``index``."""
@@ -611,8 +583,3 @@ class Surface:
         palette = list(self.palette)
         palette[row] = tuple(colours)
         return Surface(self.columns, self.rows, self.cells, self.tiles, tuple(palette))
-
-    def with_tiles(self, tiles: Mapping[Hashable, bytes]) -> Surface:
-        """This surface over another store -- the same cells reading fresh
-        tiles, which is what a re-read after a save hands over."""
-        return Surface(self.columns, self.rows, self.cells, dict(tiles), self.palette)

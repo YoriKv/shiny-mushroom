@@ -161,7 +161,15 @@
 ; longer supported. Instead, this space is repurposed as a series of
 ; miscellaneous tables for various sprite types; see details for a
 ; breakdown.
+; On the SA-1 base the table is SA-1 Pack's `!SprLoadStatus`: 255 entries in
+; BW-RAM, reached long. The pack's hijacks carry every stock access of it,
+; so the console arms above them keep their absolute spelling; a stub that
+; assembles on both cartridges spells it `.l`.
+if defined("Define_SMW_SA1")
+!RAM_SMW_Sprites_LoadStatus #= $418A00
+else
 !RAM_SMW_Sprites_LoadStatus #= !Define_SMW_LowRAMLocation+$1938
+endif
 ; Screen exit table, low bytes. Combined with the table at $19D8, this
 ; connects doors and exit-enabled pipes to their correct entrances. This
 ; table specifically contains the lower 8 bits of the destination

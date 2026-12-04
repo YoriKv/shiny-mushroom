@@ -42,6 +42,7 @@ from collections.abc import Mapping
 from functools import cache
 from types import MappingProxyType
 
+from .errors import SmwToolsError
 from .paths import GAME_DIR
 
 #: Where the declarations are: the config folder, and the one file in it that
@@ -56,7 +57,7 @@ BLOCK_PREFIX = "Define_SMW_Block_"
 _DEFINE = re.compile(r"^!(Define_\w+)[ \t]*#=[ \t]*\$([0-9A-Fa-f]+)[ \t]*$", re.M)
 
 
-class DefineError(Exception):
+class DefineError(SmwToolsError):
     """A define the assembler's files do not state, or state twice."""
 
 

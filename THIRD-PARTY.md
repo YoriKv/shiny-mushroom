@@ -8,11 +8,12 @@ This file is the "clear directions" GPLv3 section 6d asks for: it says, next to
 the object code, where the corresponding source for each bundled component is.
 It ships inside the released application alongside `LICENSE`.
 
-It covers the **editor release** only. The disassembly under `smw/` is source
-and is never released as a binary -- the editor assembles a cartridge from it,
-on the machine it runs on, out of assets the person extracted from a cartridge
-they own. The *assembler* that does it is bundled, and is listed below; the
-emulator `smw play` launches on a developer's machine is not, and is not.
+It covers the **editor release** only. The disassembly under `smw/src/` and the
+SA-1 Pack tree under `smw/vendor/` ship inside it as data, never as a binary --
+the editor assembles a cartridge from them, on the machine it runs on, out of
+assets the person extracted from a cartridge they own -- and both are listed
+below, as is the *assembler* that does it. The emulator `smw play` launches on a
+developer's machine is not bundled, and is not listed.
 
 *This is a record of what we ship and where its source is, written by the
 maintainers. It is not legal advice.*
@@ -47,12 +48,15 @@ nothing here depends on an upstream repository still existing or a tag still
 pointing where it did.
 
 The scripts that control its compilation are `packaging/build_mesen_core.py` and
-`.github/workflows/mesen-core.yml`, both in this repository.
+`.github/workflows/mesen-core.yml`, both in this repository; the release
+workflow runs the second, which runs the first on each platform, in the same
+run that builds the application.
 
-To reproduce a bundled library exactly:
+To reproduce a bundled library, on the platform it is for, from a MesenCE
+checkout at the commit `provenance.json` names:
 
 ```bash
-uv run python packaging/build_mesen_core.py --vendor
+uv run python packaging/build_mesen_core.py --source <MesenCE checkout>
 ```
 
 ## asar
@@ -77,6 +81,57 @@ and nothing in this repository patches it. Its licence texts travel with it in
 builds and no macOS one, so `asar-macos` was built by the maintainers from the
 1.91 source rather than downloaded. It is the same version as the other two and
 carries no changes.
+
+## The Super Mario World disassembly
+
+The source the editor assembles a project's cartridge from. Bundled as data at
+`src/` in the application's bundled data: the `smw/src/` tree of this
+repository, `Global/` and `SMW/` together.
+
+| | |
+|---|---|
+| Upstream | the `SMW` disassembly of Yoshifanatic's [SMW-SMAS-SMASW-Disassembly](https://github.com/Yoshifanatic1/SMW-SMAS-SMASW-Disassembly), built on the Yoshifanatic SNES ROM framework (itself based on galaxyhaxz's original Super Mario World disassembly), whose layout `smw/src/` keeps; the community [SMWDisX](https://github.com/IsoFrieze/SMWDisX) by IsoFrieze and contributors was read against as a reference and contributes no text |
+| Licence | the upstream repository carries a GPL-3.0 `LICENSE`, and its `Framework Readme.txt` declares the framework and every disassembly made with it public domain ("credit is appreciated, but not required"); either grant admits this repository's GPL-3.0-only terms |
+| Version | the tree as committed at the tag stamped at the bottom of this file |
+| Modified | yes -- extensively; the tree is this repository's product |
+
+**Modified, and the modification is the project.** The framework's `Global/`
+and the game's `SMW/` folders are as upstream lays them out
+(`docs/smw/source-layout.md`); the commentary, the labels, the file splits, the
+memory maps and the define-guarded features under `SMW/Config/` are this
+repository's, and every change to the tree is gated on the assembled cartridges
+matching the shipped releases byte for byte (`docs/smw/building.md`). The tree
+carries none of the game's copyrighted assets: graphics, music and samples are
+extracted from a cartridge the person owns, on their machine, and never ship.
+
+Corresponding source is this repository itself: the `src/` a release bundles is
+the `smw/src/` of the tag stamped at the bottom of this file.
+
+## SA-1 Pack
+
+The patch the `sa1` ROM base is built with: the SA-1 coprocessor's engine, its
+memory remap, and the More Sprites and No More Sprite Tile Limits boosts.
+Bundled as data at `vendor/sa1-pack/` in the application's bundled data -- the
+pack's `asm/` tree -- with its pin file, `vendor/sa1-pack-pin.json`, beside it.
+
+| | |
+|---|---|
+| Upstream | [VitorVilela7/SMW-SA1-Pack](https://github.com/VitorVilela7/SMW-SA1-Pack) by Vitor Vilela, with parts by the contributors its README credits |
+| Licence | **none stated upstream** -- no `LICENSE`, no `COPYING`, no in-file terms; vendored with the explicit permission of Vitor Vilela, the pack's author |
+| Version | see `smw/vendor/sa1-pack-pin.json` -- the ref and the exact commit |
+| Modified | yes -- the pin file's `local_modifications` enumerates every change, each intended for upstream |
+
+**Modified, and here is what was changed.** The pin file is the notice: it names
+the commit the tree was taken from, lists each local change and what it is for,
+and records the hash the `sa1/U` build must still produce, so an edit to the
+tree that moves a byte fails the gate. Everything the pin does not list is
+verbatim. What the pack does, and what of it this repository's own source has
+taken over, is in `docs/smw/sa1/`.
+
+**No public licence, so nothing here to quote.** The pack's inclusion rests on
+its author's permission, not on a grant this file can cite. It is kept outside
+`smw/src/` so it is never mistaken for this repository's own work, and it is
+diffable against upstream through the pin.
 
 ## Material Symbols
 
@@ -132,6 +187,25 @@ uv run --with fonttools packaging/subset_prompt_font.py <path>/promptfont.sfd
 The OFL asks that the font not be sold on its own and that a derivative not use
 the reserved name. The subset ships as part of the editor under the family name
 `PromptFont Subset`, with the licence beside it, and Help > About names the set.
+
+## The AppImage runtime
+
+The small executable at the front of the Linux AppImage
+(`shiny-mushroom-x86_64.AppImage`), which mounts the image's SquashFS payload
+and starts the editor inside it. `appimagetool` puts it there when it packs the
+image; no other release asset contains it.
+
+| | |
+|---|---|
+| Upstream | [AppImage/type2-runtime](https://github.com/AppImage/type2-runtime) |
+| Licence | MIT, for the runtime's own code; it is a static executable, and carries the libraries it links -- among them libfuse's library (LGPL-2.1) and squashfuse -- under their own terms |
+| Version | the runtime the `appimagetool` release `.github/workflows/release.yml` pins puts in place |
+| Modified | no |
+
+Unmodified, and not built here: the AppImage is the runtime followed by the
+image, and nothing in this repository compiles or patches the runtime. Its
+source, and the build that names every library it links, are in the upstream
+repository above.
 
 ## Qt, via PySide6
 

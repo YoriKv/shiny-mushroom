@@ -22,7 +22,6 @@ from dataclasses import field as dataclass_field
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QLabel,
@@ -33,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from shiny_mushroom.fields import Field
+from shiny_mushroom.ui.dialogs import close_box
 from shiny_mushroom.ui.properties import (
     control_changed,
     field_widget,
@@ -113,9 +113,7 @@ class LoadPathDialog(QDialog):
         scroll.setWidget(self._column)
         layout.addWidget(scroll, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(close_box(self))
 
     # -- filling it ----------------------------------------------------------
 

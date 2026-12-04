@@ -13,9 +13,8 @@ this is the largest group of preferences following it.
 
 What each toggle *costs* is not here. Layer 2 is in the picture and so needs a
 re-render; an object outline is painted over it and needs only a repaint. Those
-are consequences for the window to work out -- see
-``MainWindow._set_show_layer2`` and the rest -- and this holds only the answer
-they are switching.
+are consequences for the window to work out -- see ``MainWindow.set_layer2``
+and the rest -- and this holds only the answer they are switching.
 """
 
 from __future__ import annotations

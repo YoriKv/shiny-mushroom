@@ -44,10 +44,16 @@ from shiny_mushroom.hexnum import hexbytes, hexnum
 from shiny_mushroom.level_files import numbered_levels
 from shiny_mushroom.objects import (
     LevelObject,
+    exit_destination,
+    exit_names_its_half,
+    exit_secondary,
     is_screen_exit,
     screen_exit_on,
     screen_exit_record,
     screen_exits,
+    with_command_screen,
+    with_exit_destination,
+    with_exit_secondary,
 )
 from shiny_mushroom.secondary_entrances import (
     SUBMAP,
@@ -118,13 +124,13 @@ class ScreenExit:
         """Where this screen leads. Nine bits, split across the record's second
         and fourth bytes; zero where there is no exit to ask."""
         found = self.record
-        return 0 if found is None else found.data[3] | ((found.data[1] & 0x01) << 8)
+        return 0 if found is None else exit_destination(found)
 
     @property
     def secondary(self) -> int:
         """Whether the destination is entered through its secondary entrance."""
         found = self.record
-        return 0 if found is None else (found.data[1] >> 1) & 0x01
+        return 0 if found is None else exit_secondary(found)
 
     @property
     def entrance(self) -> int:
@@ -141,6 +147,21 @@ class ScreenExit:
         return 0 if found is None else found.data[3]
 
     @property
+    def names_its_half(self) -> bool:
+        """Whether this exit decides for itself which half of the entrance
+        numbers it reaches, rather than the overworld map the player is on:
+        an exit with Lunar Magic's ``u`` bit, on a cartridge that reads it --
+        one that places the player by the arrival table, which is what the
+        entrances being rows of it says."""
+        found = self.record
+        return (
+            found is not None
+            and self.entrances is not None
+            and self.entrances.placed_by_arrivals
+            and exit_names_its_half(found)
+        )
+
+    @property
     def arrivals(self) -> tuple[SecondaryEntrance, ...]:
         """The rows of the arrival tables this exit reaches, in map order.
 
@@ -152,6 +173,12 @@ class ScreenExit:
         """
         if self.record is None or not self.secondary or self.entrances is None:
             return ()
+        if self.names_its_half:
+            # The exit says which half itself, so it reaches one row.
+            found = SecondaryEntrance(
+                self.entrances, (self.destination & SUBMAP) | self.entrance
+            )
+            return (found,) if found.in_use else ()
         return tuple(
             found
             for found in (
@@ -273,11 +300,7 @@ def moved_exit(document: Level, screen: int, to: int) -> Level | None:
         return None
     if screen_exit_on(document.objects, to) is not None:
         return None
-    first = (found.data[0] & ~0x1F) | (to & 0x1F)
-    return document.replaced(
-        found.uid,
-        replace(found, screen=to, data=bytes((first, *found.data[1:]))),
-    )
+    return document.replaced(found.uid, with_command_screen(found, to))
 
 
 def _write_screen(record: ScreenExit, value: int) -> ScreenExit:
@@ -287,35 +310,29 @@ def _write_screen(record: ScreenExit, value: int) -> ScreenExit:
     return replace(record, document=moved, screen=value)
 
 
-def _rewritten(record: ScreenExit, edit: Callable[[bytes], bytes]) -> ScreenExit:
-    """``record`` over a document whose exit holds ``edit``'s bytes instead.
+def _rewritten(
+    record: ScreenExit, edit: Callable[[LevelObject], LevelObject]
+) -> ScreenExit:
+    """``record`` over a document whose exit is ``edit``'s answer instead.
 
-    The one write the three field writers below share: each says what the four
-    bytes become and this puts them back. A screen with no exit and a document
-    that refused the replacement both hand back the record unchanged, which
-    :meth:`~shiny_mushroom.fields.Field.applied` reads as "no edit".
+    The one write the three field writers below share: each says what the
+    exit becomes -- through :mod:`shiny_mushroom.objects`' own writers, which
+    are the record's bytes spelled once -- and this puts it back. A screen
+    with no exit and a document that refused the replacement both hand back
+    the record unchanged, which :meth:`~shiny_mushroom.fields.Field.applied`
+    reads as "no edit".
     """
     found = record.record
     if found is None:
         return record
-    edited = record.document.replaced(found.uid, replace(found, data=edit(found.data)))
+    edited = record.document.replaced(found.uid, edit(found))
     return record if edited is None else replace(record, document=edited)
 
 
 def _write_destination(record: ScreenExit, value: int) -> ScreenExit:
     """The exit leading to level ``value`` -- nine bits, so the fourth byte and
     the second byte's low bit."""
-    return _rewritten(
-        record,
-        lambda data: bytes(
-            (
-                data[0],
-                (data[1] & ~0x01) | ((value >> 8) & 0x01),
-                data[2],
-                value & 0xFF,
-            )
-        ),
-    )
+    return _rewritten(record, lambda found: with_exit_destination(found, value))
 
 
 def _write_entrance(record: ScreenExit, value: int) -> ScreenExit:
@@ -329,18 +346,16 @@ def _write_entrance(record: ScreenExit, value: int) -> ScreenExit:
     switched back off secondary therefore names the level this byte now
     spells, in the half it was already in.
     """
-    return _rewritten(record, lambda data: bytes((*data[:3], value & 0xFF)))
+    return _rewritten(
+        record,
+        lambda found: replace(found, data=bytes((*found.data[:3], value & 0xFF))),
+    )
 
 
 def _write_secondary(record: ScreenExit, value: int) -> ScreenExit:
     """The flag alone: the second byte's bit 1, leaving the destination bytes
     exactly as they were on both sides of the switch."""
-    return _rewritten(
-        record,
-        lambda data: bytes(
-            (data[0], (data[1] & ~0x02) | ((value & 0x01) << 1), *data[2:])
-        ),
-    )
+    return _rewritten(record, lambda found: with_exit_secondary(found, value))
 
 
 # -- what a screen says ------------------------------------------------------

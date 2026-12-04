@@ -34,34 +34,37 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from PySide6.QtCore import QPoint
+
 from shiny_mushroom import cart_patches
 from shiny_mushroom.addresses import LAYOUT_LAYER1_VERTICAL
 from shiny_mushroom.build import rom_path
+from shiny_mushroom.cart_image import initial_level_flags
 from shiny_mushroom.edit import Level
 from shiny_mushroom.external_emulator import LaunchError, is_mesen, launch
-from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.hexnum import hexnum, hexspot
+from shiny_mushroom.level_geometry import BLOCK, PlayerPosition
 from shiny_mushroom.mesen_lua import SCRIPT_NAME, level_script, overworld_script
-from shiny_mushroom.overworld import (
+from shiny_mushroom.overworld_geometry import (
     DEFAULT_SPAWN,
     WorldSpawn,
     cell_at,
-    save_tables,
     spawn_for_cell,
 )
+from shiny_mushroom.overworld_snapshot import save_tables
 from shiny_mushroom.project import scanning_once
-from shiny_mushroom.rom_patches import entrance_patch, initial_level_flags
+from shiny_mushroom.rom_patches import entrance_patch
 from shiny_mushroom.ui.controls_dialog import ControlsDialog
 from shiny_mushroom.ui.play import PlayController
 from shiny_mushroom.ui.play_window import OverworldRun, PlayWindow
-from shiny_mushroom.ui.project_dialog import BuildDialog
 from shiny_mushroom.ui.settings_dialog import external_emulator
 from shiny_mushroom.ui.window.modes import EditorMode
 from shiny_mushroom.ui.window.parts import (
     BUILD_ONLY,
+    CARRIED_FILES,
     DISASSEMBLY,
     LEVEL_PARTS,
     POINTER_PARTS,
-    RAW_FILES,
     SOURCE_FILES,
 )
 
@@ -123,8 +126,8 @@ class Testing:
 
         The same window and worker a level test uses, asked for the other kind
         of run: the game is booted straight onto the map with a fabricated
-        save whose tables :func:`~shiny_mushroom.overworld.save_tables`
-        derives from the marks, standing where the middle-click marker says.
+        save whose tables :func:`~shiny_mushroom.overworld_snapshot.save_tables`
+        derives from the marks, standing where the marker R put says.
 
         The run carries the level document too, so it is refused and warned
         about on exactly the terms :meth:`test_level` gives.
@@ -261,7 +264,7 @@ class Testing:
             return
         if not self._may_export():
             return
-        if BuildDialog.run(project, self) is None:
+        if self._run_build(project) is None:
             # Nothing to add: the dialog is still up with asar's complaint on
             # it, which is the only thing that says why there is no cartridge.
             return
@@ -398,6 +401,10 @@ class Testing:
         """
         if self._path is None:
             return
+        # A song being auditioned stops: the run about to start has sound of
+        # its own, and two machines heard at once is neither. The player is
+        # kept, since the Audio window it belongs to is still open.
+        self._stop_audition()
         # A cartridge run carries nothing the editor holds, so the notice --
         # which says which held edit could not be patched in -- has nothing to
         # answer for, and left standing it would be the last run's.
@@ -504,8 +511,8 @@ class Testing:
         reading -- a build is owed -- but it is none of them and does not
         take their words: the cartridge is simply older than the source it was
         built from. It is said only when there is nothing more immediate to
-        say instead. :data:`RAW_FILES` is filed for the same reason and never
-        said at all: every run patches a raw graphics file in, so the run is
+        say instead. :data:`CARRIED_FILES` is filed for the same reason and
+        never said at all: every run patches those files in, so the run is
         showing the edit and has nothing to report.
         """
         held = self._skipped.get(BUILD_ONLY, ())
@@ -513,7 +520,7 @@ class Testing:
         parts = [
             part
             for source in sorted(self._skipped)
-            if source not in (BUILD_ONLY, SOURCE_FILES, RAW_FILES, DISASSEMBLY)
+            if source not in (BUILD_ONLY, SOURCE_FILES, CARRIED_FILES, DISASSEMBLY)
             for part in self._skipped[source]
         ]
         if parts or sources or held:
@@ -669,6 +676,73 @@ class Testing:
         """:meth:`test_patches`' body, inside its one reading of the overlay."""
         assert self._snapshot is not None and self._rom is not None
         return self._all_patches(entrance=self._entrance_patch())
+
+    # -- where a run starts ----------------------------------------------------
+    #
+    # Test state, never level data: SMW's entrance cannot express an arbitrary
+    # position, nothing here is written to a file, and the level on disk is
+    # untouched by it -- see `MainWindow._test_start`. The R key that
+    # moves it is dispatched by mode in the window; what the key means is
+    # here.
+
+    def _test_start_for(self, level: int | None = None) -> PlayerPosition | None:
+        """Where a test of ``level`` starts, or None to use its own entrance."""
+        if level is None:
+            level = self._level
+        return None if level is None else self._test_start.get(level)
+
+    def _player_at(self) -> PlayerPosition | None:
+        """Where the player marker is.
+
+        The override if there is one, and otherwise what the game itself worked
+        out during the load. None when there is no level to stand in.
+
+        Both are :class:`~shiny_mushroom.level_geometry.PlayerPosition`, which is what
+        lets this have one return type at all: the override arrives from R
+        over a floor and the spawn from the game's own ``$0096``, and only the
+        first of those needs converting.
+        """
+        if self._snapshot is None:
+            return None
+        override = self._test_start_for()
+        return self._snapshot.spawn if override is None else override
+
+    def _set_test_start(self, pos: QPoint) -> None:
+        """R: move the test start to the block under the pointer.
+
+        Snapped to the block grid and to its floor, so the player stands on
+        what was pointed at rather than inside it -- a level is built out of these
+        blocks, and a start that is repeatable is worth more here than one that
+        is exact to the pixel.
+
+        **This is the one place a floor is meant**, and so the one place that
+        converts. The key says "his feet here"; everything downstream -- the
+        marker, the entrance patch, the game -- means ``$0096``, which sits
+        above them. :meth:`~shiny_mushroom.level_geometry.PlayerPosition.standing_on`
+        is that conversion and the only way in.
+
+        R over the block he already stands on clears the override and puts
+        him back at the level's own entrance, which is the only way back and
+        is why it is the same key rather than a menu item.
+        """
+        if self._snapshot is None or self._level is None:
+            return
+        block_x = (pos.x() // BLOCK) * BLOCK
+        floor_y = (pos.y() // BLOCK) * BLOCK + BLOCK
+        start = PlayerPosition.standing_on(block_x, floor_y)
+        if self._player_at() == start:
+            self._test_start.pop(self._level, None)
+            where = "the level's own entrance"
+        else:
+            self._test_start[self._level] = start
+            where = hexspot(start.x, start.feet, 4)
+        # A repaint, not a redraw. The marker has *moved*, which used to mean
+        # drawing the level again -- the one buffer was written into and never
+        # cleared, so painting him at the new place left him at the old one too.
+        # `_show_picture` now composes from a clean copy every time, so his old
+        # pixels were never in it.
+        self._show_picture()
+        self.statusBar().showMessage(f"Test start: {where}", 4000)
 
     def _entrance_patch(self) -> dict[int, bytes]:
         """The test start's override of this level's entrance, where one is

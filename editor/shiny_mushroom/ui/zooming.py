@@ -1,18 +1,17 @@
 """Whole-number zoom, shared by every window that magnifies a sheet of pixels.
 
-The graphics files' tile sheet, the Map16 editor's block sheet and its VRAM
-picker are all the same arrangement: a picture drawn at a whole multiple of
-its own pixels, scrolled inside an area smaller than it is, with one control
-saying how large. What that arrangement needs -- a ladder of zooms, a picker
-that steps it, Ctrl and the wheel over the picture, and a scroll position that
-holds still while the picture grows under it -- is here rather than in each
-window, because a window that wrote its own got a different half of it each
-time.
+The graphics files' tile sheet, the Map16 editor's VRAM picker and the
+pixel editor's canvas are all the same arrangement: a picture drawn at a
+whole multiple of its own pixels, scrolled inside an area smaller than it
+is, with one control saying how large. What that arrangement needs -- a
+ladder of zooms, a picker that steps it, Ctrl and the wheel over the
+picture, and a scroll position that holds still while the picture grows
+under it -- is here rather than in each window, because a window that wrote
+its own got a different half of it each time.
 
 **A picker owns no picture.** It is *given* the pictures that follow it
-(:meth:`ZoomPicker.drives`), which is what lets one setting drive several: the
-Map16 editor's two grids are one zoom over two widgets, and neither of them
-knows the other is there.
+(:meth:`ZoomPicker.drives`), which is what lets one setting drive several
+widgets without any of them knowing the others are there.
 
 **Every zoom is anchored on something.** :class:`ZoomedArea` holds the pixel
 under the pointer where it is, and the middle of the view when the zoom came
@@ -20,10 +19,17 @@ from the picker instead -- the same rule, and the same reason, as the canvas's
 viewport (:mod:`shiny_mushroom.ui.canvas_view`): zooming in on something must
 not also mean finding it again afterwards.
 
-**Hold space, drag** pans, as it does on the canvas's viewport and by the same
-rules: the key is claimed while the pointer is over the view whatever has the
-focus, the drag never reaches the picture as a gesture, and the hand is shown
-on the pointer for as long as the key is down.
+**Middle-drag, or hold space and drag,** pans, as it does on the canvas's
+viewport: both are a :class:`~shiny_mushroom.ui.panning.PanningArea`, which
+is where the gesture is written.
+
+**The rungs are what the reader asks for.** "3x" on a 150% screen is drawn at
+five physical pixels a source pixel -- the nearest whole number to four and a
+half -- because a zoom that is not whole in physical pixels draws a sheet of
+tiles as uneven columns (:mod:`~shiny_mushroom.ui.device_pixels`). The picker
+keeps offering and showing the rungs; the picture lands each on the screen,
+and :class:`ZoomedArea` holds its anchor by the zoom the picture is actually
+drawn at (:attr:`Zoomable.logical_zoom`).
 
 The float ladder the level canvas zooms by is its own
 (:data:`~shiny_mushroom.ui.canvas.ZOOM_LEVELS`, shown as a percentage by
@@ -37,15 +43,11 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
-from PySide6.QtWidgets import (
-    QApplication,
-    QComboBox,
-    QScrollArea,
-    QSizePolicy,
-    QWidget,
-)
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QCursor, QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QComboBox, QSizePolicy, QWidget
+
+from shiny_mushroom.ui.panning import PanningArea
 
 #: One detent of a mouse wheel, in eighths of a degree -- Qt's unit for
 #: ``angleDelta``.
@@ -75,6 +77,12 @@ class Zoomable(Protocol):
 
     @property
     def zoom(self) -> int: ...
+
+    @property
+    def logical_zoom(self) -> float:
+        """Logical pixels per source pixel as drawn: the rung made whole in
+        physical pixels, over the screen's ratio."""
+        ...
 
     def set_zoom(self, zoom: int, /) -> None: ...
 
@@ -171,7 +179,7 @@ class ZoomPicker(QComboBox):
         self.zoom_changed.emit(self.zoom)
 
 
-class ZoomedArea(QScrollArea):
+class ZoomedArea(PanningArea):
     """A scroll area over a picture the pointer can zoom.
 
     **Ctrl and the wheel** step the picker's ladder, anchored on the pointer.
@@ -181,17 +189,13 @@ class ZoomedArea(QScrollArea):
 
     **Every move of the picker is followed**, whether it came from here, from
     the box or from another view the same picker drives: a change from
-    somewhere else holds the middle of this view, so the second of two grids
-    on one setting does not jump while the first is being zoomed.
+    somewhere else holds the middle of this view, so a second view on one
+    setting does not jump while the first is being zoomed.
 
-    **Hold space, drag** pans. The rules are the level viewport's
-    (:class:`~shiny_mushroom.ui.canvas_view.CanvasView`), since a gesture that
-    means one thing on one picture has to mean it on every picture: the pointer
-    arms it rather than the focus, so the key is watched for the whole
-    application while the pointer is over this view and claimed from whatever
-    else it was aimed at in this window; a press while it is held begins a pan
-    that the picture never sees, so it cannot be mistaken for a click; and
-    letting go of the key, or the window losing its activation, ends it.
+    **Middle-drag, or hold space and drag,** pans, as
+    :class:`~shiny_mushroom.ui.panning.PanningArea` says. What this view adds
+    is giving the picture its own cursor back afterwards: a canvas that shows
+    a cross has to get it back when the hand comes off.
 
     The picture is sized by itself rather than by the area
     (``setWidgetResizable(False)``): a sheet is exactly as large as its pixels
@@ -209,20 +213,8 @@ class ZoomedArea(QScrollArea):
         self._picture = picture
         self._picker = picker
         self._wheel = WheelSteps()
-        # The pan: whether space is down, where a drag began in screen
-        # pixels and the scroll it began from, whether the application's
-        # keys are being watched, and the cursor the picture wore before the
-        # hand went over it -- a canvas that shows a cross has to get it back.
-        self._pan_held = False
-        self._pan_origin: QPoint | None = None
-        self._pan_scroll = (0, 0)
-        self._watching = False
-        self._picture_cursor = None
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        #: The zoom this view was last held at -- what the next change is
-        #: measured from. Per view rather than per picker: one picker drives
-        #: several, and each holds a point of its own.
-        self._at = picker.zoom
+        #: The cursor the picture wore before the hand went over it.
+        self._picture_worn: QCursor | None = None
         #: What to hold through the change this view is asking for, in
         #: viewport pixels; ``None`` for one that came from somewhere else,
         #: which holds the middle instead.
@@ -233,6 +225,11 @@ class ZoomedArea(QScrollArea):
         #: would zoom out onto a different part of the picture.
         self._scrolled = (0, 0)
         picker.drives(picture)
+        #: The zoom this view was last held at, as the picture draws it --
+        #: what the next change is measured from. Per view rather than per
+        #: picker: one picker drives several, and each holds a point of its
+        #: own.
+        self._at = picture.logical_zoom
         picker.zoom_changing.connect(self._picker_moving)
         picker.zoom_changed.connect(self._picker_moved)
         self.setWidget(picture)
@@ -240,174 +237,26 @@ class ZoomedArea(QScrollArea):
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    # -- panning ----------------------------------------------------------------
-
-    @property
-    def panning(self) -> bool:
-        """Whether a pan drag is in progress."""
-        return self._pan_origin is not None
-
-    @property
-    def pan_held(self) -> bool:
-        """Whether space is down over this view."""
-        return self._pan_held
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        # Auto-repeat ignored on both edges: holding space is one gesture.
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._set_pan_held(True)
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._set_pan_held(False)
-            event.accept()
-            return
-        super().keyReleaseEvent(event)
-
-    def focusOutEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        # The release of a key held while the focus moves goes elsewhere, so
-        # a space held across it would otherwise still read as held.
-        self._set_pan_held(False)
-        super().focusOutEvent(event)
-
-    def enterEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        super().enterEvent(event)
-        self._watch_the_keyboard()
-
-    def leaveEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        super().leaveEvent(event)
-        self._watch_the_keyboard()
+    # -- the picture's cursor -----------------------------------------------------
 
     def _set_pan_held(self, held: bool) -> None:
-        if held and not self._pan_held:
+        # Not mid-drag: a middle-drag already took the picture's own, and
+        # what it wears now is the hand.
+        if held and not self._pan_held and not self.panning:
             picture = self.widget()
-            self._picture_cursor = picture.cursor() if picture is not None else None
-        self._pan_held = held
-        if not held:
-            self._pan_origin = None
-        self._watch_the_keyboard()
-        self._apply_cursor()
+            self._picture_worn = picture.cursor() if picture is not None else None
+        super()._set_pan_held(held)
 
-    def _watch_the_keyboard(self) -> None:
-        """Listen to the whole application's keys only while a space press
-        could be this view's: the pointer over it, or a hold already claimed
-        whose release is owed wherever the pointer has gone since."""
-        wanted = self._pan_held or self.underMouse()
-        if wanted == self._watching:
-            return
-        application = QApplication.instance()
-        if application is None:
-            return
-        self._watching = wanted
-        if wanted:
-            application.installEventFilter(self)
-        else:
-            application.removeEventFilter(self)
+    def _begin_pan(self, event: QMouseEvent) -> bool:
+        # A middle-drag puts the hand on without space, so the picture's own
+        # cursor is taken here instead.
+        if not self._pan_held and not self.panning and self._pans(event):
+            picture = self.widget()
+            self._picture_worn = picture.cursor() if picture is not None else None
+        return super()._begin_pan(event)
 
-    def _apply_cursor(self) -> None:
-        picture = self.widget()
-        if self.panning:
-            shape = Qt.CursorShape.ClosedHandCursor
-        elif self._pan_held:
-            shape = Qt.CursorShape.OpenHandCursor
-        else:
-            self.viewport().unsetCursor()
-            if picture is not None:
-                if self._picture_cursor is not None:
-                    picture.setCursor(self._picture_cursor)
-                else:
-                    picture.unsetCursor()
-            return
-        self.viewport().setCursor(shape)
-        if picture is not None:
-            picture.setCursor(shape)
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        """Space aimed elsewhere in this window while the pointer is here, the
-        window deactivating under a held key, and the picture's own mouse
-        while a pan is armed. ``setWidget`` already installs this filter on
-        the picture for the scroll area's own bookkeeping; the base call
-        keeps that working."""
-        kind = event.type()
-        if kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            if self._claim_space_elsewhere(watched, event):
-                return True
-        elif kind == QEvent.Type.WindowDeactivate and watched is self.window():
-            self._set_pan_held(False)
-        elif watched is self.widget() and self._navigate(event):
-            return True
-        return super().eventFilter(watched, event)
-
-    def _claim_space_elsewhere(self, watched: QObject, event: QKeyEvent) -> bool:
-        """Take a space press aimed at another widget of this window while
-        the pointer is over this view; and the release of a hold so claimed,
-        wherever the pointer has gone since."""
-        if event.key() != Qt.Key.Key_Space or event.isAutoRepeat():
-            return False
-        if self.hasFocus():
-            return False
-        window = self.window()
-        if not (
-            isinstance(watched, QWidget)
-            and (watched is window or window.isAncestorOf(watched))
-        ):
-            return False
-        if event.type() == QEvent.Type.KeyRelease:
-            if not self._pan_held:
-                return False
-            self._set_pan_held(False)
-            return True
-        if not self.underMouse():
-            return False
-        self._set_pan_held(True)
-        return True
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        if not self._navigate(event):
-            super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        if not self._navigate(event):
-            super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        if not self._navigate(event):
-            super().mouseReleaseEvent(event)
-
-    def _navigate(self, event: QEvent) -> bool:
-        """Handle ``event`` as a pan, reporting whether it was consumed."""
-        kind = event.type()
-        if kind == QEvent.Type.MouseButtonPress:
-            # Any click in the view is a claim on the keyboard too, so a
-            # space pressed afterwards reaches here by Qt's own delivery.
-            self.setFocus(Qt.FocusReason.MouseFocusReason)
-            if not self._pan_held or event.button() != Qt.MouseButton.LeftButton:
-                return False
-            # Screen coordinates, and the scroll they started from, so the
-            # drag cannot chase itself as the content moves under the pointer.
-            self._pan_origin = event.globalPosition().toPoint()
-            self._pan_scroll = (
-                self.horizontalScrollBar().value(),
-                self.verticalScrollBar().value(),
-            )
-            self._apply_cursor()
-            return True
-        if kind == QEvent.Type.MouseMove and self.panning:
-            delta = event.globalPosition().toPoint() - self._pan_origin
-            # Subtracted: the content follows the pointer, so the window onto
-            # it moves the other way.
-            self.horizontalScrollBar().setValue(self._pan_scroll[0] - delta.x())
-            self.verticalScrollBar().setValue(self._pan_scroll[1] - delta.y())
-            return True
-        if kind == QEvent.Type.MouseButtonRelease and self.panning:
-            # The drag ends; the key does not, so the hand stays open.
-            self._pan_origin = None
-            self._apply_cursor()
-            return True
-        return False
+    def _picture_cursor(self) -> QCursor | None:
+        return self._picture_worn
 
     # -- zooming ----------------------------------------------------------------
 
@@ -440,15 +289,18 @@ class ZoomedArea(QScrollArea):
             self.verticalScrollBar().value(),
         )
 
-    def _picker_moved(self, zoom: int) -> None:
+    def _picker_moved(self, _zoom: int) -> None:
         """The picker moved -- here, in another view it drives, or in the box
         itself -- and the picture is already the new size: hold whatever this
         view was asked to hold, or the middle of it.
 
         Every view the picker drives is told, which is what keeps a second
-        one from jumping when the first is zoomed.
+        one from jumping when the first is zoomed. Measured by the zoom the
+        picture draws at rather than the rung, which on a scaled screen is
+        not the rung's own multiple.
         """
-        before, self._at = self._at, zoom
+        before, self._at = self._at, self._picture.logical_zoom
+        zoom = self._at
         if before != zoom:
             held = self._anchor if self._anchor is not None else self._middle()
             self._hold(held, before, zoom)
@@ -456,7 +308,7 @@ class ZoomedArea(QScrollArea):
     def _middle(self) -> QPoint:
         return self.viewport().rect().center()
 
-    def _hold(self, anchor: QPoint, before: int, after: int) -> None:
+    def _hold(self, anchor: QPoint, before: float, after: float) -> None:
         """Scroll so that whatever was under ``anchor`` at the ``before`` zoom
         is under it at the ``after`` one.
 

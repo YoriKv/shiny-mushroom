@@ -48,39 +48,68 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
+from shiny_mushroom import (
+    arrival,
+    extended_header,
+    layer3,
+    level_dimensions,
+    lunar_magic,
+    secondary_header,
+)
 from shiny_mushroom.header import field_value
-from shiny_mushroom.level import Geometry
+from shiny_mushroom.level_geometry import (
+    BACKGROUND_COLUMNS,
+    PAGED_BACKGROUND_ROWS,
+    Geometry,
+    background_rows_of,
+)
 from shiny_mushroom.objects import LevelObject, encode_objects, parse_objects
 from shiny_mushroom.sprites import (
     Sprite,
     UnencodableSprite,
     encode_sprites,
     parse_sprites,
+    sprite_shape,
 )
+from smw_tools.custom_tiles import ABSENT_BACKGROUND_TILE, BACKGROUND_PAGE
 from smw_tools.level_graphics import ROW_BYTES as GRAPHICS_ROW_BYTES
 from smw_tools.level_graphics import decode as decode_graphics
 from smw_tools.level_graphics import effective as effective_graphics
+
+#: A paged background's entries -- two halves of sixteen columns by
+#: thirty-two rows -- and one half's width.
+BACKGROUND_HALF_COLUMNS = BACKGROUND_COLUMNS // 2
+PAGED_BACKGROUND_ENTRIES = BACKGROUND_COLUMNS * PAGED_BACKGROUND_ROWS
 
 #: A record of either stream. The two have no common base class and do not want
 #: one -- an object and a sprite share a position and nothing else -- so this is
 #: the name for "one of the things a selection can hold".
 Record = LevelObject | Sprite
 
-#: How deep the undo stack goes. Each entry is a level's two record lists, which
-#: is tens of kilobytes for the largest level in the cartridge, so this is a
-#: bound on a session's memory rather than on anyone's patience.
-HISTORY_DEPTH = 200
+
+def _checked(data: bytes, size: int, what: str) -> bytes:
+    """``data`` as a per-level table row is held here: empty, or exactly
+    ``size`` bytes -- refused where the document is made rather than where a
+    dialog first builds a record over it."""
+    data = bytes(data)
+    if data and len(data) != size:
+        raise ValueError(f"a level's {what} is {size} bytes or none, not {len(data)}")
+    return data
 
 
-def _checked_graphics(graphics: bytes) -> bytes:
-    """``graphics`` as :attr:`Level.graphics` holds it: empty, or one row."""
-    graphics = bytes(graphics)
-    if graphics and len(graphics) != GRAPHICS_ROW_BYTES:
-        raise ValueError(
-            f"a level's graphics row is {GRAPHICS_ROW_BYTES} bytes or none, "
-            f"not {len(graphics)}"
-        )
-    return graphics
+#: Each per-level table row the document carries, with the size its record
+#: has: what :meth:`Level.__post_init__` checks and :meth:`Level.with_bytes`
+#: writes. The header is not among them -- a level built by hand carries
+#: none, and its readers take a short one.
+_ROWS = {
+    "secondary": (secondary_header.SIZE, "secondary header"),
+    "lunar_magic": (lunar_magic.SIZE, "Lunar Magic settings"),
+    "arrivals": (arrival.SIZE, "entrances"),
+    "layer3": (layer3.SIZE, "Layer 3 settings"),
+    "extended_header": (extended_header.SIZE, "music and time"),
+    "dimensions": (level_dimensions.SIZE, "dimensions byte"),
+    "graphics": (GRAPHICS_ROW_BYTES, "graphics row"),
+}
 
 
 @dataclass(frozen=True)
@@ -133,16 +162,20 @@ class Level:
     #: every :class:`Level` in a test that is not about the header.
     header: bytes = b""
 
-    #: The sprite stream's first byte: the sprite memory setting and the
-    #: buoyancy flag. Not a record, not read by anything here, and carried so
-    #: the stream can be rewritten without losing it.
+    #: The sprite stream's first byte: the sprite memory setting, the buoyancy
+    #: flags and -- on a cartridge with the ``level-dimensions`` feature -- the
+    #: list-format bit. Not a record, and read here for that bit alone: it
+    #: decides how the sprite stream is written and read back
+    #: (:meth:`streams`, :meth:`with_sprite_header`), and the rest of it is
+    #: carried so the stream can be rewritten without losing it.
     sprite_header: int = 0
 
     #: The level's Layer 2 *background*: the repeating two-screen pattern as
-    #: its tilemap's low bytes, in the buffer's own order -- two 16x27 screens
-    #: side by side. Low bytes alone because that is all the stored stream can
-    #: say: which Map16 page the whole pattern reads from is decided by where
-    #: the stream sits in ROM, not by anything in it.
+    #: its tilemap's low bytes, in the buffer's own order -- two halves of
+    #: sixteen columns, twenty-seven rows each for a stock background and
+    #: thirty-two for a paged one (:attr:`paged_background`). A stock
+    #: background's stored stream says the low bytes alone: which page the
+    #: whole pattern reads from is decided by where the stream sits in ROM.
     #:
     #: Part of the document for the same reason the header is: held beside it,
     #: an undo would take back the records and leave the background. What makes
@@ -154,6 +187,13 @@ class Level:
     #: :attr:`layer2_objects` is what it holds -- and for a level built by hand
     #: to ask a question about records.
     layer2: bytes = b""
+
+    #: The background's high bytes, one per entry of :attr:`layer2`: each
+    #: tile's background page less ``$80``. A stock background's are one page
+    #: throughout, as the loader fills them, and are never saved; a paged
+    #: background's are its second plane. Empty where :attr:`layer2` is, and
+    #: for a document built without them, which reads as page ``$80``.
+    layer2_high: bytes = b""
 
     #: The level's Layer 2 as **records**, for the twenty-six level numbers
     #: whose Layer 2 pointer names an object stream rather than a background.
@@ -193,35 +233,70 @@ class Level:
     #: no operation here minds -- nothing reads a bit of it.
     secondary: bytes = b""
 
-    #: The four bytes Lunar Magic adds to the secondary header, in table
-    #: order (:mod:`shiny_mushroom.lunar_magic`), where the project's
-    #: cartridge keeps them -- the ``lunar-magic-levels`` feature's tables.
-    #: Part of the document for the reason the secondary header is, saved
-    #: through the ``levels.lunar_magic_*`` asm regions the same way, and
-    #: empty on a cartridge without the tables, which no operation minds.
+    #: The level's own three Lunar Magic bytes, in table order
+    #: (:mod:`shiny_mushroom.lunar_magic`), where the project's cartridge
+    #: keeps them -- the ``lunar-magic-levels`` feature's tables. Part of
+    #: the document for the reason the secondary header is, saved through
+    #: the ``levels.lunar_magic_*`` asm regions the same way, and empty on a
+    #: cartridge without the tables, which no operation minds.
     lunar_magic: bytes = b""
 
-    #: The four bytes the ``layer3-settings`` feature keeps per level: how
-    #: this level's Layer 3 scrolls, where it starts and which screen it is
-    #: drawn on (:mod:`shiny_mushroom.layer3`). Part of the document for the
-    #: same reason, saved through the ``levels.layer3_*`` regions the same
-    #: way, and empty on a cartridge without the tables.
+    #: The level's main and midway rows of the same feature's arrival table
+    #: (:mod:`shiny_mushroom.arrival`), which is what places the player on
+    #: such a cartridge -- the secondary header's entrance bits then decide
+    #: nothing. Saved through the ``levels.arrivals`` asm region, and empty
+    #: on a cartridge without the table.
+    arrivals: bytes = b""
+
+    #: Four of the seven bytes the ``extended-level-header`` feature keeps
+    #: per level: how this level's Layer 3 scrolls, where it starts and which
+    #: screen it is drawn on (:mod:`shiny_mushroom.layer3`). Part of the
+    #: document for the same reason, saved through the ``levels.layer3_*``
+    #: regions the same way, and empty on a cartridge without the tables.
     layer3: bytes = b""
 
-    #: The level's own graphics: the eight-byte row the ``level-graphics``
-    #: feature keeps per level number -- which file each of FG1, FG2, BG1,
-    #: FG3, SP1-SP4 loads, ``$FF`` where the slot keeps the file the header's
-    #: tileset would load (:mod:`smw_tools.level_graphics`). Part of the
-    #: document for the reason the secondary header is: one undo stack, one
-    #: save. Like it, held in the *cartridge's* table rather than in the
-    #: level's container, so a save writes it as a file of the level's own
-    #: beside a regenerated fragment.
+    #: The extended header's other three: the music value this level names
+    #: for itself and the three digits its clock starts at, with the flag
+    #: saying whether they are written on every entry
+    #: (:mod:`shiny_mushroom.extended_header`). Saved through the
+    #: ``levels.music``, ``levels.time_digits`` and ``levels.time_setting``
+    #: regions, and empty on a cartridge without the tables.
+    extended_header: bytes = b""
+
+    #: The level's dimensions byte -- which of the ``level-dimensions``
+    #: feature's heights a horizontal level is and whether its bottom row is
+    #: shown (:mod:`shiny_mushroom.level_dimensions`). Part of the document
+    #: for the reason the secondary header is, saved through the
+    #: ``levels.level_dimensions`` region the same way, and empty on a
+    #: cartridge without the table. The byte is also what :attr:`shape`'s
+    #: rows come from, so an edit to it comes in with a shape, as a header
+    #: edit does.
+    dimensions: bytes = b""
+
+    #: The level's own graphics: the sixteen-word row the ``level-graphics``
+    #: feature reads per level number -- which file each of FG1-FG3,
+    #: BG1-BG3, SP1-SP4, AN2, LG1-LG4 and LT3 loads, ``$FFFF`` where the slot
+    #: keeps the file the header's tileset would load
+    #: (:mod:`smw_tools.level_graphics`). Part of the document for the reason
+    #: the secondary header is: one undo stack, one save. Held in the level's
+    #: own container -- its ExGFX words -- so a save writes it in the same
+    #: rewrite as the streams, and the build derives the cartridge's table
+    #: from the containers.
     #:
     #: Empty for a level with no row -- every slot the tileset's -- and for a
-    #: level built by hand to ask a question about records. An all-``$FF``
+    #: level built by hand to ask a question about records. An all-``$FFFF``
     #: row and no row are the same level, and :meth:`with_graphics` keeps
     #: them apart only as bytes.
     graphics: bytes = b""
+
+    #: The level's own animations: its Layer 1 container's region 6 as it
+    #: stands -- this project's form (:func:`smw_tools.level_animations.region`),
+    #: a table Lunar Magic wrote and Import .mwl has not converted, or empty
+    #: for a container with none. Part of the document for the graphics
+    #: row's reason -- one undo stack, one save -- and written back into the
+    #: same container in the same rewrite; held whole rather than decoded,
+    #: so a region nothing edited is saved byte for byte.
+    animation: bytes = b""
 
     #: Whether the cartridge these records are for reads the second extra bit
     #: as the custom-sprite flag -- see :attr:`shiny_mushroom.sprites.Sprite.custom`.
@@ -230,6 +305,12 @@ class Level:
     #: re-encoded stream, and a rebuild that forgot the flag would strip
     #: every custom sprite's name and picture on the first move.
     custom_sprites: bool = False
+
+    #: Whether the cartridge reads the sprite header's bit 5 as Lunar Magic's
+    #: list format -- see :data:`shiny_mushroom.sprites.NEW_LIST` -- for the
+    #: reason :attr:`custom_sprites` is a property of the document: every
+    #: reparse has to read the list the way the first read did.
+    sprite_lists: bool = False
 
     #: How many extra bytes each custom number's records carry -- the
     #: loader's stride, from the built cartridge's own count table, and a
@@ -254,6 +335,10 @@ class Level:
     #: placed and undone along the way.
     next_uid: int = field(default=1, compare=False)
 
+    def __post_init__(self) -> None:
+        for name, (size, what) in _ROWS.items():
+            object.__setattr__(self, name, _checked(getattr(self, name), size, what))
+
     # -- reading one in -----------------------------------------------------
 
     @classmethod
@@ -267,20 +352,26 @@ class Level:
         layer2_objects: bytes = b"",
         layer2_header: bytes = b"",
         secondary: bytes = b"",
+        layer2_high: bytes = b"",
         graphics: bytes = b"",
+        animation: bytes = b"",
         custom_sprites: bool = False,
         extra_counts: Mapping[int, int] = {},
         custom_names: Mapping[int, str] = {},
         lunar_magic: bytes = b"",
         layer3: bytes = b"",
+        extended_header: bytes = b"",
+        dimensions: bytes = b"",
+        sprite_lists: bool = False,
+        arrivals: bytes = b"",
     ) -> Level:
         """Read both of a level's streams, stamping every record with an id.
 
         ``objects`` starts at the first record -- the five header bytes are the
         level's, not the stream's, and come in separately as ``header`` -- and
         ``sprites`` starts at its header byte, which is exactly what
-        :func:`~shiny_mushroom.rom_patches.object_stream` and
-        :func:`~shiny_mushroom.rom_patches.sprite_stream` hand back.
+        :func:`~shiny_mushroom.cart_image.object_stream` and
+        :func:`~shiny_mushroom.cart_image.sprite_stream` hand back.
 
         ``header`` is optional because a level built to ask a question about
         records does not have one and should not have to invent five bytes to
@@ -292,13 +383,13 @@ class Level:
         every other level. It is read under the same ``shape``: a Layer 2 level
         is the same geometry drawn into the other half of the buffer.
 
-        ``graphics`` is the level's own eight-byte graphics row where the
+        ``graphics`` is the level's own sixteen-word graphics row where the
         project or the cartridge holds one -- see :attr:`graphics` -- and
-        empty otherwise; a length other than 0 or 8 is refused.
+        empty otherwise; a length other than 0 or the row's 32 bytes is refused.
         """
         parsed_objects = parse_objects(objects, shape)
         parsed_sprites = parse_sprites(
-            sprites, shape, custom_sprites, extra_counts, custom_names
+            sprites, shape, custom_sprites, extra_counts, custom_names, sprite_lists
         )
         uid = 1
         stamped_objects = []
@@ -322,13 +413,19 @@ class Level:
             header=bytes(header),
             sprite_header=sprites[0] if sprites else 0,
             layer2=bytes(layer2),
+            layer2_high=bytes(layer2_high) if layer2 else b"",
             layer2_objects=tuple(stamped_layer2),
             layer2_header=bytes(layer2_header),
             secondary=bytes(secondary),
             lunar_magic=bytes(lunar_magic),
+            arrivals=bytes(arrivals),
             layer3=bytes(layer3),
-            graphics=_checked_graphics(graphics),
+            extended_header=bytes(extended_header),
+            dimensions=bytes(dimensions),
+            graphics=bytes(graphics),
+            animation=bytes(animation),
             custom_sprites=custom_sprites,
+            sprite_lists=sprite_lists,
             extra_counts=dict(extra_counts),
             custom_names=dict(custom_names),
             next_uid=uid,
@@ -415,7 +512,9 @@ class Level:
         """
         return (
             encode_objects(self.objects, self.shape)[0],
-            encode_sprites(self.sprites, self.shape, self.sprite_header),
+            encode_sprites(
+                self.sprites, self.shape, self.sprite_header, self.sprite_lists
+            ),
         )
 
     def layer2_stream(self) -> bytes:
@@ -613,48 +712,120 @@ class Level:
             return changed
         return changed._rebuild(self.objects, self.sprites, self.layer2_objects)
 
-    def with_secondary(self, secondary: bytes) -> Level:
-        """This level with different secondary-header bytes.
+    def with_bytes(self, name: str, data: bytes) -> Level:
+        """This level with the per-level table row ``name`` -- one of
+        :data:`_ROWS` -- replaced by ``data``.
 
-        An ordinary edit for the reason a header edit is -- the four bytes are
-        part of the document -- and simpler than one: nothing about the streams
-        depends on them, so no rebuild. Where the level's *entrance* lands is
-        the loader's business, re-read from the patched preview.
+        An ordinary edit for the reason a header edit is -- the row is part
+        of the document -- and simpler than one: nothing about the streams
+        depends on it, so no rebuild. ``self`` where nothing changes, which
+        is what keeps an untouched section out of the undo stack.
         """
-        secondary = bytes(secondary)
-        if secondary == self.secondary:
+        data = _checked(data, *_ROWS[name])
+        if data == getattr(self, name):
             return self
-        return replace(self, secondary=secondary)
+        return replace(self, **{name: data})
+
+    def with_secondary(self, secondary: bytes) -> Level:
+        """This level with different secondary-header bytes. Where the
+        level's *entrance* lands is the loader's business, re-read from the
+        patched preview."""
+        return self.with_bytes("secondary", secondary)
 
     def with_lunar_magic(self, lunar_magic: bytes) -> Level:
-        """This level with different Lunar Magic settings bytes -- an
-        ordinary edit exactly as a secondary-header edit is."""
-        lunar_magic = bytes(lunar_magic)
-        if lunar_magic == self.lunar_magic:
-            return self
-        return replace(self, lunar_magic=lunar_magic)
+        """This level with different Lunar Magic settings bytes."""
+        return self.with_bytes("lunar_magic", lunar_magic)
+
+    def with_arrivals(self, arrivals: bytes) -> Level:
+        """This level with different main and midway entrance rows."""
+        return self.with_bytes("arrivals", arrivals)
 
     def with_layer3(self, layer3: bytes) -> Level:
-        """This level with different Layer 3 settings bytes -- an ordinary
-        edit exactly as a secondary-header edit is."""
-        layer3 = bytes(layer3)
-        if layer3 == self.layer3:
+        """This level with different Layer 3 settings bytes."""
+        return self.with_bytes("layer3", layer3)
+
+    def with_extended_header(self, extended_header: bytes) -> Level:
+        """This level with a different music and time limit."""
+        return self.with_bytes("extended_header", extended_header)
+
+    def with_sprite_header(self, sprite_header: int) -> Level | None:
+        """This level with a different sprite header byte.
+
+        An edit like a header edit, and rebuilt like one: the byte decides
+        the list's format, so the records are re-encoded under it and read
+        straight back -- which is also what stamps every sprite with whether
+        the list now reaches the rows past its own five bits.
+        """
+        if sprite_header == self.sprite_header:
             return self
-        return replace(self, layer3=layer3)
+        changed = replace(self, sprite_header=sprite_header & 0xFF)
+        return changed._rebuild(self.objects, self.sprites, self.layer2_objects)
+
+    def with_dimensions(self, dimensions: bytes, shape: Geometry) -> Level | None:
+        """This level with a different dimensions byte, and the shape it
+        gives the level -- which is why this is :meth:`with_header`'s shape
+        rather than :meth:`with_secondary`'s field assignment: the rows the
+        records are placed in are the byte's, and a change of them rewrites
+        every record at the block coordinates it already has."""
+        dimensions = bytes(dimensions)
+        if dimensions == self.dimensions and shape == self.shape:
+            return self
+        changed = replace(self, dimensions=dimensions, shape=shape)
+        if shape == self.shape:
+            return changed
+        return changed._rebuild(self.objects, self.sprites, self.layer2_objects)
+
+    def screens_placed(self) -> tuple[int, int]:
+        """How far along the level each object layer reaches: one past the
+        furthest screen a Layer 1 object sits on, and the same for the Layer
+        2 objects, zero for a layer with none.
+
+        What a height has to leave room for. The tile buffer holds a fixed
+        number of bytes, a screen costs the height's worth of them, and an
+        object on a screen past the last that fits is written past the
+        buffer's end -- the loader's sixteen-bit pointer wraps into low RAM,
+        over the stack and the game's state. Objects only: a command writes
+        nothing to the buffer -- a screen exit acts on its screen and a jump
+        moves the cursor for the objects after it, which count for
+        themselves -- and sprites are never buffered at all, so a sprite past
+        the last screen is merely never spawned.
+        """
+
+        def reach(objects: tuple[LevelObject, ...]) -> int:
+            # An object reaches the screen its far corner is on, not the one its
+            # record names: the loader writes the whole footprint, so a
+            # sixteen-wide object at a screen's last column draws its right half
+            # into the next screen. `width` and `height` are the format's own
+            # claim -- the ``$01``-``$0E`` family's rectangle -- and one block
+            # for an object whose extent only the cartridge knows, which then
+            # counts by its origin.
+            return max(
+                (
+                    self.shape.screen_of(
+                        obj.column + obj.width - 1, obj.row + obj.height - 1
+                    )
+                    + 1
+                    for obj in objects
+                    if obj.movable
+                ),
+                default=0,
+            )
+
+        return reach(self.objects), reach(self.layer2_objects)
 
     def with_graphics(self, graphics: bytes) -> Level:
-        """This level with a different graphics row.
+        """This level with a different graphics row. Empty is a level with
+        no row of its own. What the level will *load* is
+        :meth:`effective_graphics`'s answer, which needs the cartridge's two
+        tileset lists this module has not got."""
+        return self.with_bytes("graphics", graphics)
 
-        An ordinary edit exactly as a secondary-header edit is: the row is
-        part of the document and nothing about the streams depends on it, so
-        no rebuild. Empty is a level with no row of its own. What the level
-        will *load* is :meth:`effective_graphics`'s answer, which needs the
-        cartridge's two tileset lists this module has not got.
-        """
-        graphics = _checked_graphics(graphics)
-        if graphics == self.graphics:
+    def with_animation(self, region: bytes) -> Level:
+        """This level with its container's region 6 -- its animations --
+        replaced; ``self`` where nothing changes."""
+        if region == self.animation:
             return self
-        return replace(self, graphics=graphics)
+        return replace(self, animation=bytes(region))
 
     def effective_graphics(
         self, *, sprite_row: bytes, fgbg_row: bytes
@@ -675,15 +846,43 @@ class Level:
         record = decode_graphics(self.graphics) if self.graphics else None
         return effective_graphics(record, fgbg_row=fgbg_row, sprite_row=sprite_row)
 
+    @property
+    def paged_background(self) -> bool:
+        """Whether :attr:`layer2` is a *paged* background -- thirty-two rows
+        a half, every tile naming its own page -- rather than a stock one."""
+        return len(self.layer2) >= PAGED_BACKGROUND_ENTRIES
+
+    @property
+    def background_rows(self) -> int:
+        """Rows in each half of the background pattern: 32 paged, 27 stock."""
+        return background_rows_of(len(self.layer2))
+
+    @property
+    def background_page(self) -> int:
+        """A stock background's one page, ``$80`` or ``$81`` -- the page its
+        high bytes all name, ``$80`` for a document built without them.
+        Meaningful for a stock background only."""
+        return BACKGROUND_PAGE + (self.layer2_high[0] if self.layer2_high else 0)
+
+    def layer2_tile(self, index: int) -> int:
+        """The background tile at pattern entry ``index``: its page less
+        ``$80`` in the high byte, as the tilemap buffers hold it."""
+        high = self.layer2_high[index] if index < len(self.layer2_high) else 0
+        return high << 8 | self.layer2[index]
+
     def layer2_placed(self, entries: Mapping[int, int]) -> Level:
-        """This level with background entries changed: index in the two-screen
-        pattern to the tile's low byte.
+        """This level with background entries changed: index in the pattern
+        to the background tile -- its page less ``$80`` in the high byte.
 
         The background's counterpart to placing an object, and simpler than
         any record edit because the tilemap *is* the stored form -- there is
         no stream to rewrite and no identity to keep. A paint stroke commits
         one call covering every cell it touched, which is what makes the
         stroke one undo step.
+
+        A stock background keeps its low bytes alone -- its page is where
+        its stream sits -- so only a paged background takes a tile's page:
+        :meth:`layer2_as_paged` is how a stock one becomes one.
 
         Returns ``self`` when the level has no editable background, when every
         entry is out of the pattern's range, or when nothing would change --
@@ -692,13 +891,60 @@ class Level:
         """
         if not self.layer2:
             return self
-        edited = bytearray(self.layer2)
+        low = bytearray(self.layer2)
+        paged = self.paged_background and len(self.layer2_high) == len(low)
+        high = bytearray(self.layer2_high) if paged else None
         for index, tile in entries.items():
-            if 0 <= index < len(edited):
-                edited[index] = tile & 0xFF
-        if bytes(edited) == self.layer2:
+            if 0 <= index < len(low):
+                low[index] = tile & 0xFF
+                if high is not None:
+                    high[index] = (tile >> 8) & 0x7F
+        if bytes(low) == self.layer2 and (
+            high is None or bytes(high) == self.layer2_high
+        ):
             return self
-        return replace(self, layer2=bytes(edited))
+        return replace(
+            self,
+            layer2=bytes(low),
+            layer2_high=self.layer2_high if high is None else bytes(high),
+        )
+
+    def layer2_as_paged(self) -> Level:
+        """This level with a stock background made a paged one: the same
+        tiles on the same page, the halves thirty-two rows deep, the five
+        rows past the stock twenty-seven -- which the stock cartridge never
+        writes -- the blank tile the stock load fills a background with.
+        ``self`` for a paged background, or a level with none."""
+        if not self.layer2 or self.paged_background:
+            return self
+        rows = background_rows_of(len(self.layer2))
+        page = self.background_page - BACKGROUND_PAGE
+        half = rows * BACKGROUND_HALF_COLUMNS
+        paged_half = PAGED_BACKGROUND_ENTRIES // 2
+        blank_low = ABSENT_BACKGROUND_TILE & 0xFF
+        blank_high = ABSENT_BACKGROUND_TILE >> 8
+        low = bytearray([blank_low]) * PAGED_BACKGROUND_ENTRIES
+        high = bytearray([blank_high]) * PAGED_BACKGROUND_ENTRIES
+        for side in range(2):
+            start = side * half
+            kept = self.layer2[start : start + half]
+            low[side * paged_half : side * paged_half + len(kept)] = kept
+            high[side * paged_half : side * paged_half + len(kept)] = bytes(
+                [page]
+            ) * len(kept)
+        return replace(self, layer2=bytes(low), layer2_high=bytes(high))
+
+    def background_tiles(self) -> tuple[int, ...]:
+        """A paged background's tiles as
+        :func:`smw_tools.custom_tiles.paged_background` takes them --
+        ``page << 8 | low``, pages ``$80``-``$FF``, in the buffers' order.
+        Empty for a level whose background is not paged."""
+        if not self.paged_background or len(self.layer2_high) != len(self.layer2):
+            return ()
+        return tuple(
+            (BACKGROUND_PAGE + high) << 8 | low
+            for low, high in zip(self.layer2, self.layer2_high, strict=True)
+        )
 
     def replaced(self, uid: int, record: Record) -> Level | None:
         """This level with the record ``uid`` names swapped for ``record``.
@@ -876,7 +1122,9 @@ class Level:
         # order; see :meth:`_sprite_order`.
         sprites = self._sprite_order(sprites)
         try:
-            stream = encode_sprites(sprites, self.shape, self.sprite_header)
+            stream = encode_sprites(
+                sprites, self.shape, self.sprite_header, self.sprite_lists
+            )
         except UnencodableSprite:
             return None
         rebuilt_sprites = [
@@ -888,6 +1136,7 @@ class Level:
                     self.custom_sprites,
                     self.extra_counts,
                     self.custom_names,
+                    self.sprite_lists,
                 ),
                 sprites,
                 strict=True,
@@ -960,9 +1209,20 @@ class Level:
         left = min(found.column for found in placed)
         right = max(found.column for found in placed)
         top = min(found.row for found in placed)
-        bottom = max(found.row for found in placed)
+        # The last row each record may start on: the level's, or a sprite's
+        # thirty-second in a horizontal level taller than that.
+        room = min(
+            (
+                sprite_shape(self.shape, found.deep)
+                if isinstance(found, Sprite)
+                else self.shape
+            ).rows
+            - 1
+            - found.row
+            for found in placed
+        )
         columns = max(-left, min(self.shape.columns - 1 - right, columns))
-        rows = max(-top, min(self.shape.rows - 1 - bottom, rows))
+        rows = max(-top, min(room, rows))
         return columns, rows
 
 
@@ -987,213 +1247,6 @@ def _shift(records: Sequence[Record], chosen: Collection[int], delta: int) -> li
             continue
         shifted[index], shifted[neighbour] = shifted[neighbour], shifted[index]
     return shifted
-
-
-class History[T]:
-    """Snapshot undo over an immutable document, a :class:`Level` here.
-
-    A stack of whole documents rather than a log of reversible actions, which is
-    the right trade here for a reason that is about the *format* and not about
-    convenience: an edit rewrites both streams, so what an "inverse action"
-    would have to restore is the stream, and a stream is exactly what a snapshot
-    already is. It also means a new kind of edit is undoable the day it is
-    written, with nothing to remember to add.
-
-    A level is a few kilobytes of records, so :data:`HISTORY_DEPTH` of them is
-    small enough not to be worth being clever about.
-
-    Nothing here calls a method of what it holds -- only identity is used -- so
-    any immutable document whose operations return ``self`` for a no-op gets
-    the same undo the day it exists. The world map is one.
-
-    **A step may carry a mark beside its document**, opaque here: whatever the
-    caller needs putting back when that document comes back. What a selection
-    was is the reason it exists -- an undo that restores the tiles and leaves
-    the ants where the edit left them has only half taken the edit back -- and
-    it is *not* part of the document, because a selection is not something a
-    save writes. Every push says what to restore with what it pushes: a commit
-    for the document it leaves behind, an undo or a redo for the one it is
-    stepping off. A step pushed without one restores nothing, which is how an
-    edit whose selection needs no help stays as it was.
-    """
-
-    def __init__(self, level: T) -> None:
-        self._level = level
-        #: What was loaded. Kept so the window can tell an edited level from an
-        #: untouched one without walking the stack.
-        self._base = level
-        self._past: list[tuple[T, object]] = []
-        self._future: list[tuple[T, object]] = []
-        self._mark: object = None
-
-    @property
-    def level(self) -> T:
-        """The document as it now stands."""
-        return self._level
-
-    @property
-    def mark(self) -> object:
-        """What the last :meth:`undo` or :meth:`redo` restored beside the
-        document, or ``None`` for a step that carried no mark."""
-        return self._mark
-
-    @property
-    def base(self) -> T:
-        """The level as it was last loaded or saved -- what :attr:`edited` is
-        measured against.
-
-        Offered as well as the boolean because "has anything changed" is not
-        always the question. Turning an edit into a cartridge patch needs to
-        know *which part* changed: a header that has moved is five bytes at a
-        known offset, and a stream that has moved may have to be relocated.
-        """
-        return self._base
-
-    @property
-    def edited(self) -> bool:
-        """Whether anything has changed since the level was read."""
-        return self._level is not self._base
-
-    @property
-    def can_undo(self) -> bool:
-        return bool(self._past)
-
-    @property
-    def can_redo(self) -> bool:
-        return bool(self._future)
-
-    def commit(self, level: T, mark: object = None) -> bool:
-        """Make ``level`` the present, reporting whether anything changed.
-
-        A level that is the one already held is **not** committed, and that is
-        what keeps the stack honest: an operation returns ``self`` when it had
-        nothing to do -- a drag that hit the edge of the level, a resize of
-        something that has no size -- and an undo entry for each of those would
-        mean pressing undo several times to take back one edit.
-
-        ``mark`` is what an undo of this step puts back beside the level it
-        goes back to -- the selection the edit was made from.
-
-        Anything new discards the redo branch, which is what every editor does
-        and what anyone who has just typed over a redo expects.
-        """
-        if level is self._level:
-            return False
-        self._past.append((self._level, mark))
-        del self._past[:-HISTORY_DEPTH]
-        self._future.clear()
-        self._level = level
-        return True
-
-    def note(self, mark: object) -> None:
-        """A step that moves the document not at all and carries only a mark.
-
-        What a floating selection dragged somewhere else is: nothing is written
-        while the pixels are in the air, and yet the drag is an interaction an
-        undo has to take back, and a redo has to put the pixels up again. The
-        step's document is the one already held, so :attr:`edited` does not
-        move; only the mark does. Discards the redo branch, as any new step
-        does, since what came after was made from somewhere else.
-        """
-        self._past.append((self._level, mark))
-        del self._past[:-HISTORY_DEPTH]
-        self._future.clear()
-
-    def saved(self) -> None:
-        """Take the level as it stands to be the saved one.
-
-        What :attr:`edited` is measured against moves; **the stack does not**.
-        Saving is not an edit and not a barrier: undo has to keep working across
-        one, because "save, then realise, then undo" is an ordinary sequence and
-        an editor that answered it by having forgotten everything would be worse
-        than one that never saved at all.
-
-        Which also means :attr:`edited` can go back to true by *undoing* past the
-        save, and that is correct: the level no longer matches what is on disk.
-        """
-        self._base = self._level
-
-    def rebase(self, base: T) -> None:
-        """Take ``base`` to be the saved document -- :meth:`saved` for a save
-        that wrote only part of what stands, moving only that part's measure.
-
-        The caller builds ``base`` from the old one with the written part
-        replaced, so :attr:`edited` keeps answering for the part still owed.
-        The stack is left alone, exactly as :meth:`saved` leaves it.
-        """
-        self._base = base
-
-    def replace(self, level: T, mark: object = None) -> bool:
-        """Swap the present for ``level`` without a step of its own.
-
-        What a gesture still refining its **last** commit uses -- a floating
-        paste dragged somewhere else -- so however far the refinement travels,
-        one undo takes the whole journey back. The caller owns the claim that
-        the present *is* its commit; this only keeps the stack honest about
-        the two ways a refinement can degenerate:
-
-        - Replacing with what is already held is nothing, exactly as
-          :meth:`commit` treats it.
-        - Replacing with what the last commit was **made from** collapses the
-          step instead of keeping it: the edit has gone back to changing
-          nothing, and an undo entry for nothing is the failure ``commit``
-          refuses.
-
-        The redo branch is left alone. A refinement can only follow its own
-        commit, and that commit already cleared it.
-
-        ``mark`` **overwrites** the step's own, because the refinement is where
-        the step now stands: a paste dragged three blocks on comes back into
-        hand where it last was, not where it first landed. A collapsed step
-        takes its mark with it, having no document left to restore beside.
-        """
-        if level is self._level:
-            return False
-        if self._past and self._past[-1][0] is level:
-            self._level, _ = self._past.pop()
-        elif self._past:
-            self._level = level
-            self._past[-1] = (self._past[-1][0], mark)
-        else:
-            self._level = level
-        return True
-
-    def ahead(self, back: bool) -> object:
-        """The mark the next :meth:`undo` (``back``) or :meth:`redo` would
-        restore, without walking.
-
-        What a caller that must act *around* a walk reads first: a step whose
-        mark says it needs more than the document put back -- a Layer 2
-        repoint, whose pointer lives in the project rather than in the
-        document -- has to be recognised before the stack moves, or a failure
-        to do that outside work would leave the stack already walked.
-        """
-        stack = self._past if back else self._future
-        return stack[-1][1] if stack else None
-
-    def undo(self, mark: object = None) -> bool:
-        """Step back one edit, reporting whether there was one.
-
-        ``mark`` is what a redo back to here restores -- the selection as it
-        stands now, which the step being stepped off never got to say.
-        """
-        if not self._past:
-            return False
-        self._future.append((self._level, mark))
-        self._level, self._mark = self._past.pop()
-        return True
-
-    def redo(self, mark: object = None) -> bool:
-        """Step forward again, reporting whether there was anywhere to go.
-
-        ``mark`` is what an undo back to here restores, as it is for
-        :meth:`undo`.
-        """
-        if not self._future:
-            return False
-        self._past.append((self._level, mark))
-        self._level, self._mark = self._future.pop()
-        return True
 
 
 def group_origin(records: Iterable[Record]) -> tuple[int, int] | None:

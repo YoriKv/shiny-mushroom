@@ -27,6 +27,8 @@ from __future__ import annotations
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSpinBox, QWidget
 
+from shiny_mushroom.ui.tips import wrap_tip
+
 #: How far in from the viewport's top-left corner the panel sits. Enough
 #: that it reads as floating over the map rather than as part of its edge.
 REVEAL_MARGIN = 12
@@ -67,8 +69,10 @@ class RevealFilter(QFrame):
         self._spin.setRange(WHOLE, WHOLE)
         self._spin.setSpecialValueText(WHOLE_TEXT)
         self._spin.setToolTip(
-            "Show only the reveals up to this one. The event's later blocks, "
-            "its tile swap and its silent tiles are still to come."
+            wrap_tip(
+                "Show only the reveals up to this one. The event's later blocks, "
+                "its tile swap and its silent tiles are still to come."
+            )
         )
         self._spin.valueChanged.connect(self._moved)
 

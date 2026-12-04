@@ -28,12 +28,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Iterable
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QToolBar, QWidget
 
 from shiny_mushroom.ui.icon_font import palette_icon
 from shiny_mushroom.ui.icons import Icon
+from shiny_mushroom.ui.theme import follow_theme
 
 #: The box every bar draws an action's mark in. One number for every toolbar,
 #: because they sit on the same rows and a bar half a size out reads as a
@@ -78,6 +79,10 @@ class IconBar(QToolBar):
         self.setIconSize(QSize(ICON, ICON))
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._faces: list[tuple[QAction, Icon]] = []
+        # A theme switch hands every widget a new palette, and a move to
+        # another screen a new scale; the baked marks are the one part of a
+        # bar Qt cannot redraw for either by itself.
+        follow_theme(self, self._rebake, scale=True)
 
     def add_icon_action(
         self, icon: Icon, text: str, slot: Callable[[], object]
@@ -118,13 +123,9 @@ class IconBar(QToolBar):
         self._bake(action, icon)
         return action
 
-    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
-        super().changeEvent(event)
-        # A theme switch hands every widget a new palette; the baked marks are
-        # the one part of a bar Qt cannot recolour by itself.
-        if event.type() == QEvent.Type.PaletteChange:
-            for action, icon in self._faces:
-                self._bake(action, icon)
+    def _rebake(self) -> None:
+        for action, icon in self._faces:
+            self._bake(action, icon)
 
     def _bake(self, action: QAction, icon: Icon) -> None:
         action.setIcon(

@@ -64,12 +64,11 @@ dist/
 *.spec
 
 # --- Emulator cores ---
-# Locally built MesenCore libraries. These are for development: the runtime
-# prefers them over the packaged ones, so a freshly built core is what a source
-# checkout runs. What ships is vendored under
-# editor/shiny_mushroom/resources/mesen/ from the "Mesen core" workflow, which builds
-# every platform from one pinned revision -- committing a local build instead
-# would put an unidentifiable binary into a release.
+# Locally built or downloaded MesenCore libraries, one <os>-<arch>/ per
+# platform: packaging/build_mesen_core.py, or the "Mesen core" workflow's
+# mesen-cores-all artifact. No core is committed: the runtime looks here
+# first, packaging/build.py freezes from here, and a release builds its own
+# from the pin in the same run.
 mesen-cores/
 
 # --- Qt ---
@@ -81,4 +80,11 @@ ui_*.py
 .idea/
 .vscode/
 .DS_Store
+# The checkout lives on a Windows drive, so Explorer's droppings can appear.
+Thumbs.db
+desktop.ini
+*.swp
 node_modules/
+
+# This machine's facts. CLAUDE.local.md.example is the committed template.
+CLAUDE.local.md

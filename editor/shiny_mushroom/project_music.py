@@ -24,6 +24,7 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from shiny_mushroom.music_tables import (
     LEVEL_MUSIC_PREFIX,
@@ -37,8 +38,11 @@ from shiny_mushroom.music_tables import (
     song_labels,
     track_choices,
 )
-from shiny_mushroom.project_files import ProjectError, _now
+from shiny_mushroom.project_files import ProjectError
 from smw_tools import music
+
+if TYPE_CHECKING:
+    from shiny_mushroom.project import Project
 
 #: Where the game's defines are, under the base's game folder -- the same file
 #: the Audio window reads its names out of.
@@ -184,7 +188,7 @@ class MusicFiles:
         moved = self._shadow_or_revert(relative, text, stock)
         if moved is None:
             return []
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return [moved]
 
     def music_edited(self) -> bool:
@@ -193,17 +197,6 @@ class MusicFiles:
             self.overlaid(self.base / relative).is_file()
             for relative in (LEVEL_MUSIC_TABLE, *MUSIC_POINTERS.values())
         )
-
-    def revert_music(self) -> list[Path]:
-        """Take every audio table this project has written back out."""
-        taken = []
-        for relative in (LEVEL_MUSIC_TABLE, *MUSIC_POINTERS.values()):
-            stock = (self.base / relative).read_text(encoding="utf-8")
-            if moved := self._shadow_or_revert(relative, stock, stock):
-                taken.append(moved)
-        if taken:
-            self._write_metadata({"modified": _now()})
-        return taken
 
     # -- the songs the project carries -----------------------------------------
 
@@ -286,7 +279,7 @@ class MusicFiles:
             copied = folder / samples.name
             shutil.copytree(samples, copied, dirs_exist_ok=True)
             landed.append(copied.relative_to(folder))
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return landed
 
     def remove_music_package(self, relative: Path) -> list[Path]:
@@ -311,12 +304,12 @@ class MusicFiles:
                 taken.append(samples)
         mml.unlink()
         taken.append(mml)
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return taken
 
     def import_music(
         self, tool: Path, cartridge: Path, work: Path, asar: Path | None = None
-    ) -> tuple[music.Soundtrack, list[Path]]:
+    ) -> tuple[music.Soundtrack, list[Path], Project]:
         """Compile every package this project has, and lay the result over the
         disassembly.
 
@@ -327,7 +320,12 @@ class MusicFiles:
         works in its working directory, so running in the person's copy would
         edit their install every time a song was imported.
 
-        Answers what was compiled and which files moved. Raises
+        Answers what was compiled, which files moved, and the project that
+        builds it: this one, or -- where the soundtrack takes more music banks
+        than the cartridge has room for -- one grown to the size every
+        growable run then reaches (:meth:`cartridge_needed`), which is asked
+        before anything is written and refuses a soundtrack that would put
+        a run past where it may reach. Raises
         :class:`~smw_tools.music.MusicError` with the tool's own words where it
         would not compile, because that is the only place a reason is written.
         """
@@ -350,6 +348,9 @@ class MusicFiles:
         found = music.compile_songs(
             root, songs, cartridge, work, asar, self._music_values(songs)
         )
+        # Sized before the first write, so a soundtrack no cartridge holds
+        # leaves the project as it was.
+        self.cartridge_needed(music_bytes=found.blob_bytes)
         # The overlay's own two roots, asked for by the trees they shadow, so
         # nothing here has to know what the overlay calls them.
         moved = music.write(
@@ -358,8 +359,8 @@ class MusicFiles:
             self.overlaid(self.assets_base),
             music.version(root),
         )
-        self._write_metadata({"modified": _now()})
-        return found, moved
+        self.mark_modified()
+        return found, moved, self.grown_for()
 
     def _music_values(self, songs: list[Path]) -> dict[str, int]:
         """A music value per package, by file name -- pinned across imports.
@@ -469,41 +470,6 @@ class MusicFiles:
     def music_imported(self) -> bool:
         """Whether this project has compiled any music into its cartridge."""
         return self.overlaid(self.base / music.FRAGMENT).is_file()
-
-    def revert_imported_music(self) -> list[Path]:
-        """Take the compiled music back out, leaving the packages alone.
-
-        The songs somebody imported stay in ``music/``: what this removes is
-        what the build reads, so the next import puts it back and nobody loses
-        a file they went and found.
-        """
-        taken = []
-        for relative in (music.FRAGMENT, music.TRACKS_FRAGMENT):
-            fragment = self.overlaid(self.base / relative)
-            if fragment.is_file():
-                fragment.unlink()
-                taken.append(fragment)
-        blobs = self.overlaid(self.assets_base / music.BLOB_DIR)
-        if blobs.is_dir():
-            for blob in sorted(
-                (*blobs.glob("*.bin"), *blobs.glob("*.spc"), *blobs.glob("*.stats.txt"))
-            ):
-                blob.unlink()
-                taken.append(blob)
-            # The runtime patch the same run generated: leaving it would hand
-            # the next build a driver whose data the revert just took away.
-            patch = blobs / music.PATCH_DIR
-            if patch.is_dir():
-                for path in sorted(patch.rglob("*"), reverse=True):
-                    if path.is_file():
-                        path.unlink()
-                        taken.append(path)
-                    else:
-                        path.rmdir()
-                patch.rmdir()
-        if taken:
-            self._write_metadata({"modified": _now()})
-        return taken
 
 
 _SONG_LINE = re.compile(

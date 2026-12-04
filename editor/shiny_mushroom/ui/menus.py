@@ -128,6 +128,11 @@ class Actions:
     #: :attr:`level_data`' reason -- the rows are one project's set.
     graphics_files: QAction
 
+    #: Import from ROM: the Graphics Files window's own import, a Lunar
+    #: Magic hack's graphics and Map16 into the project, from the menu.
+    #: Greyed out with no project, as the window's row is.
+    import_rom_graphics: QAction
+
     #: Where everything the editor writes sits in the cartridge, and what room
     #: is left around it. Greyed out with no project, for :attr:`level_data`'
     #: reason again -- and no more than that, because a project with no build
@@ -163,6 +168,8 @@ class Actions:
     copy: QAction
     paste: QAction
     duplicate: QAction
+    #: The selection as text on the system clipboard, a line per record.
+    copy_text: QAction
     delete: QAction
     forward: QAction
     back: QAction
@@ -176,6 +183,9 @@ class Actions:
     sprite_outlines: QAction
     objects: QAction
     screens: QAction
+    #: The level's animations played on the canvas. Not remembered: a
+    #: picture in motion is asked for each time.
+    animate: QAction
     grid: QActionGroup
     theme: QActionGroup
 
@@ -320,6 +330,8 @@ class Actions:
     #: set.
     header: QAction
     graphics_row: QAction
+    #: The level's own animations, beside its graphics row.
+    level_animations: QAction
     exits: QAction
     test: QAction
 
@@ -340,6 +352,14 @@ class Actions:
     #: level data. Greyed out until a cartridge is open -- the chain is a
     #: reading of one.
     load_path: QAction
+
+    #: Find: search for what is selected. Armed while the selection is one
+    #: kind and one id (``Finding._find_target``).
+    find_uses: QAction
+    #: F3 and Shift+F3: enabled in the level environment only, with the bar
+    #: they step.
+    find_next: QAction
+    find_previous: QAction
 
 
 def build(window: MainWindow) -> Actions:
@@ -439,6 +459,21 @@ def build(window: MainWindow) -> Actions:
     graphics_files = action(
         project_menu, window, "&Graphics Files...", None, window.edit_graphics_files
     )
+    # The animations every level runs, beside the files they read.
+    action(
+        project_menu,
+        window,
+        "Global &Animations...",
+        None,
+        window.edit_global_animations,
+    )
+    import_rom_graphics = action(
+        project_menu,
+        window,
+        "&Import from ROM...",
+        None,
+        window.import_rom_graphics,
+    )
     audio = action(project_menu, window, "&Audio...", None, window.view_audio)
     # A window rather than a panel: the text is a document of its own, saved
     # on its own, and the row opens it or brings it forward.
@@ -463,6 +498,10 @@ def build(window: MainWindow) -> Actions:
     redo = action(
         edit_menu, window, "&Redo", QKeySequence.StandardKey.Redo, window.redo
     )
+    # The window names the step each row would take ("Undo Move Sprite",
+    # `sync_edit_actions`); the shortcuts guide names the key.
+    undo.setProperty("guideLabel", "Undo")
+    redo.setProperty("guideLabel", "Redo")
     # Ctrl+Shift+Z as well as the platform's own redo key, which on Windows
     # is Ctrl+Y and nowhere near the undo it pairs with. Both, rather than
     # one: whichever a hand reaches for is the one that should work.
@@ -485,6 +524,13 @@ def build(window: MainWindow) -> Actions:
     duplicate = action(
         edit_menu, window, "D&uplicate", "Ctrl+D", window.duplicate_selection
     )
+    # I for info, which nothing else binds. Text for a bug report, not records
+    # -- see shiny_mushroom.record_text. A debugging aid: the key alone, in no
+    # menu and so not in the shortcut guide either.
+    copy_text = QAction("Copy Selection as Text", window)
+    copy_text.setShortcut(QKeySequence("Ctrl+I"))
+    copy_text.triggered.connect(window.copy_selection_as_text)
+    window.addAction(copy_text)
     edit_menu.addSeparator()
     delete = action(
         edit_menu,
@@ -618,7 +664,7 @@ def build(window: MainWindow) -> Actions:
     # view, which is only the map's, carries no key at all. The *editing*
     # modes carry bare digits of their own, and past the layers those are the
     # map's own order, not this one. Only one environment's toggles are armed
-    # at a time (see ``MainWindow._show_world_chrome``, which also moves the
+    # at a time (see ``MainWindow._show_mode_chrome``, which also moves the
     # shared screen grid's key between the two rows' counts).
     options = window.options
     layer1 = toggle(
@@ -662,6 +708,16 @@ def build(window: MainWindow) -> Actions:
         "Shift+7",
         window.set_screens,
     )
+
+    # Not a Shift+digit: it is no layer of the picture but the picture in
+    # motion, and its bar is the Animations panel.
+    view_menu.addSeparator()
+    animate = toggle(
+        view_menu, window, "Play &Animations", False, "Ctrl+Shift+P",
+        window.set_animating,
+    )  # fmt: skip
+    animate.setToolTip("Play the level's animations on the canvas")
+    view_menu.addSeparator()
 
     # The map's own toggles, the same rows under the same keys for the other
     # picture. Each starts dead -- the keys belong to the level's row until
@@ -813,10 +869,20 @@ def build(window: MainWindow) -> Actions:
     # F3 and Shift+F3, which is what every editor binds "again" and "back" to --
     # so the search can be stepped with the keyboard while the hands are nowhere
     # near the bar.
-    action(find_menu, window, "Find &Next", "F3", window.find_bar.find_next)
-    action(
+    find_next = action(find_menu, window, "Find &Next", "F3", window.find_bar.find_next)
+    find_previous = action(
         find_menu, window, "Find &Previous", "Shift+F3", window.find_bar.find_previous
     )
+    # Beside the rest of the search rather than in Edit, because it is one: it
+    # fills the bar the three rows above step through.
+    find_uses = action(
+        find_menu,
+        window,
+        "Find &Uses of Selection",
+        "Ctrl+Shift+F",
+        window.find_uses_of_selection,
+    )
+    find_uses.setEnabled(False)
 
     level_menu = bar.addMenu("&Level")
     # First row of the menu: the chain that decides which level the rest of
@@ -843,6 +909,13 @@ def build(window: MainWindow) -> Actions:
         window.edit_level_graphics,
     )
     graphics_row.setEnabled(False)
+    # Its kin: the level's own animations, a record of its container like
+    # the row -- and not the row's animated-tiles file, which the dialog
+    # says.
+    level_animations = action(
+        level_menu, window, "Level &Animations...", None, window.edit_level_animations
+    )
+    level_animations.setEnabled(False)
     # Where the level leads, beside what it is made of: the screen exits as a
     # table, and the same records the canvas's number boxes select.
     exits = action(level_menu, window, "Level E&xits...", None, window.view_level_exits)
@@ -981,7 +1054,7 @@ def build(window: MainWindow) -> Actions:
     panel(window_menu, window.find_bar, "&Find")
 
     # Which environment each row belongs to, so the two sets can be put up
-    # and taken down as one -- :meth:`MainWindow._show_world_chrome` swaps
+    # and taken down as one -- :meth:`MainWindow._show_mode_chrome` swaps
     # them. A row that means nothing where the canvas is *leaves the menu*
     # rather than sitting in it greyed: both View rows and both Editing
     # submenus carry the same keys, and a menu is a list of what can be done
@@ -998,6 +1071,7 @@ def build(window: MainWindow) -> Actions:
         level_editing_menu.menuAction(),
         header,
         graphics_row,
+        level_animations,
     )
     map16_rows = (map16_editing_menu.menuAction(),)
     # The window opens over a level, so the other two environments' rows
@@ -1032,6 +1106,7 @@ def build(window: MainWindow) -> Actions:
         level_data=level_data,
         source_files=source_files,
         graphics_files=graphics_files,
+        import_rom_graphics=import_rom_graphics,
         memory_map=memory_map,
         audio=audio,
         level_mode=level_mode,
@@ -1047,6 +1122,7 @@ def build(window: MainWindow) -> Actions:
         copy=copy,
         paste=paste,
         duplicate=duplicate,
+        copy_text=copy_text,
         delete=delete,
         forward=forward,
         back=back,
@@ -1057,6 +1133,7 @@ def build(window: MainWindow) -> Actions:
         sprite_outlines=sprite_outlines,
         objects=objects,
         screens=screens,
+        animate=animate,
         grid=grid,
         theme=theme,
         go_back=go_back,
@@ -1092,13 +1169,24 @@ def build(window: MainWindow) -> Actions:
         offer_panel=offer_panel,
         header=header,
         graphics_row=graphics_row,
+        level_animations=level_animations,
         exits=exits,
         load_path=load_path,
         test=test,
         test_external=test_external,
         test_rom=test_rom,
         test_rom_external=test_rom_external,
+        find_uses=find_uses,
+        find_next=find_next,
+        find_previous=find_previous,
     )
+
+
+def walk_row(verb: str, label: str) -> str:
+    """An Undo or Redo row's text: ``verb`` -- mnemonic and all, ``"&Undo"``
+    -- followed by the step it would take, or alone with nothing that way.
+    An ``&`` in the label is a character rather than a second mnemonic."""
+    return f"{verb} {label.replace('&', '&&')}" if label else verb
 
 
 def action(

@@ -21,17 +21,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -49,7 +47,8 @@ from shiny_mushroom.ui.settings import (
     save_int_setting,
     save_str_setting,
 )
-from shiny_mushroom.ui.tables import PaddedCells, style_note, style_table
+from shiny_mushroom.ui.tables import PaddedCells, plain_table, style_note
+from shiny_mushroom.ui.theme import follow_theme
 
 TITLE = f"{APP_NAME} - Test Controls"
 
@@ -136,12 +135,8 @@ class ControlsDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        self._table = QTableWidget(len(BUTTON_ORDER), len(COLUMNS))
-        self._table.setHorizontalHeaderLabels(COLUMNS)
-        self._table.verticalHeader().setVisible(False)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        style_table(self._table)
+        self._table = plain_table(COLUMNS, select_rows=False)
+        self._table.setRowCount(len(BUTTON_ORDER))
         self._table.setItemDelegate(PaddedCells(self._table))
         self._table.setIconSize(PAD_MARK_LIMIT)
         layout.addWidget(self._table, 1)
@@ -179,6 +174,8 @@ class ControlsDialog(QDialog):
 
         self._sync()
         self.resize(520, 420)
+        # The marks are baked in the theme's ink at the screen's scale.
+        follow_theme(self, self._remark, scale=True)
 
     # -- what is on screen ---------------------------------------------------
 
@@ -229,11 +226,9 @@ class ControlsDialog(QDialog):
             )
         )
 
-    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.PaletteChange:
-            for row, button in enumerate(BUTTON_ORDER):
-                self._mark(row, button)
+    def _remark(self) -> None:
+        for row, button in enumerate(BUTTON_ORDER):
+            self._mark(row, button)
 
     def _provenance(self) -> str:
         """One line: where this set came from, and what can read a pad here."""

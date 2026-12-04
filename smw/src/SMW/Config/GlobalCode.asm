@@ -56,21 +56,11 @@ if !Define_SMW_GlobalCode == !TRUE
 endif
 
 ; Whether each hook is wanted, as one question apiece so a bank file asks it
-; without knowing how the answer is spelled.
-!SMW_GlobalCode_InitWanted	#= !FALSE
-!SMW_GlobalCode_MainWanted	#= !FALSE
-!SMW_GlobalCode_StatusWanted	#= !FALSE
-if !Define_SMW_GlobalCode == !TRUE
-	if defined("SMW_GlobalCode_Init")
-		!SMW_GlobalCode_InitWanted #= !TRUE
-	endif
-	if defined("SMW_GlobalCode_Main")
-		!SMW_GlobalCode_MainWanted #= !TRUE
-	endif
-	if defined("SMW_GlobalCode_Status")
-		!SMW_GlobalCode_StatusWanted #= !TRUE
-	endif
-endif
+; without knowing how the answer is spelled: the feature on, and the fragment
+; naming that routine.
+!SMW_GlobalCode_InitWanted	#= !Define_SMW_GlobalCode&defined("SMW_GlobalCode_Init")
+!SMW_GlobalCode_MainWanted	#= !Define_SMW_GlobalCode&defined("SMW_GlobalCode_Main")
+!SMW_GlobalCode_StatusWanted	#= !Define_SMW_GlobalCode&defined("SMW_GlobalCode_Status")
 
 ; The frame hook: wanted by the global main routine, by the game modes' code
 ; whatever the project wrote, and by the custom music, whose sound driver has
@@ -82,13 +72,8 @@ endif
 ; itself. That is what keeps two features from overwriting each other there --
 ; the trap AddmusicK falls into when it patches a ROM, hijacking the same five
 ; bytes with no way to know what else wanted them.
-!SMW_FrameHookWanted	#= !FALSE
-if !SMW_GlobalCode_MainWanted == !TRUE || !Define_SMW_GameModeCode == !TRUE
-	!SMW_FrameHookWanted #= !TRUE
-endif
-if !Define_SMW_CustomMusic == !TRUE
-	!SMW_FrameHookWanted #= !TRUE
-endif
+; The switches are 0 or 1, so the OR of them is whether any is on.
+!SMW_FrameHookWanted	#= !SMW_GlobalCode_MainWanted|!Define_SMW_GameModeCode|!Define_SMW_CustomMusic
 
 ;#############################################################################################################
 ;# The stubs, in the level bank beside the routines they call.
@@ -101,9 +86,8 @@ endif
 ; reach the code beside it.
 macro SMW_GlobalCode_Call(routine)
 	PHB
-	LDA.b #!Define_SMW_LevelBank
-	PHA
-	PLB
+	PHK				;\ This bank: the stubs are placed in the level
+	PLB				;/ bank beside the routines they call
 	JSR.w <routine>
 	PLB
 endmacro
@@ -128,11 +112,7 @@ endif
 if !Define_SMW_GameModeCode == !TRUE
 	JSL.l SMW_GameModeCode_Before
 endif
-	PHK					;\ The long return: this bank, and
-	PEA.w ?Back-1				;/ the byte after this call
-	PEA.w SMW_InitAndMainLoop_FrameCodeLanding-1	;> The RTS return: the planted RTL
-	JML.l SMW_InitAndMainLoop_ProcessGameMode
-?Back:
+	%SMW_LevelCode_CallInBank(SMW_InitAndMainLoop_ProcessGameMode, SMW_InitAndMainLoop_FrameCodeLanding)
 if !Define_SMW_GameModeCode == !TRUE
 	JSL.l SMW_GameModeCode_After
 endif
@@ -167,8 +147,7 @@ endif
 if !Define_SMW_GlobalCode == !TRUE
 SMW_GlobalCode_Data:
 	incsrc "code/global/global-code-data.asm"
-	assert (pc()>>$10) == !Define_SMW_LevelBank, "A global code file left the level bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/global/."
-	assert pc() <= !Loc_SMW_LevelBank_RunEnd, "The global code has outgrown the level bank: less fits in it than the editor was told. Check code/global/."
+	%SMW_AssertCodeInBank(!Define_SMW_LevelBank, !Loc_SMW_LevelBank_RunEnd, level, "A global code file", "The global code", code/global/)
 endif
 endif
 endmacro

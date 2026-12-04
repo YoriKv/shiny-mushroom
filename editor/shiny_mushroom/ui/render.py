@@ -15,12 +15,13 @@ testable without a display.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
-from PySide6.QtGui import QImage, qRgb
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QImage, QPainter, qRgb
 
 from shiny_mushroom.graphics import Colour
-from shiny_mushroom.level import Raster
+from shiny_mushroom.raster import Raster
 
 # Wide enough that tile-shaped data lines up at 8, 16 and 32 pixels per row, and
 # narrow enough to scroll rather than sprawl at 1x.
@@ -46,7 +47,7 @@ def bytes_to_image(data: bytes, width: int = DEFAULT_WIDTH) -> QImage:
 
 
 def raster_to_image(raster: Raster) -> QImage:
-    """Wrap a decoded :class:`~shiny_mushroom.level.Raster` as a ``QImage``.
+    """Wrap a decoded :class:`~shiny_mushroom.raster.Raster` as a ``QImage``.
 
     The convenience for a caller that still holds one. **The window does not**:
     it paints the sprites and the player marker into a mutable copy of the
@@ -94,4 +95,26 @@ def paletted_to_image(
         return QImage()
     image = QImage(pixels, width, height, width, QImage.Format.Format_Indexed8).copy()
     image.setColorTable([qRgb(r, g, b) for r, g, b in colours])
+    return image
+
+
+def compose_stamp(
+    width: int, height: int, side: int, tiles: Iterable[tuple[int, int, QImage]]
+) -> QImage:
+    """A stamp's ghost: ``tiles`` -- ``(dx, dy, picture)`` in grid units of
+    ``side`` pixels from the stamp's top-left -- composed on a transparent
+    ``width`` x ``height`` grid, each picture drawn at its cell's size.
+
+    What every environment's follow-the-pointer ghost of a grabbed region
+    is: the Map16 sheets' and the world map's alike, over whatever each one
+    draws a single tile with.
+    """
+    image = QImage(
+        width * side, height * side, QImage.Format.Format_ARGB32_Premultiplied
+    )
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    for dx, dy, tile in tiles:
+        painter.drawImage(QRect(dx * side, dy * side, side, side), tile)
+    painter.end()
     return image

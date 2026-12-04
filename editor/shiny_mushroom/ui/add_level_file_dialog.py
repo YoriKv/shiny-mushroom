@@ -22,13 +22,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from shiny_mushroom.level_pointers import ADDED_NAME
+from shiny_mushroom.ui.dialogs import ok_cancel
+from shiny_mushroom.ui.properties import HexSpinBox
 from shiny_mushroom.ui.tables import style_note
+from smw_tools.levels import LEVEL_COUNT
 
 TITLE = "Add a Level File"
 
@@ -77,11 +79,7 @@ class AddLevelFileDialog(QDialog):
         form.addRow("&Start from:", self._source)
         layout.addLayout(form)
 
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
+        self._buttons = ok_cancel(self)
         layout.addWidget(self._buttons)
 
         self._name.textChanged.connect(self._sync)
@@ -101,17 +99,21 @@ class AddLevelFileDialog(QDialog):
         """OK arms only for a name that could work; the deeper refusals --
         a duplicate on disk, a stock-size cartridge -- are the project's, and
         arrive worded from there."""
-        name = self.chosen_name
-        usable = bool(ADDED_NAME.match(name)) and name.lower() not in {
-            held.lower() for held in self._containers
-        }
-        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(usable)
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            name_usable(self.chosen_name, self._containers)
+        )
+
+
+def name_usable(name: str, containers: tuple[str, ...]) -> bool:
+    """Whether ``name`` could be a new container's: one :data:`ADDED_NAME`
+    takes, and not one already in the tree under any casing -- the file
+    system may not tell the two apart."""
+    return bool(ADDED_NAME.match(name)) and name.lower() not in {
+        held.lower() for held in containers
+    }
 
 
 IMPORT_TITLE = "Import a Level"
-
-#: How many level numbers there are -- the spin's ceiling.
-_LEVELS = 0x200
 
 
 class ImportLevelDialog(QDialog):
@@ -148,10 +150,11 @@ class ImportLevelDialog(QDialog):
         read = QHBoxLayout()
         self._point = QCheckBox("Point level")
         self._point.setChecked(level is not None)
-        self._level = QSpinBox()
-        self._level.setRange(0, _LEVELS - 1)
-        self._level.setDisplayIntegerBase(16)
-        self._level.setPrefix("$")
+        self._level = HexSpinBox(3)
+        # Read on OK rather than on commit, so what is typed has to count as
+        # it is typed.
+        self._level.setKeyboardTracking(True)
+        self._level.setRange(0, LEVEL_COUNT - 1)
         self._level.setValue(level if level is not None else 0)
         self._level.setEnabled(level is not None)
         self._point.toggled.connect(self._level.setEnabled)
@@ -167,11 +170,7 @@ class ImportLevelDialog(QDialog):
         style_note(note)
         layout.addWidget(note)
 
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
+        self._buttons = ok_cancel(self)
         layout.addWidget(self._buttons)
         self._name.textChanged.connect(self._sync)
         self._sync()
@@ -187,11 +186,9 @@ class ImportLevelDialog(QDialog):
         return self._level.value() if self._point.isChecked() else None
 
     def _sync(self) -> None:
-        name = self.chosen_name
-        usable = bool(ADDED_NAME.match(name)) and name.lower() not in {
-            held.lower() for held in self._containers
-        }
-        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(usable)
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            name_usable(self.chosen_name, self._containers)
+        )
 
 
 def usable_name(stem: str, containers: tuple[str, ...]) -> str:

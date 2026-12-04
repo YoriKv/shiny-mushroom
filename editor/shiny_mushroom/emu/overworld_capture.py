@@ -37,21 +37,25 @@ from shiny_mushroom.emu.sprite_probe import (
     _signed,
 )
 from shiny_mushroom.memtype import MemoryType
-from shiny_mushroom.overworld import TILE_COUNT, TILEMAP_SIZE
+from shiny_mushroom.overworld_geometry import (
+    LAYER2_SIZE,
+    SHEETS_SIZE,
+    TILE_COUNT,
+    TILEMAP_SIZE,
+)
+from shiny_mushroom.overworld_regions import DESTROY_TILES, PLACEMENT_BUDGET
 from shiny_mushroom.overworld_snapshot import (
+    EVENT_FLAG_BYTES,
+    LEVEL_TILE_SETTINGS_SIZE,
     MODE_LOAD_OVERWORLD,
     MODE_OVERWORLD,
-    OW_DESTROY_TILES,
-    OW_EVENT_ENTRY_COUNT,
+    OW_DIRECTIONS,
     OW_EVENT_ENTRY_SIZE,
     OW_EVENT_FLAGS,
-    OW_EVENT_FLAGS_SIZE,
     OW_LAYER1_X,
     OW_LAYER1_Y,
     OW_LAYER2,
-    OW_LAYER2_SIZE,
     OW_LEVEL_TILE_SETTINGS,
-    OW_LEVEL_TILE_SETTINGS_SIZE,
     OW_LIVE_SPRITE_ID,
     OW_LIVE_SPRITES,
     OW_LIVE_STATE,
@@ -59,15 +63,14 @@ from shiny_mushroom.overworld_snapshot import (
     OW_LIVE_X_LO,
     OW_PLAYER_X,
     OW_PLAYER_Y,
-    OW_SHEETS_SIZE,
     OW_SPRITE_BOO_OFFSETS_SIZE,
     OW_SPRITE_DISABLE_SIZE,
-    OW_SPRITE_SLOTS_SIZE,
     OW_SPRITE_SMOKE_POSITIONS_SIZE,
     OW_TRANSLEVELS,
     SUBMAP_COUNT,
     OverworldSnapshot,
 )
+from shiny_mushroom.overworld_sprite_table import SPRITE_TABLE_SIZE
 from shiny_mushroom.rom_patches import patch_key
 from shiny_mushroom.sprite_art import SpriteTile
 
@@ -186,6 +189,8 @@ class OverworldCapture:
         session **under the set of patches it was made with**: the overworld
         is one place, and only the image it is read from changes.
         """
+        # The machine leaves whatever level it held: see `_holding`.
+        self._holding = None
         key = patch_key(patches)
         held = self._overworld if key == self._overworld_patches else None
         if held is not None and (held.submap_cgram or not palettes):
@@ -236,33 +241,32 @@ class OverworldCapture:
             layer2=self._overworld_layer2(rom),
             back_area_color=ram.word(BACK_AREA_COLOR),
             translevels=ram.slice(OW_TRANSLEVELS, TILEMAP_SIZE),
-            directions=ram.slice(OW_TRANSLEVELS + TILEMAP_SIZE, TILEMAP_SIZE),
-            tile_settings=ram.slice(
-                OW_LEVEL_TILE_SETTINGS, OW_LEVEL_TILE_SETTINGS_SIZE
-            ),
-            event_flags=ram.slice(OW_EVENT_FLAGS, OW_EVENT_FLAGS_SIZE),
+            directions=ram.slice(OW_DIRECTIONS, TILEMAP_SIZE),
+            tile_settings=ram.slice(OW_LEVEL_TILE_SETTINGS, LEVEL_TILE_SETTINGS_SIZE),
+            event_flags=ram.slice(OW_EVENT_FLAGS, EVENT_FLAG_BYTES),
             level_events=rows("overworld_level_events"),
             level_names=rows("overworld_level_names", 2),
             level_directions=rows("overworld_level_directions"),
             event_entries=table(
                 where.overworld_event_tile_entries,
-                OW_EVENT_ENTRY_COUNT * OW_EVENT_ENTRY_SIZE,
+                PLACEMENT_BUDGET * OW_EVENT_ENTRY_SIZE,
             ),
             event_pointers=rows("overworld_event_pointers", 2),
             event_l1_locations=rows("overworld_event_layer1_locations", 2),
             event_l1_from=rows("overworld_event_layer1_from"),
             event_l1_to=rows("overworld_event_layer1_to"),
-            event_stamps=table(where.overworld_event_tiles, OW_SHEETS_SIZE),
-            event_stamp_props=self._overworld_stamp_props(rom),
+            event_sheets=table(where.overworld_event_tiles, SHEETS_SIZE),
+            event_sheet_props=self._overworld_stamp_props(rom),
             # The window the scan reads: the table, and on a stock build the
             # eight entries past it -- so the port walks what the console walks.
             destroy_events=rows("overworld_destroy_events", 1, scanned=True),
             destroy_locations=rows("overworld_destroy_locations", 2, scanned=True),
-            destroy_before=table(where.overworld_destroy_before, OW_DESTROY_TILES),
-            destroy_top=table(where.overworld_destroy_top, OW_DESTROY_TILES),
-            destroy_bottom=table(where.overworld_destroy_bottom, OW_DESTROY_TILES),
+            destroy_overread=where.overreads.get("overworld_destroy_events", 0),
+            destroy_before=table(where.overworld_destroy_before, DESTROY_TILES),
+            destroy_top=table(where.overworld_destroy_top, DESTROY_TILES),
+            destroy_bottom=table(where.overworld_destroy_bottom, DESTROY_TILES),
             silent_tiles=rows("overworld_silent_tiles", 6),
-            sprite_slots=table(where.overworld_sprite_slots, OW_SPRITE_SLOTS_SIZE),
+            sprite_slots=table(where.overworld_sprite_slots, SPRITE_TABLE_SIZE),
             sprite_submap_disable=table(
                 where.overworld_sprite_submap_disable, OW_SPRITE_DISABLE_SIZE
             ),
@@ -291,10 +295,10 @@ class OverworldCapture:
         # The player's marker, read off the map the load just stood up. Before
         # the harvest, which shares the wait for the running mode and then
         # steps on past the read frame.
-        rows, player_vram, player_cgram = self._overworld_player()
+        player_rows, player_vram, player_cgram = self._overworld_player()
         snapshot = replace(
             snapshot,
-            player_art=rows,
+            player_art=player_rows,
             player_vram=player_vram,
             player_cgram=player_cgram,
         )
@@ -310,10 +314,10 @@ class OverworldCapture:
                 if not snapshot.player_art:
                     # A main map that framed the player off screen: the next
                     # submap gets its own chance to catch his marker.
-                    rows, player_vram, player_cgram = self._overworld_player()
+                    player_rows, player_vram, player_cgram = self._overworld_player()
                     snapshot = replace(
                         snapshot,
-                        player_art=rows,
+                        player_art=player_rows,
                         player_vram=player_vram,
                         player_cgram=player_cgram,
                     )
@@ -351,16 +355,16 @@ class OverworldCapture:
         from smw_tools.rle import Variant, decompress
 
         where = self.addresses
-        half = OW_LAYER2_SIZE // 2
+        half = LAYER2_SIZE // 2
 
         def stream(address: int) -> bytes:
             base = where.offset(address)
             decoded, _ = decompress(
-                rom[base : base + OW_LAYER2_SIZE], Variant.RLE2, size=half
+                rom[base : base + LAYER2_SIZE], Variant.RLE2, size=half
             )
             return decoded
 
-        buffer = bytearray(OW_LAYER2_SIZE)
+        buffer = bytearray(LAYER2_SIZE)
         buffer[0::2] = stream(where.overworld_layer2_tiles)
         buffer[1::2] = stream(where.overworld_layer2_properties)
         return bytes(buffer)
@@ -381,7 +385,7 @@ class OverworldCapture:
         # decoded size, so a literal-heavy preview-patched stream would
         # truncate out of a size-exact slice and fail its decode.
         decoded, _ = decompress(
-            rom[base : base + 2 * OW_SHEETS_SIZE], Variant.RLE1, size=OW_SHEETS_SIZE
+            rom[base : base + 2 * SHEETS_SIZE], Variant.RLE1, size=SHEETS_SIZE
         )
         return decoded
 
@@ -433,9 +437,9 @@ class OverworldCapture:
         # state's are whatever the attract demo left. All-clear is the capture
         # this method documents, so it is written rather than assumed.
         write(*where.at(INTRO_LEVEL_FLAG), 0)
-        for offset in range(OW_EVENT_FLAGS_SIZE):
+        for offset in range(EVENT_FLAG_BYTES):
             write(*where.at(OW_EVENT_FLAGS + offset), 0)
-        for offset in range(OW_LEVEL_TILE_SETTINGS_SIZE):
+        for offset in range(LEVEL_TILE_SETTINGS_SIZE):
             write(*where.at(OW_LEVEL_TILE_SETTINGS + offset), 0)
         write(*where.at(MARIO_MAP), submap)
         write(*where.at(GAME_MODE), MODE_LOAD_OVERWORLD)
@@ -820,6 +824,8 @@ class OverworldCapture:
         ``$0C`` replays pass 1 the way every overworld load does. What comes
         back is the state the player would stand on with everything beaten.
         """
+        # The machine leaves whatever level it held: see `_holding`.
+        self._holding = None
         # The same retry every load in this file gets, with more attempts:
         # what goes wrong here is the title anchor sitting mid-music-upload,
         # where the hijacked NMI can walk into an SPC handshake nothing will
@@ -861,7 +867,7 @@ class OverworldCapture:
         self.preview(None)
         where, write = self.addresses, self.core.write
         write(*where.at(INTRO_LEVEL_FLAG), 0)
-        for offset in range(OW_EVENT_FLAGS_SIZE):
+        for offset in range(EVENT_FLAG_BYTES):
             write(*where.at(OW_EVENT_FLAGS + offset), 0xFF)
         write(*where.at(MARIO_MAP), 0)
         # The rebuild's own chain, with NMI left masked at its tail: from here
@@ -902,5 +908,5 @@ class OverworldCapture:
         ram = RamView(self.core, where)
         return (
             ram.slice(MAP16_LOW, TILEMAP_SIZE),
-            ram.slice(OW_LAYER2, OW_LAYER2_SIZE),
+            ram.slice(OW_LAYER2, LAYER2_SIZE),
         )

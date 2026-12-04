@@ -24,18 +24,28 @@ module that only wants to *read* a capture -- the world map, its renderer and
 the ``ui`` side -- must not pay for a core to name the type.
 
 The direction across the seam is one way. This module reaches
-:mod:`shiny_mushroom.overworld` for the format facts the document defines;
-the document names :class:`OverworldSnapshot` under ``TYPE_CHECKING`` only,
-which is what keeps that from being a circle.
+:mod:`shiny_mushroom.overworld_geometry` for the format facts the map's
+addressing defines; the document and its siblings name
+:class:`OverworldSnapshot` under ``TYPE_CHECKING`` only, which is what keeps
+that from being a circle.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from shiny_mushroom.addresses import MAP16_DEF_SIZE
-from shiny_mushroom.overworld import TILEMAP_SIZE
+from shiny_mushroom.overworld_geometry import (
+    NO_EVENT,
+    TILEMAP_SIZE,
+    WALK_REGULAR_SHIFT,
+    WALK_SECRET_SHIFT,
+    scan_translevels,
+)
 from shiny_mushroom.sprite_art import PlayerArt, SpriteTile
+from shiny_mushroom.worker_protocol import flat_blobs, split_blob
 
 #: The game modes an overworld load passes through: ``$0C`` runs the whole
 #: load -- tilemaps, translevel scan, events, graphics, palettes -- and hands
@@ -51,8 +61,9 @@ MODE_OVERWORLD = 0x0E
 MODE_PLAYER_SELECT = 0x0A
 
 #: The translevel of every tilemap position, as the game's scan left it --
-#: what the editor's own :func:`~shiny_mushroom.overworld.scan_translevels`
-#: must agree with. One byte per cell, directly after the Layer 1 tilemap.
+#: what the editor's own
+#: :func:`~shiny_mushroom.overworld_geometry.scan_translevels` must agree
+#: with. One byte per cell, directly after the Layer 1 tilemap.
 OW_TRANSLEVELS = 0x00D000
 
 #: The post-clear walk direction of every tilemap position, built during the
@@ -67,17 +78,14 @@ OW_DIRECTIONS = 0x00D800
 #: save file is loaded, so the capture decodes the image's own streams into
 #: the same arrangement.
 OW_LAYER2 = 0x014000
-OW_LAYER2_SIZE = 0x4000
 
 #: Per-translevel save state: ``bmesudlr`` -- beaten, midway, two unused bits,
-#: and which directions are walkable. 96 bytes; the two Special World global
-#: flags live inside it at ``+$48``/``+$49``.
+#: and which directions are walkable. The two Special World global flags live
+#: inside it at ``+$48``/``+$49``.
 OW_LEVEL_TILE_SETTINGS = 0x001EA2
-OW_LEVEL_TILE_SETTINGS_SIZE = 0x60
 
 #: Which of the ``$6F`` events have fired, bit-packed.
 OW_EVENT_FLAGS = 0x001F02
-OW_EVENT_FLAGS_SIZE = 0x0E
 
 # The per-translevel ROM tables the properties panel reads -- which event a
 # level's clear fires (``$FF`` none; a secret exit fires the next one up), the
@@ -93,36 +101,22 @@ OW_EVENT_FLAGS_SIZE = 0x0E
 #: capture carries, one per submap.
 SUBMAP_COUNT = 7
 
-#: The event system's shapes, as the capture reads them out of the image.
-#: Pass 2's entry table: $173 entries of (dw sheet offset, dw destination
-#: byte offset into the Layer 2 buffer); a sheet offset below $900 walks a
-#: 6x6 block, above it a 2x2 at offset-$900.
-OW_EVENT_ENTRY_COUNT = 0x173
+#: Pass 2's event entry table: rows of (dw sheet offset, dw destination byte
+#: offset into the Layer 2 buffer); a sheet offset below $900 walks a 6x6
+#: block, above it a 2x2 at offset-$900. How many rows, what the sheets hold
+#: and the rest of the event system's shapes are the document's own format
+#: facts, in :mod:`shiny_mushroom.overworld`.
 OW_EVENT_ENTRY_SIZE = 4
-#: The pointer table holds entry INDICES, not byte offsets: event n's slice is
-#: Ptrs[n]..Ptrs[n+1], so the last addressable event has no slice of its own.
-#: Pass 1's tables are one Layer 1 tilemap index per event and the before/after
-#: substitution pair; zero is a real index, not "none" -- the game scans
-#: whatever cell the entry names, and a zero-location event is inert on the
-#: shipped map only because cell 0 matches no from-tile.
-#: The concatenated stamp sheets -- $900 of 6x6 blocks, $400 of 2x2 -- and
-#: the properties stream's decoded size: one byte per sheet byte.
-OW_SHEETS_SIZE = 0xD00
-OW_SHEET_6X6_SIZE = 0x900
-#: How many events the load replays: $00-$6E.
-OW_REPLAYED_EVENTS = 0x6F
-
-#: The destroy-tile pass's ruin kinds: before/top/bottom triples. How many
-#: slots its scan walks is the cartridge's to say -- the table's count, plus
-#: what the stock scan reads past it (:attr:`Addresses.overreads`).
-OW_DESTROY_TILES = 5
+# The pointer table holds entry INDICES, not byte offsets: event n's slice is
+# Ptrs[n]..Ptrs[n+1], so the last addressable event has no slice of its own.
+# Pass 1's tables are one Layer 1 tilemap index per event and the before/after
+# substitution pair; zero is a real index, not "none" -- the game scans
+# whatever cell the entry names, and a zero-location event is inert on the
+# shipped map only because cell 0 matches no from-tile.
 
 #: The silent-tile block is four parallel arrays -- event number (db), layer
 #: flag (db), tilemap location (dw), tile number (dw) -- read whole and split
 #: by those strides; six bytes a slot.
-
-#: The sprite slot table: 13 slots of 5 bytes.
-OW_SPRITE_SLOTS_SIZE = 65
 
 #: The star/pipe warp tables are four parallel word tables -- trigger grid
 #: column with the submap in the high byte, trigger grid row, landing pixel X
@@ -192,6 +186,11 @@ OW_SPRITE_SMOKE_POSITIONS_SIZE = OW_SPRITE_SMOKE_MAP_COUNT * 2
 
 # -- a test run's save state -------------------------------------------------
 
+#: The save-state tables' sizes: one ``bmesudlr`` byte per translevel, and the
+#: bit-packed event flags.
+LEVEL_TILE_SETTINGS_SIZE = 0x60
+EVENT_FLAG_BYTES = 0x0E
+
 #: The save buffer at ``$7E1F49``: a byte-for-byte image of ``$1EA2-$1F2E``
 #: that the save file is written from and the player-select handler copies
 #: back over the live tables. A test run stages a fabricated one here.
@@ -237,9 +236,6 @@ OW_CURRENT_EVENT = 0x001DEA
 OW_PROCESS = 0x0013D9
 OW_EVENT_PROCESS = 0x001B86
 
-#: Which event a level's clear fires when its table says "none".
-OW_NO_EVENT = 0xFF
-
 
 def save_buffer(
     tile_settings: bytes,
@@ -272,12 +268,59 @@ def save_buffer(
     return bytes(buffer)
 
 
+def save_tables(
+    tiles: bytes,
+    level_events: bytes,
+    level_directions: bytes,
+    initial_flags: Iterable[tuple[int, int]],
+    completed: Mapping[int, bool],
+) -> tuple[bytes, bytes]:
+    """The save-state tables a test run starts from.
+
+    A new game's baseline -- zeros plus the cartridge's initial walkability
+    pairs -- with each of ``completed``'s levels beaten on top: the beaten
+    bit, the walk its clear reveals, and its event flagged as already run.
+
+    ``completed`` maps a **cell index** to whether the secret exit is beaten
+    too. Cells rather than translevels, because an edit renumbers translevels
+    while a cell keeps naming the same node; a mark whose cell no longer
+    holds a level tile is silently skipped. A secret mark beats both exits:
+    both walks revealed, both events flagged -- a secret exit fires the next
+    event up.
+    """
+    settings = bytearray(LEVEL_TILE_SETTINGS_SIZE)
+    flags = bytearray(EVENT_FLAG_BYTES)
+    for translevel, walkable in initial_flags:
+        if translevel < LEVEL_TILE_SETTINGS_SIZE:
+            settings[translevel] |= walkable
+    translevels = scan_translevels(bytes(tiles))
+    for cell, secret in completed.items():
+        translevel = translevels[cell] if 0 <= cell < TILEMAP_SIZE else 0
+        if not translevel or translevel >= LEVEL_TILE_SETTINGS_SIZE:
+            continue
+        settings[translevel] |= 0x80
+        for secret_exit in (False, True) if secret else (False,):
+            if translevel < len(level_directions):
+                shift = WALK_SECRET_SHIFT if secret_exit else WALK_REGULAR_SHIFT
+                walk = (level_directions[translevel] >> shift) & 3
+                settings[translevel] |= 1 << (3 - walk)
+            event = (
+                level_events[translevel] if translevel < len(level_events) else NO_EVENT
+            )
+            if event == NO_EVENT:
+                continue
+            fired = event + 1 if secret_exit else event
+            if fired >> 3 < EVENT_FLAG_BYTES:
+                flags[fired >> 3] |= 0x80 >> (fired & 7)
+    return bytes(settings), bytes(flags)
+
+
 def standing_index(grid_x: int, grid_y: int, submap: int) -> int:
     """The tilemap index under a player at grid position ``(grid_x, grid_y)``.
 
     The game's own packing -- low nibbles interleaved, bit 8 the right half,
     bit 9 the bottom half of a page, bit 10 the page -- and the same
-    arithmetic as :func:`shiny_mushroom.overworld.cell_index`, which a test
+    arithmetic as :func:`shiny_mushroom.overworld_geometry.cell_index`, which a test
     pins. Written out rather than delegated because the three arguments come
     straight off live work RAM: a byte the running game left out of range is
     masked here, where ``cell_index`` refuses a position no cell has.
@@ -308,7 +351,7 @@ class OverworldSnapshot:
     #: The overworld's Map16 definition table, 8 bytes per tile, read at the
     #: label the game's own display path dereferences
     #: (``overworld_map16_definitions`` in :mod:`smw_tools.rom_tables`).
-    #: :data:`~shiny_mushroom.overworld.TILE_COUNT` tiles long; a number past
+    #: :data:`~shiny_mushroom.overworld_geometry.TILE_COUNT` tiles long; a number past
     #: the end is answered with zeros by :meth:`definition`.
     map16_defs: bytes
 
@@ -344,15 +387,15 @@ class OverworldSnapshot:
     #: The event system, read off the image for the editor's own replay.
     #: The entry/pointer pair and the pass-1 tables are display data --
     #: which cells each event touches is not editable; the sheets and their
-    #: properties are the ROM's baselines of the *editable* stamp contents,
+    #: properties are the ROM's baselines of the *editable* stamp sheets,
     #: the properties RLE1-decoded to one byte per sheet byte.
     event_entries: bytes = b""
     event_pointers: bytes = b""
     event_l1_locations: bytes = b""
     event_l1_from: bytes = b""
     event_l1_to: bytes = b""
-    event_stamps: bytes = b""
-    event_stamp_props: bytes = b""
+    event_sheets: bytes = b""
+    event_sheet_props: bytes = b""
 
     #: The destroy-tile pass's tables (windows sized to what the game's own
     #: glitchy scans read) and the silent-tile block, whole.
@@ -362,6 +405,15 @@ class OverworldSnapshot:
     destroy_top: bytes = b""
     destroy_bottom: bytes = b""
     silent_tiles: bytes = b""
+
+    #: How many slots past the table's last row the two destroy windows run
+    #: -- the stock scan's eight, and zero on a cartridge whose build binds
+    #: the scan to the table (``Addresses.overreads``). Carried as a number
+    #: because the windows cannot say it themselves: a document that deleted
+    #: a slot is shorter than the table the capture read, and only this tells
+    #: :func:`~shiny_mushroom.overworld_events.event_snapshot` whether the bytes
+    #: past the document's rows are ROM the scan reads or a slot that is gone.
+    destroy_overread: int = 0
 
     #: The sprite slot table: 13 slots of (number, X lo/hi, Y lo/hi), read
     #: from ROM -- the game reads it once, at title load.
@@ -467,3 +519,109 @@ class OverworldSnapshot:
         return self.map16_defs[start : start + MAP16_DEF_SIZE].ljust(
             MAP16_DEF_SIZE, b"\x00"
         )
+
+
+#: The fields an overworld snapshot's bytes cross the worker's pipe as, in the
+#: order they travel -- the same arrangement as
+#: :data:`shiny_mushroom.level_snapshot.BLOB_FIELDS`, and for the same reason:
+#: the framing carries a flat list of blobs and this is the one place their
+#: order is written down. ``submap_cgram`` is a tuple of equal-length palettes
+#: and travels concatenated, undone by the count the header carries; everything
+#: else is a plain ``bytes``. The rows in :attr:`OverworldSnapshot.sprite_art`
+#: and :attr:`OverworldSnapshot.player_art` ride the header instead.
+BLOB_FIELDS = (
+    "tiles",
+    "map16_defs",
+    "vram",
+    "cgram",
+    "layer2",
+    "translevels",
+    "directions",
+    "tile_settings",
+    "event_flags",
+    "level_events",
+    "level_directions",
+    "event_entries",
+    "event_pointers",
+    "event_l1_locations",
+    "event_l1_from",
+    "event_l1_to",
+    "event_sheets",
+    "event_sheet_props",
+    "destroy_events",
+    "destroy_locations",
+    "destroy_before",
+    "destroy_top",
+    "destroy_bottom",
+    "silent_tiles",
+    "sprite_slots",
+    "sprite_submap_disable",
+    "sprite_boo_x_offsets",
+    "sprite_boo_y_offsets",
+    "sprite_smoke_x_positions",
+    "sprite_smoke_y_positions",
+    "submap_cgram",
+    "player_vram",
+    "player_cgram",
+    "warp_trigger_columns",
+    "warp_trigger_rows",
+    "warp_landings_x",
+    "warp_landings_y",
+    "exit_triggers",
+    "exit_landings",
+    "exit_landing_cells",
+    "level_names",
+)
+
+
+def _rows(rows: Iterable[Sequence[Any]]) -> tuple[tuple[int, int, int, int, bool], ...]:
+    """Artwork rows off a header, as the raw tuples
+    :attr:`OverworldSnapshot.sprite_art` and
+    :attr:`OverworldSnapshot.player_art` hold."""
+    return tuple(
+        (int(x), int(y), int(tile), int(attributes), bool(large))
+        for x, y, tile, attributes, large in rows
+    )
+
+
+def to_wire(snapshot: OverworldSnapshot) -> tuple[dict[str, Any], list[bytes]]:
+    """``snapshot`` as the worker's reply: a JSON-shaped header and the blobs
+    :data:`BLOB_FIELDS` names. :func:`from_wire` is the other half, and the
+    two are the whole of how the overworld crosses the pipe.
+    """
+    header = {
+        "duration": snapshot.duration,
+        "back_area_color": snapshot.back_area_color,
+        # How many equal slices the submap-palette blob divides into.
+        "submaps": len(snapshot.submap_cgram),
+        "destroy_overread": snapshot.destroy_overread,
+        # The artwork rows, JSON-shaped: a few hundred small ints ride the
+        # header rather than earning a blob format of their own.
+        "sprite_art": [
+            [number, [list(row) for row in rows]]
+            for number, rows in snapshot.sprite_art
+        ],
+        "player_art": [list(row) for row in snapshot.player_art],
+    }
+    return header, flat_blobs(snapshot, BLOB_FIELDS)
+
+
+def from_wire(header: Mapping[str, Any], blobs: Sequence[bytes]) -> OverworldSnapshot:
+    """The snapshot :func:`to_wire` wrote.
+
+    ``back_area_color`` is required; a header without any other key reads as
+    that field's default.
+    """
+    named: dict[str, Any] = dict(zip(BLOB_FIELDS, blobs, strict=True))
+    count = int(header.get("submaps", 0))
+    named["submap_cgram"] = split_blob(named["submap_cgram"], count) if count else ()
+    return OverworldSnapshot(
+        **named,
+        back_area_color=header["back_area_color"],
+        destroy_overread=int(header.get("destroy_overread", 0)),
+        sprite_art=tuple(
+            (int(number), _rows(rows)) for number, rows in header.get("sprite_art", ())
+        ),
+        player_art=_rows(header.get("player_art", ())),
+        duration=header.get("duration", 0.0),
+    )

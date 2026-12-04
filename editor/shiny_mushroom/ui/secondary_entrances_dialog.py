@@ -9,7 +9,7 @@ level, so nothing here follows what is on the canvas.
 **The window owns its document**, like the Map16 editor and for the same
 reason ([undo-redo.md](../../../docs/editor/undo-redo.md) gives every
 document a stack of its own): the tables are read out of the project when
-the window opens, edited in place on a :class:`~shiny_mushroom.edit.History`
+the window opens, edited in place on a :class:`~shiny_mushroom.history.History`
 of the window's own, and written back by Save. Revert takes the project's
 fragments out and re-reads the disassembly's. Closing over unsaved edits
 asks Save, Discard or Cancel through :meth:`_ask_to_save`, the seam the
@@ -18,16 +18,18 @@ suite replaces.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 
-from shiny_mushroom.build import BuildError, asm_runs
-from shiny_mushroom.edit import History
+from shiny_mushroom.build import BuildError, save_region_models
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.history import History
 from shiny_mushroom.project import HandEditedRegion, ProjectError
 from shiny_mushroom.secondary_entrances import (
+    ARRIVALS_REGION_ID,
     COUNT,
     FOLLOW,
     REGION_IDS,
@@ -147,9 +149,7 @@ class SecondaryEntrancesDialog(TableEditorDialog):
         #: Whether the project holds saved tables -- what arms Revert when
         #: nothing is in hand. Read at the moments it can change rather than
         #: per edit: it is four stats, and the title follows every keystroke.
-        self._saved_any = any(
-            project.asm_region_edited(region_id) for region_id in REGION_IDS
-        )
+        self._saved_any = self._any_saved()
         # The window opens filtered: the cartridge writes a few dozen of the
         # 512 rows, and the rest are blank. Switched before the handler is
         # connected, so the `_show` below is the only pass over the rows.
@@ -185,12 +185,7 @@ class SecondaryEntrancesDialog(TableEditorDialog):
 
     def _read(self) -> Entrances:
         """The project's tables, as the build would read them."""
-        return Entrances.read(
-            {
-                region_id: self._project.asm_rows(region_id)[0]
-                for region_id in REGION_IDS
-            }
-        )
+        return Entrances.from_project(self._project)
 
     def _show(self) -> None:
         """Pick the rows the table holds and put them up, with the state of
@@ -256,7 +251,9 @@ class SecondaryEntrancesDialog(TableEditorDialog):
         found = next((one for one in entrance_columns(record) if one.key == key), None)
         if found is None:
             return
-        self._history.commit(found.applied(record, value).document)
+        self._history.commit(
+            found.applied(record, value).document, label="Edit Secondary Entrance"
+        )
         self._settle()
 
     def undo(self) -> None:
@@ -303,16 +300,8 @@ class SecondaryEntrancesDialog(TableEditorDialog):
 
     def save(self) -> bool:
         """Write the tables into the project, reporting success."""
-        models = self.document.models()
         try:
-            changed = {
-                region_id: model
-                for region_id, model in models.items()
-                if model != self._project.asm_region_stock(region_id)
-                or self._project.asm_region_edited(region_id)
-            }
-            runs = asm_runs(self._project, changed) if changed else {}
-            self._project.save_asm_regions(models, runs)
+            save_region_models(self._project, self.document.models())
         except AsmRegionFull as error:
             # The tables are a fixed count of fixed-width rows, so this is a
             # run somebody else's fragment has grown into rather than
@@ -334,11 +323,41 @@ class SecondaryEntrancesDialog(TableEditorDialog):
             self._warn("The secondary entrances could not be saved.", str(error))
             return False
         self._history.saved()
-        self._saved_any = any(
-            self._project.asm_region_edited(region_id) for region_id in REGION_IDS
-        )
+        self._saved_any = self._any_saved()
         self._sync_buttons()
         return True
+
+    def _stock(self) -> Entrances:
+        """The entrances as the disassembly ships them, in the shape the
+        project's cartridge keeps them in."""
+        if self._project.has_arrivals:
+            return Entrances.from_arrivals(
+                self._project.asm_region_stock(ARRIVALS_REGION_ID)[0]
+            )
+        return Entrances(
+            tuple(
+                tuple(self._project.asm_region_stock(region_id)[0])
+                for region_id in REGION_IDS
+            )
+        )
+
+    def _any_saved(self) -> bool:
+        """Whether the project has saved an entrance of its own -- what
+        Revert has anything to take out.
+
+        A stock cartridge's entrances are four fragments nobody else writes,
+        so a saved fragment is a saved entrance. On a cartridge that places
+        the player by the arrival table they are rows of a fragment every
+        level's own entrance is in too, so the question is the rows'."""
+        try:
+            if not self._project.has_arrivals:
+                return any(
+                    self._project.asm_region_edited(region_id)
+                    for region_id in REGION_IDS
+                )
+            return self._read().tables != self._stock().tables
+        except (ProjectError, AsmRegionError, EntrancesError, OSError):
+            return False
 
     def _save_if_lit(self) -> None:
         if self.action_enabled(SAVE):
@@ -353,10 +372,23 @@ class SecondaryEntrancesDialog(TableEditorDialog):
         ):
             return
         try:
-            for region_id in REGION_IDS:
-                self._project.revert_asm_region(region_id)
-            document = self._read()
-        except (ProjectError, AsmRegionError, EntrancesError, OSError) as error:
+            if self._project.has_arrivals:
+                # The fragment holds every level's own entrance as well, so
+                # the revert is of these rows alone: the disassembly's, over
+                # the table as it is saved.
+                document = replace(self._read(), tables=self._stock().tables)
+                save_region_models(self._project, document.models())
+            else:
+                for region_id in REGION_IDS:
+                    self._project.revert_asm_region(region_id)
+                document = self._read()
+        except (
+            BuildError,
+            ProjectError,
+            AsmRegionError,
+            EntrancesError,
+            OSError,
+        ) as error:
             self._warn(
                 "The secondary entrances could not be reverted.",
                 str(error),
@@ -405,7 +437,7 @@ class SecondaryEntrancesDialog(TableEditorDialog):
     def discard(self) -> None:
         """Put the tables back to what the project last held, and forget the
         steps that led away from it."""
-        self._history = History(self._history.base)
+        self._history = History(self._history.baseline)
         self._show()
 
     def closeEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override

@@ -63,6 +63,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import graphics_memory
 from .asar import AsarError, run_asar, warning_flags
 from .bases import DEFAULT_BASE, DEFAULT_TARGET, BaseError, BuildTarget, RomBase
 from .bases import base as default_base
@@ -145,13 +146,22 @@ class BuildRecord:
     overlaid: bool = False
 
     @property
+    def _stock_size(self) -> str | None:
+        """The stock size of the base this record names, or ``None`` for a base
+        this checkout has not got -- a record left by another checkout, or by
+        a base since renamed. Such a build is nobody's stock build, and
+        :func:`stock_build` replaces it rather than failing on it."""
+        try:
+            return default_base(self.base).stock_size
+        except BaseError:
+            return None
+
+    @property
     def stock(self) -> bool:
         """Whether this is the build the pinned hash describes: the checkout's
         own tree, at the base's stock size, with nothing switched on."""
         return (
-            not self.defines
-            and not self.overlaid
-            and self.rom_size == default_base(self.base).stock_size
+            not self.defines and not self.overlaid and self.rom_size == self._stock_size
         )
 
     @property
@@ -160,7 +170,10 @@ class BuildRecord:
         parts = []
         if self.defines:
             parts.append("with " + ", ".join(f"{n}={v}" for n, v in self.defines))
-        if self.rom_size != default_base(self.base).stock_size:
+        stock_size = self._stock_size
+        if stock_size is None:
+            parts.append(f"for {self.base}, a base this checkout has not got")
+        elif self.rom_size != stock_size:
             parts.append(f"at {ROM_SIZES[self.rom_size].label}")
         if self.overlaid:
             parts.append("from a project's tree")
@@ -264,9 +277,7 @@ def record_path(
     base: RomBase, target: BuildTarget, output_dir: Path | None = None
 ) -> Path:
     """Where the :class:`BuildRecord` for a build of ``base``'s ``target`` is."""
-    return (output_dir or BUILD_DIR) / target.output_name.replace(
-        ".sfc", RECORD_SUFFIX
-    )
+    return (output_dir or BUILD_DIR) / target.output_name.replace(".sfc", RECORD_SUFFIX)
 
 
 def read_record(
@@ -491,6 +502,16 @@ def build_rom(
     assembled = out_path
 
     game = game_dir or rom_base.game_dir
+    if (graphics_memory.DEFINE, "1") in defines:
+        # The cartridge decompresses a file into a buffer its format fills
+        # exactly and uploads it by its declared format, so the build is what
+        # keeps every declared stream the length its format says.
+        try:
+            graphics_memory.check_streams(
+                game, assets_dir or rom_base.assets_root, target.asset_set
+            )
+        except graphics_memory.GraphicsMemoryError as error:
+            raise AsarError(str(error)) from None
     # The SPC700 blobs the passes below write and read go here rather than
     # into the tree being assembled, and the include is how the main pass
     # finds them -- see :func:`_spc_blobs`.

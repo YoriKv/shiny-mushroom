@@ -17,9 +17,9 @@ asks the dialog to close as a pick (:data:`PICK`), the window sweeps a
 rectangle of blocks and opens the dialog again on this page with the area in
 hand. A modal cannot lend its parent the pointer any other way, and the
 level is where the blocks are. Layer 2 needs no sweep: it is shown whole --
-the 32x27 pattern of a background, or a Layer 2 level's own shape -- which
-the host says the size of (:attr:`TilesHost.layer2`), and the page asks
-the dialog to show it (:attr:`LevelTilesPane.area_chosen`).
+the 32x27 pattern of a background (32x32 paged), or a Layer 2 level's own
+shape -- which the host says the size of (:attr:`TilesHost.layer2`), and the
+page asks the dialog to show it (:attr:`LevelTilesPane.area_chosen`).
 """
 
 from __future__ import annotations
@@ -29,13 +29,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QMimeData, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QImage, QPainter, QPaintEvent, QRegion
+from PySide6.QtGui import QGuiApplication, QImage, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -45,8 +44,8 @@ from shiny_mushroom import level_tiles
 from shiny_mushroom.graphics import GraphicsError, snes_value
 from shiny_mushroom.level_tiles import Area, FileTiles, LevelTiles
 from shiny_mushroom.pixel_edit import Surface
+from shiny_mushroom.ui.dialogs import warn
 from shiny_mushroom.ui.graphics_dialog import EXPORT_FOLDER_KEY, PNG_FILTER, TILES_MIME
-from shiny_mushroom.ui.hatching import hatch
 from shiny_mushroom.ui.pixel_editor import PixelEditor
 from shiny_mushroom.ui.render import raster_to_image
 from shiny_mushroom.ui.settings import load_str_setting, save_str_setting
@@ -121,6 +120,10 @@ class TilesHost:
     #: new number, or ``None`` for a declined ask; a :class:`GraphicsError`
     #: is the refusal. Left out, the slots page offers no Clone.
     clone: Callable[[int, QWidget], int | None] | None = None
+    #: How a list of files describes an added file -- its name and what tells
+    #: it apart (:func:`shiny_mushroom.level_graphics.added_purpose`) -- for
+    #: the copy a Clone made. Left out, the copy is listed as an added file.
+    purpose: Callable[[int], str] | None = None
     #: The whole of the level's Layer 2 as an area -- ``None`` with no level
     #: -- which :attr:`words` then answers for. Left out, the page offers no
     #: Select Layer 2.
@@ -149,14 +152,8 @@ class AreaSheet(TileSheet):
         # One region for every marked cell, hatched in a single pass: the
         # diagonals run on across a run of them rather than restarting at
         # each, and the picture stays readable under the mark.
-        marked = QRegion()
-        for index in self._spoken_for:
-            if index < self._count:
-                marked = marked.united(self.rect_of(index))
-        if marked.isEmpty():
-            return
         painter = QPainter(self)
-        hatch(painter, marked)
+        self.hatch_cells(painter, self._spoken_for)
         painter.end()
 
 
@@ -379,7 +376,7 @@ class LevelTilesPane(QWidget):
         try:
             destination.write_bytes(level_tiles.export_png(tiles, name=self._host.name))
         except (GraphicsError, OSError) as error:
-            QMessageBox.warning(self, TITLE, f"The area could not be exported: {error}")
+            warn(self, f"The area could not be exported: {error}", title=TITLE)
             return False
         save_str_setting(EXPORT_FOLDER_KEY, str(destination.parent))
         self._note.setText(f"Exported {destination.name} ({len(tiles.cells)} tiles)")
@@ -414,9 +411,7 @@ class LevelTilesPane(QWidget):
         try:
             cells = level_tiles.import_png(path.read_bytes(), tiles)
         except (GraphicsError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"{path.name} could not be imported: {error}"
-            )
+            warn(self, f"{path.name} could not be imported: {error}", title=TITLE)
             return False
         return self._apply(cells, f"Imported {path.name}")
 
@@ -429,7 +424,7 @@ class LevelTilesPane(QWidget):
         try:
             png = level_tiles.export_png(tiles, name=self._host.name)
         except GraphicsError as error:
-            QMessageBox.warning(self, TITLE, f"The area could not be copied: {error}")
+            warn(self, f"The area could not be copied: {error}", title=TITLE)
             return False
         mime = QMimeData()
         mime.setData(TILES_MIME, png)
@@ -460,8 +455,10 @@ class LevelTilesPane(QWidget):
                     bytes(rgba.constBits()), rgba.width(), rgba.height(), tiles
                 )
         except GraphicsError as error:
-            QMessageBox.warning(
-                self, TITLE, f"The clipboard could not be pasted into the area: {error}"
+            warn(
+                self,
+                f"The clipboard could not be pasted into the area: {error}",
+                title=TITLE,
             )
             return False
         return self._apply(cells, "Pasted into the area")
@@ -470,17 +467,18 @@ class LevelTilesPane(QWidget):
         """Write ``cells`` back into the files they came from, through the
         host, and say what happened."""
         try:
-            text = self._write(cells, said)
+            text, written = self._write(cells, said)
         except GraphicsError as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         self._note.setText(text)
-        return text.endswith("were left") or "nothing changed" not in text
+        return written
 
-    def _write(self, cells: Sequence[bytes], said: str) -> str:
-        """Write ``cells`` into their files and say what happened; a
-        :class:`GraphicsError` is the refusal, worded for a message box.
-        Nothing to write is a note rather than a refusal."""
+    def _write(self, cells: Sequence[bytes], said: str) -> tuple[str, bool]:
+        """Write ``cells`` into their files: what happened, for the note, and
+        whether any file was written. A :class:`GraphicsError` is the
+        refusal, worded for a message box. Nothing to write is a note rather
+        than a refusal."""
         tiles = self._tiles
         if tiles is None:
             raise GraphicsError("no area is picked")
@@ -493,7 +491,7 @@ class LevelTilesPane(QWidget):
                 f"; {edits.dropped} edited tiles are not a file's"
                 if edits.dropped
                 else ""
-            )
+            ), False
         try:
             note = self._host.save(edits.files)
         except GraphicsError as error:
@@ -505,7 +503,7 @@ class LevelTilesPane(QWidget):
         if note:
             text += f". {note}"
         self.saved.emit(text)
-        return text
+        return text, True
 
     # -- the pixel editor ---------------------------------------------------------
 
@@ -568,7 +566,8 @@ class LevelTilesPane(QWidget):
             said.append(
                 f"{len(colours)} colours changed" + (f". {note}" if note else "")
             )
-        said.append(self._write(level_tiles.cells_of(surface, tiles), "Painted"))
+        written, _any = self._write(level_tiles.cells_of(surface, tiles), "Painted")
+        said.append(written)
         text = "; ".join(said)
         self._note.setText(text)
         return text

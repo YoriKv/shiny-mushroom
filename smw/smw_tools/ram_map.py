@@ -647,11 +647,11 @@ class CustomSpritesSa1Ram(Sa1Ram):
             return super().place(offset)
         for table, home in CUSTOM_SPRITE_TABLES.items():
             if table <= offset < table + _SLOT_TABLE_SIZE:
-                return RamLocation(
-                    MemorySpace.SA1_BWRAM, home + (offset - table)
-                )
-        if _CUSTOM_NEW_CODE_TABLE <= offset < (
-            _CUSTOM_NEW_CODE_TABLE + _SLOT_TABLE_SIZE
+                return RamLocation(MemorySpace.SA1_BWRAM, home + (offset - table))
+        if (
+            _CUSTOM_NEW_CODE_TABLE
+            <= offset
+            < (_CUSTOM_NEW_CODE_TABLE + _SLOT_TABLE_SIZE)
         ):
             if offset != _CUSTOM_NEW_CODE_TABLE:
                 raise RamMapError(

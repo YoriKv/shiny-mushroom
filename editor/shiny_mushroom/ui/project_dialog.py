@@ -56,7 +56,7 @@ from shiny_mushroom.setup import (
     ready_versions,
 )
 from shiny_mushroom.ui.compile_log import show_compile_log
-from shiny_mushroom.ui.dialogs import open_folder, selectable_label
+from shiny_mushroom.ui.dialogs import ok_cancel, open_folder, selectable_label
 from smw_tools.bases import BASES, DEFAULT_BASE, DEFAULT_TARGET, RomBase
 from smw_tools.rom_versions import ROM_VERSIONS
 
@@ -539,12 +539,8 @@ class NameDialog(QDialog):
         self._base_hint = QLabel()
         self._base_hint.setWordWrap(True)
 
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
+        self._buttons = ok_cancel(self)
         self._buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Create")
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Name your project. It can be renamed later."))
@@ -843,9 +839,7 @@ class ChooseProjectDialog(QDialog):
         folder.setAutoDefault(False)
         folder.clicked.connect(open_projects_folder)
 
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
+        self._buttons = ok_cancel(self)
         self._buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Open")
         # Named for what it does. This dialog cannot be dismissed into a usable
         # editor, so "Cancel" would be a lie about what the button is for.
@@ -855,8 +849,6 @@ class ChooseProjectDialog(QDialog):
         # the far end away from Open and New -- it answers nothing, and a button
         # that does not is not one to land beside the two that do.
         self._buttons.addButton(folder, QDialogButtonBox.ButtonRole.HelpRole)
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
         self._list.currentRowChanged.connect(lambda _row: self._sync_open())
         self._sync_open()
 

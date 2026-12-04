@@ -32,6 +32,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
 from shiny_mushroom.addresses import Addresses
+from shiny_mushroom.cart_image import gfx_list_rows
 from shiny_mushroom.cart_patches import claimed
 from shiny_mushroom.catalog import (
     CatalogKey,
@@ -47,11 +48,11 @@ from shiny_mushroom.catalog import (
 )
 from shiny_mushroom.edit import Level
 from shiny_mushroom.index import LevelIndex
-from shiny_mushroom.level import geometry, level_shape
+from shiny_mushroom.level_geometry import geometry, level_shape
 from shiny_mushroom.level_snapshot import LevelSnapshot
 from shiny_mushroom.objects import LevelObject, crashes_the_loader, parse_objects
 from shiny_mushroom.preview import Thumbnail, previews_from, sprite_preview
-from shiny_mushroom.rom_patches import gfx_list_rows, level_patch
+from shiny_mushroom.rom_patches import level_patch
 from shiny_mushroom.sprite_art import CUSTOM_ART_BASE, SpriteTile
 from shiny_mushroom.ui.create import CreatePanel
 from shiny_mushroom.ui.render import pixels_to_image

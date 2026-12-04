@@ -1,10 +1,8 @@
-; Lunar Magic's eighth secondary-header byte, one per level, RL-ooooo: R the
-; entrance places the foreground and background relative to the player, L
-; the player faces left, ooooo the background's height in rows less one, or
-; its offset where the seventh byte's O bit is set. $1A is the stock 27-row
-; background. The load's placement reads R and ooooo and the offset stub L
-; (Config/LunarMagicLevels.asm). Only assembled under
-; !Define_SMW_LunarMagicLevels, into the level bank.
+; A level's background settings, one byte per level, O--ooooo: ooooo the
+; background's height in rows less one, or with O its offset from Layer
+; 1. $1A is the stock 27-row background. Read where an arrival places the
+; camera from the player (Config/LunarMagicLevels.asm). Only assembled
+; under !Define_SMW_LunarMagicLevels, into the level bank.
 Background:
 	db $1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A ; 000-00F
 	db $1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A ; 010-01F

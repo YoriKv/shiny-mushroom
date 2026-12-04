@@ -43,7 +43,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shiny_mushroom.level import snes_color
+from shiny_mushroom.graphics import snes_value
+from shiny_mushroom.palettes import snes_color
 from shiny_mushroom.ui.palette_grid import Swatch, SwatchGrid
 from shiny_mushroom.ui.tips import wrap_tip
 
@@ -412,6 +413,10 @@ class PaletteDock(QDockWidget):
             )
             self._sets.append(grid)
         self._sets_layout.setRowStretch(len(groups), 1)
+        # The strip the buttons acted on may be one of the deleted: point
+        # them at a live one, or a Change would ask a widget that is gone.
+        if self._active not in (self._scene, self._backdrop):
+            self._active = self._first_set()
 
     @property
     def titles(self) -> tuple[str, ...]:
@@ -525,11 +530,11 @@ class PaletteDock(QDockWidget):
         dialog = QColorDialog(QColor(red, green, blue), self)
         dialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False)
         dialog.currentColorChanged.connect(
-            lambda color: self.previewed.emit(offset, _to_snes(color))
+            lambda color: self.previewed.emit(offset, _stored(color))
         )
         try:
             if dialog.exec():
-                self.committed.emit(offset, _to_snes(dialog.selectedColor()))
+                self.committed.emit(offset, _stored(dialog.selectedColor()))
             else:
                 self.cancelled.emit(offset)
         finally:
@@ -580,13 +585,11 @@ def _scrolled(page: QWidget) -> QScrollArea:
     return area
 
 
-def _to_snes(color: QColor) -> int:
+def _stored(color: QColor) -> int:
     """A picked colour as the console stores it.
 
     The bottom three bits of each channel are gone -- the SNES has five --
     which is why the swatch redraws in the colour that was *stored* rather
     than in the colour that was chosen.
     """
-    return (
-        ((color.blue() >> 3) << 10) | ((color.green() >> 3) << 5) | (color.red() >> 3)
-    )
+    return snes_value((color.red(), color.green(), color.blue()))

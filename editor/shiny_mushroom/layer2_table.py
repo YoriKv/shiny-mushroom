@@ -11,9 +11,18 @@ The first form is a **background**: the bank byte is spent saying so (``$FF``),
 the word is an address in bank ``$0C``, and the label names one of the
 seventeen LC_RLE1 tilemaps under ``levels/backgrounds/``. The second is **level
 data**: a full pointer to a Layer 2 object stream pulled out of an ``.mwl``
-container exactly as Layer 1 is. What kind a level's entry is decides the
-level's shape -- see ``layer2_background`` wherever a level is loaded -- so
-repointing an entry is not a cosmetic edit.
+container exactly as Layer 1 is. A third, which only a project writes, is a
+**paged background** -- an added level file's own background, drawn from any
+background page and packed with the level streams::
+
+    dw ShinyLevel_BG_Name : db (ShinyLevel_BG_Name>>16)|$80   ; 105
+
+whose bank byte is the blob's bank with the top bit set: the custom tiles'
+load (``SMW_CustomTiles_Layer2``) reads that as a paged background.
+
+What kind a level's entry is decides the level's shape -- see
+``layer2_background`` wherever a level is loaded -- so repointing an entry is
+not a cosmetic edit.
 
 Repointing is all this module does write. An entry is only ever pointed at a
 label the table (or the stock table) already names, so the edit is three bytes
@@ -43,6 +52,7 @@ LEVEL_PREFIX = "SMW_LEVEL_L2_"
 #: literally: it is the byte the loader tests, and a table entry with any other
 #: bank in that position would be a pointer this module does not understand.
 _BACKGROUND = re.compile(r"^\s*dw\s+(\S+)\s*:\s*db\s+\$FF\b")
+_PAGED = re.compile(r"^\s*dw\s+(\S+)\s*:\s*db\s+\((\S+)>>16\)\|\$80\b")
 _LEVEL = re.compile(r"^\s*dl\s+(\S+)")
 
 
@@ -57,6 +67,8 @@ class Layer2Entry:
 
     label: str
     background: bool
+    #: A paged background: a background, in the third grammar.
+    paged: bool = False
 
     @property
     def name(self) -> str:
@@ -72,7 +84,13 @@ class Layer2Entry:
 
     def describe(self) -> str:
         """The entry as a list offers it, saying which kind it is."""
-        kind = "Background" if self.background else "Level data"
+        kind = (
+            "Paged background"
+            if self.paged
+            else "Background"
+            if self.background
+            else "Level data"
+        )
         return f"{kind}: {self.name}"
 
 
@@ -162,6 +180,8 @@ class Layer2Table:
             line = _kind_line(self, entry) or (
                 _kind_line(donors, entry) if donors is not None else None
             )
+        if line is None and entry.paged:
+            line = paged_line(entry.label)
         if line is None:
             raise Layer2TableError(f"no line in the table points at {entry.label}")
         head, found, _comment = line.rpartition(";")
@@ -188,7 +208,14 @@ def choices(
     return tuple(sorted(found, key=lambda e: (not e.background, e.name)))
 
 
+def paged_line(label: str) -> str:
+    """The table line pointing at the paged background ``label``."""
+    return f"dw {label}\t\t\t:\tdb ({label}>>16)|$80"
+
+
 def _parse(line: str, number: int) -> Layer2Entry:
+    if (found := _PAGED.match(line)) and found.group(1) == found.group(2):
+        return Layer2Entry(label=found.group(1), background=True, paged=True)
     if found := _BACKGROUND.match(line):
         return Layer2Entry(label=found.group(1), background=True)
     if found := _LEVEL.match(line):
@@ -209,9 +236,11 @@ def _donor_line(table: Layer2Table, entry: Layer2Entry) -> str | None:
 def _kind_line(table: Layer2Table, entry: Layer2Entry) -> str | None:
     """A line of ``entry``'s kind with ``entry``'s label in place of its own,
     or ``None`` when the table has no line of that kind to borrow."""
+    if entry.paged:
+        return None
     grammar = _BACKGROUND if entry.background else _LEVEL
     for held, line in zip(table.entries, table.lines, strict=True):
-        if held.background != entry.background:
+        if held.background != entry.background or held.paged:
             continue
         found = grammar.match(line)
         if found is not None:

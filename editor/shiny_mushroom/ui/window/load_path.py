@@ -14,9 +14,14 @@ is what fills it in and where each committed row lands.
 
 from __future__ import annotations
 
-from shiny_mushroom import level_names, lunar_magic, secondary_header
+from shiny_mushroom import arrival, level_names, lunar_magic, secondary_header
+from shiny_mushroom.cart_image import (
+    layer1_start,
+    layer2_is_background,
+    levels_sharing_layer2,
+)
 from shiny_mushroom.fields import Action, Field, readout
-from shiny_mushroom.header import FIELDS_BY_KEY, HEADER_SIZE
+from shiny_mushroom.header import HEADER_SIZE, field_text
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.layer2_table import Layer2TableError
 from shiny_mushroom.load_path import (
@@ -30,23 +35,20 @@ from shiny_mushroom.load_path import (
     frozen_fields,
     level_info_fields,
 )
-from shiny_mushroom.overworld import (
-    TILEMAP_SIZE,
-    TRANSLEVEL_LEVELS_SIZE,
-    WorldMap,
-    cell_at,
-    cell_place,
-)
+from shiny_mushroom.overworld import WorldMap
 from shiny_mushroom.overworld_fields import CellWalk, name_fields, walk_fields
+from shiny_mushroom.overworld_geometry import TILEMAP_SIZE, cell_at, cell_place
+from shiny_mushroom.overworld_regions import TRANSLEVEL_LEVELS_SIZE
 from shiny_mushroom.project import ProjectError
-from shiny_mushroom.rom_patches import (
-    layer1_base,
-    layer2_is_background,
-    levels_sharing_layer2,
+from shiny_mushroom.ui.header_dialog import (
+    ENTRANCE_TITLE,
+    LUNAR_MAGIC_TITLE,
+    MAIN_ENTRANCE_TITLE,
+    MIDWAY_ENTRANCE_TITLE,
 )
-from shiny_mushroom.ui.header_dialog import ENTRANCE_TITLE, LUNAR_MAGIC_TITLE
 from shiny_mushroom.ui.load_path_dialog import LoadPathDialog, Section
 from shiny_mushroom.ui.overworld_mode import Kind
+from shiny_mushroom.ui.window.header import ARRIVALS, LUNAR_MAGIC, SECONDARY_HEADER
 from shiny_mushroom.ui.window.modes import EditorMode
 
 #: Under the frozen entrance and Lunar Magic sections: where the rows are
@@ -185,6 +187,7 @@ class LoadPathWindow:
                 self._world_section(reading, cell, world_mode),
                 self._level_section(level, world_mode),
                 self._entrance_section(level, world_mode),
+                *self._arrival_sections(level, world_mode),
                 self._lunar_magic_section(level, world_mode),
             )
             if found is not None
@@ -275,25 +278,44 @@ class LoadPathWindow:
         shows another level's main entrance."""
         if not world_mode and self._level == level:
             return None
-        data = self._secondary_header_bytes(level)
+        data = self._section_bytes(SECONDARY_HEADER, level)
         if len(data) != secondary_header.SIZE:
             return None
         rows = frozen_fields(
             list(
                 secondary_header.fields(
-                    lunar_magic=self._lunar_magic_bytes(level) != b""
+                    lunar_magic=self._section_bytes(LUNAR_MAGIC, level) != b""
                 )
             )
         )
         record = secondary_header.SecondaryHeader(data)
         return Section("entrance", ENTRANCE_TITLE, rows, record, ENTRANCE_READOUT_NOTE)
 
+    def _arrival_sections(self, level: int, world_mode: bool) -> list[Section]:
+        """The level's main and midway rows of the arrival table the same
+        way, where the cartridge places the player by it."""
+        if not world_mode and self._level == level:
+            return []
+        data = self._section_bytes(ARRIVALS, level)
+        if len(data) != arrival.SIZE:
+            return []
+        record = arrival.LevelArrivals(data)
+        return [
+            Section(
+                key, title, frozen_fields(list(rows)), record, ENTRANCE_READOUT_NOTE
+            )
+            for key, title, rows in (
+                ("main-entrance", MAIN_ENTRANCE_TITLE, arrival.main_fields()),
+                ("midway-entrance", MIDWAY_ENTRANCE_TITLE, arrival.midway_fields()),
+            )
+        ]
+
     def _lunar_magic_section(self, level: int, world_mode: bool) -> Section | None:
-        """The four Lunar Magic bytes the same way, where the cartridge keeps
-        them."""
+        """The level's Lunar Magic bytes the same way, where the cartridge
+        keeps them."""
         if not world_mode and self._level == level:
             return None
-        data = self._lunar_magic_bytes(level)
+        data = self._section_bytes(LUNAR_MAGIC, level)
         if len(data) != lunar_magic.SIZE:
             return None
         rows = frozen_fields(list(lunar_magic.fields()))
@@ -367,7 +389,7 @@ class LoadPathWindow:
             header_bytes = self._doc.header
         elif self._rom is not None and self._addressable:
             try:
-                base = layer1_base(self._rom, level, where=self._addresses)
+                base = layer1_start(self._rom, level, where=self._addresses)
                 header_bytes = bytes(self._rom[base : base + HEADER_SIZE])
             except ValueError:
                 header_bytes = None
@@ -389,7 +411,7 @@ class LoadPathWindow:
         """The primary header in one line: the three fields the load cares
         about, with the dialog for the rest."""
         return ", ".join(
-            f"{label} {FIELDS_BY_KEY[key].text(header)}"
+            f"{label} {field_text(header, key)}"
             for key, label in (
                 ("level_mode", "mode"),
                 ("music", "music"),
@@ -438,6 +460,7 @@ class LoadPathWindow:
             lambda r: [*walk_fields(r), *name_fields(r, tables)],
             key,
             value,
+            label="Edit Load Path",
         )
         self._refresh_load_path()
 

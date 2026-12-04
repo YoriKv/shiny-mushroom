@@ -1,33 +1,53 @@
-"""The message boxes the editor ever puts up, and the small parts every dialog
-needs, built in one place.
+"""The message boxes, and the small parts every dialog shares.
 
-A warning that something did not work, a question before something that cannot
-be taken back, and the offer to save work that is about to be thrown away.
-Everything user-facing that is not a purpose-built dialog is one of those three,
-and all three are here so that what a failure, a confirmation and an unsaved-work
-prompt *look* like is one decision rather than one per call site. The two pieces
-of furniture at the end -- a label worth copying out of, and the handover of a
-folder to the desktop -- are here for the same reason: several dialogs want
-each, and each has one detail that is easy to leave out.
+**The message boxes.** A warning that something did not work, a report of
+something asked for, a question before something that cannot be taken back,
+and the offer to save work that is about to be thrown away. Everything
+user-facing that is not a purpose-built dialog is one of those four, and all
+four are here so that what a failure, a confirmation and an unsaved-work
+prompt *look* like -- and which button a reflex lands on -- is one decision
+rather than one per call site.
 
-**They are functions, and every window still wraps them in a method of its
-own.** That is not indirection for its own sake: under Qt's offscreen platform a
-modal ``exec()`` never returns, so the suite replaces the method and any dialog a
-test reaches becomes an assertion instead of a hang. A window is the thing a test
-holds, so the method on the window is the seam it can reach -- one per window,
-because the two windows are opened and closed independently and a test that
-drives one must not be blind to the other's. What the methods no longer carry is
-seven lines of ``QMessageBox`` assembly each.
+**They are functions, and a window that owns a document still wraps them in
+a method of its own.** That is not indirection for its own sake: under Qt's
+offscreen platform a modal ``exec()`` never returns, so the suite replaces
+the method and any dialog a test reaches becomes an assertion instead of a
+hang. A window is the thing a test holds, so the method on the window is the
+seam it can reach -- one per window, because the windows are opened and
+closed independently and a test that drives one must not be blind to the
+other's. A dialog with no document of its own calls the functions directly,
+and its tests replace the name in its module.
+
+**The furniture.** The two button boxes every dialog ends in, the heading a
+dialog marks a section of its own with, the unsaved mark a title wears, a
+label worth copying out of, and the handover of a file or a folder to the
+desktop -- each wanted by several dialogs, and each with one detail that is
+easy to leave out.
+
+**The wheel-guarded boxes.** A spin box and a combo box the wheel only moves
+while they have the keyboard (:class:`WheelNeedsFocus`), for every dialog
+whose controls write the moment they move.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QFont
-from PySide6.QtWidgets import QComboBox, QLabel, QMessageBox, QSpinBox, QWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QLabel,
+    QMessageBox,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 from shiny_mushroom import APP_NAME
 
@@ -128,6 +148,58 @@ def mark_unsaved(window: QWidget, title: str, unsaved: bool) -> None:
     window.setWindowTitle(f"{UNSAVED_MARK}{title}" if unsaved else title)
 
 
+def ok_cancel(
+    dialog: QDialog, accept: Callable[[], None] | None = None
+) -> QDialogButtonBox:
+    """The OK and Cancel pair a dialog that decides something ends in.
+
+    OK runs ``accept`` -- the dialog's own ``accept`` unless a caller has a
+    check to make first -- and Cancel rejects. The caller places the box; a
+    dialog whose fields scroll wants it outside the scroll area, and one
+    built as a form wants it as the form's last row.
+    """
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+    )
+    buttons.accepted.connect(accept or dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    return buttons
+
+
+def close_box(dialog: QDialog) -> QDialogButtonBox:
+    """The lone Close button a dialog that writes through as it goes ends
+    in: there is nothing to accept or take back, so closing is the one way
+    out. A caller with a button of its own to add -- Open Folder -- adds it
+    to the box handed back."""
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    buttons.rejected.connect(dialog.reject)
+    return buttons
+
+
+def section_heading(title: str, *, rule_first: bool = True) -> QWidget:
+    """A bold caption and a sunken rule: how a dialog marks a section of its
+    own inside one page.
+
+    The rule sits above the caption where the heading separates a section
+    from what is above it -- the header dialog's compartments -- and under
+    it where the caption opens a section and the rule underlines it.
+    """
+    box = QWidget()
+    layout = QVBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(2)
+    caption = QLabel(title)
+    bold = caption.font()
+    bold.setBold(True)
+    caption.setFont(bold)
+    rule = QFrame()
+    rule.setFrameShape(QFrame.Shape.HLine)
+    rule.setFrameShadow(QFrame.Shadow.Sunken)
+    for widget in (rule, caption) if rule_first else (caption, rule):
+        layout.addWidget(widget)
+    return box
+
+
 def selectable_label(text: str = "", *, font: QFont | None = None) -> QLabel:
     """A label whose text can be dragged out of it with the mouse.
 
@@ -185,18 +257,26 @@ class WheelNeedsFocus:
     """A control the wheel only moves while it has the keyboard.
 
     Qt's own combo boxes and spin boxes step on a wheel notch under the
-    pointer, focused or not, and a control in a dialog like these writes its
-    value the moment it moves. So a wheel rolled across the dialog on the way
-    somewhere else would make an edit, and the only sign would be a readout
-    nobody was looking at yet. Unfocused, the notch is passed on instead -- to
-    a scroll area if there ever is one, and to nothing otherwise.
+    pointer, focused or not, and a control in a dialog or a panel like these
+    writes its value the moment it moves. So a wheel rolled across the dialog
+    on the way somewhere else would make an edit, and the only sign would be
+    a readout nobody was looking at yet; in a panel that lives in a scroll
+    area, a value that moved because somebody scrolled past it is an edit
+    nobody made, costing a re-render and an undo step. A combo box needs the
+    guard harder still: Qt's emits ``activated`` for a wheel step, which is
+    the signal a choice is committed on, so a scroll down a panel of them
+    would rewrite the record once per row it passed. Unfocused, the notch is
+    passed on instead -- to the scroll area, where there is one, and to
+    nothing otherwise.
 
     The focus policy goes with it: without it the wheel *takes* the focus and
     the guard would only ever turn away the first notch.
+
+    Mixed in ahead of the Qt class, whatever that class's constructor takes.
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+        super().__init__(*args, **kwargs)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def wheelEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override

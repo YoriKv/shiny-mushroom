@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 
 #: Bytes per Map16 tile: four 16-bit tilemap entries.
-TILE = 8
+DEF_SIZE = 8
 
 #: Tiles per Lunar Magic page, and pages per container half.
 PAGE = 256
@@ -73,10 +73,11 @@ VANILLA_SHA1 = "75258d07963381da3cda58610374b88921c47fe0"
 
 def definitions_offset(page: int) -> int:
     """Where ``page``'s 256 definitions start in a container, eight bytes a
-    tile: pages ``$00``-``$7F`` are the foreground half."""
-    if not 0 <= page < _PAGES:
-        raise ValueError(f"no foreground page {page:#04x}")
-    return _TILEMAP + page * PAGE * TILE
+    tile: pages ``$00``-``$7F`` are the foreground half and ``$80``-``$FF``
+    the background half, which follows it."""
+    if not 0 <= page < _PAGES * 2:
+        raise ValueError(f"no page {page:#04x}")
+    return _TILEMAP + page * PAGE * DEF_SIZE
 
 
 def acts_like_offset(page: int) -> int:
@@ -145,7 +146,7 @@ TABLES: dict[str, tuple[tuple[int, int], ...]] = {
     "Rope": ((0x92448, 0x928B0), (0x928E8, 0x92938), (0x92B48, 0x92C20)),
     "Underground": ((0x93448, 0x938B0), (0x938E8, 0x93938), (0x93B48, 0x93C20)),
     "GhostHouse": ((0x94448, 0x948B0), (0x948E8, 0x94938), (0x94B48, 0x94C20)),
-    "Backgrounds": ((_BACKGROUNDS, _BACKGROUNDS + PAGE * 2 * TILE),),
+    "Backgrounds": ((_BACKGROUNDS, _BACKGROUNDS + PAGE * 2 * DEF_SIZE),),
 }
 
 
@@ -166,14 +167,14 @@ def table_offset(tile: int, tileset: int) -> tuple[str, int]:
         seen = 0
         for start, stop in SLOPED_PIPE_TILES:
             if start <= tile < stop:
-                return "SlopedPipeTiles", (seen + tile - start) * TILE
+                return "SlopedPipeTiles", (seen + tile - start) * DEF_SIZE
             seen += stop - start
 
     seen = 0
     for name, runs in SHARED_RUNS.items():
         for start, stop in runs:
             if start <= tile < stop:
-                return name, (seen + tile - start) * TILE
+                return name, (seen + tile - start) * DEF_SIZE
             seen += stop - start
         seen = 0
 
@@ -184,27 +185,31 @@ def table_offset(tile: int, tileset: int) -> tuple[str, int]:
             # Tileset 1 keeps tiles 107-16D in its own file, so the two halves
             # of the castle table are addressed separately.
             if table == "Castle" and start != 0x073:
-                return "Castle_Rest", (seen - 141 + tile - start) * TILE
-            return table, (seen + tile - start) * TILE
+                return "Castle_Rest", (seen - 141 + tile - start) * DEF_SIZE
+            return table, (seen + tile - start) * DEF_SIZE
         seen += stop - start
     raise AssertionError(f"tile {tile:#05x} fell through every run")
 
 
 def _view(tables: dict[str, bytes], tileset: int) -> bytearray:
     """The 512 tiles a tileset resolves to -- shared and specific interleaved."""
-    out = bytearray(PAGE * 2 * TILE)
+    out = bytearray(PAGE * 2 * DEF_SIZE)
     for name, runs in SHARED_RUNS.items():
         src, at = tables[name], 0
         for start, stop in runs:
-            out[start * TILE : stop * TILE] = src[at : at + (stop - start) * TILE]
-            at += (stop - start) * TILE
+            out[start * DEF_SIZE : stop * DEF_SIZE] = src[
+                at : at + (stop - start) * DEF_SIZE
+            ]
+            at += (stop - start) * DEF_SIZE
 
     table = TILESET_TABLES[tileset]
     specific = tables[table] + (tables["Castle_Rest"] if table == "Castle" else b"")
     at = 0
     for start, stop in TILESET_RUNS:
-        out[start * TILE : stop * TILE] = specific[at : at + (stop - start) * TILE]
-        at += (stop - start) * TILE
+        out[start * DEF_SIZE : stop * DEF_SIZE] = specific[
+            at : at + (stop - start) * DEF_SIZE
+        ]
+        at += (stop - start) * DEF_SIZE
     return out
 
 
@@ -229,7 +234,7 @@ def pack(tables: dict[str, bytes]) -> bytes:
     if missing:
         raise ValueError(f"missing tables: {', '.join(sorted(missing))}")
 
-    out = bytearray(EMPTY_TILE * (_SIZE // TILE))
+    out = bytearray(EMPTY_TILE * (_SIZE // DEF_SIZE))
     out[: len(_HEADER)] = _HEADER
 
     # Pages $00-$01: the tileset 0 view, with the sloped-pipe block applied --
@@ -237,13 +242,16 @@ def pack(tables: dict[str, bytes]) -> bytes:
     view0 = _view(tables, 0)
     at = 0
     for start, stop in SLOPED_PIPE_TILES:
-        span = (stop - start) * TILE
-        view0[start * TILE : stop * TILE] = tables["SlopedPipeTiles"][at : at + span]
+        span = (stop - start) * DEF_SIZE
+        view0[start * DEF_SIZE : stop * DEF_SIZE] = tables["SlopedPipeTiles"][
+            at : at + span
+        ]
         at += span
     out[_TILEMAP : _TILEMAP + len(view0)] = view0
 
     # Page $02 is where PAL rev 1's castle table is parked.
-    out[0x10B0 : 0x10B0 + len(tables["Castle_PALRev1"])] = tables["Castle_PALRev1"]
+    ((parked, _stop),) = TABLES["Castle_PALRev1"]
+    out[parked : parked + len(tables["Castle_PALRev1"])] = tables["Castle_PALRev1"]
 
     backgrounds = tables["Backgrounds"]
     out[_BACKGROUNDS : _BACKGROUNDS + len(backgrounds)] = backgrounds
@@ -255,8 +263,8 @@ def pack(tables: dict[str, bytes]) -> bytes:
     out[_ACTS_LIKE:_TILESET_VIEWS] = acts
 
     for tileset in range(len(TILESET_TABLES)):
-        at = _TILESET_VIEWS + tileset * PAGE * 2 * TILE
-        out[at : at + PAGE * 2 * TILE] = _view(tables, tileset)
+        at = _TILESET_VIEWS + tileset * PAGE * 2 * DEF_SIZE
+        out[at : at + PAGE * 2 * DEF_SIZE] = _view(tables, tileset)
 
     for offset, name in enumerate(
         ("VariableColorPipes", "GreenPipes", "YellowPipes", "PurplePipes")

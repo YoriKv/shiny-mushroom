@@ -21,6 +21,7 @@ summary turning out to be "=== $7E0DBE ===".
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -99,6 +100,25 @@ class Annotation:
     raw: list[str] = field(default_factory=list)
 
 
+def comment_block_start(lines: Sequence[str], line: int) -> int:
+    """0-indexed start of the run of comment lines directly above ``line``
+    (1-indexed), which is ``line - 1`` itself when there is none.
+
+    A section rule ends the block: it heads the file or the region, not the
+    label under it, so what is above the rule is never this label's.
+    """
+    start = line - 1
+    while start > 0:
+        prev = lines[start - 1] if start - 1 < len(lines) else ""
+        if not _IS_COMMENT.match(prev):
+            break
+        body = _COMMENT_PREFIX.sub("", prev).rstrip()
+        if SECTION_RULE.match(body.strip()):
+            break
+        start -= 1
+    return start
+
+
 def annotation_for(rel_path: str, line: int) -> Annotation | None:
     """The annotation for the label defined at ``line`` (1-indexed) of ``rel_path``.
 
@@ -107,18 +127,7 @@ def annotation_for(rel_path: str, line: int) -> Annotation | None:
     if line <= 0:
         return None
     src = _lines(rel_path)
-
-    # Walk up over the contiguous comment run.
-    start = line - 1
-    while start > 0:
-        prev = src[start - 1] if start - 1 < len(src) else ""
-        if not _IS_COMMENT.match(prev):
-            break
-        body = _COMMENT_PREFIX.sub("", prev).rstrip()
-        # A section rule ends the block: it heads the file or region, not this label.
-        if SECTION_RULE.match(body.strip()):
-            break
-        start -= 1
+    start = comment_block_start(src, line)
     if start == line - 1:
         return None
 

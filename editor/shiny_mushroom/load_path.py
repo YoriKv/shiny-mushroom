@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 
 from shiny_mushroom.fields import Action, Field, choices, readout
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.overworld import (
+from shiny_mushroom.overworld_geometry import (
     PAGE_ROWS,
     cell_at,
     level_number,

@@ -17,13 +17,13 @@ marks back off when it is the artwork being picked from. **Layer 2** is the
 with the entry's other bits -- palette row, the two flips, priority -- as
 controls under the list; the panel assembles the full 16-bit word and nobody
 downstream learns the bit layout. **2x2** and **6x6** are the event stamp
-sheets, one block per row, drawn from the document's own bytes; a pick is
+sheets, one sheet block per row, drawn from the document's own bytes; a pick is
 bound for the focused event as a new placement; the sheets' own contents are
 drawn in the Tilemap editor, which a button under either tab opens on that
 sheet. **Sprites** is the
 overworld's sprite numbers, each bound for the first empty slot. What is
 armed is a typed payload -- :class:`Layer1Tile`, :class:`Layer2Word`,
-:class:`StampBlock` or :class:`SpritePick` -- so the mode dispatches on what
+:class:`PlacementPick` or :class:`SpritePick` -- so the mode dispatches on what
 it is handed rather than on which tab happened to be open.
 
 **Warps/Exits** is the sixth and arms nothing. It offers the map's two
@@ -32,7 +32,7 @@ path exits -- and how many of either a cartridge has is baked into its search
 code, so there is no such thing as placing one: the tab is the two tables
 themselves, one row per entry, and a pick **selects** that entry on the map
 through :attr:`TilePalette.transfer_picked` rather than putting anything
-in hand. It is how an entry parked under an event stamp, or a page away on
+in hand. It is how an entry parked under a placement, or a page away on
 the shared submap half, is found at all. Which table a row belongs to is what
 :class:`TransferRow` carries, and the row's own glyph is drawn in that
 table's hue.
@@ -51,7 +51,6 @@ from PySide6.QtCore import QModelIndex, Qt, Signal
 from PySide6.QtGui import QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
-    QLabel,
     QListView,
     QListWidgetItem,
     QPushButton,
@@ -64,10 +63,13 @@ from PySide6.QtWidgets import (
 )
 
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.overworld import SHEET_6X6_SIZE, SPRITE_NAMES
+from shiny_mushroom.overworld_geometry import SHEET_6X6_SIZE, block_side
+from shiny_mushroom.overworld_sprite_table import SPRITE_NAMES
 from shiny_mushroom.tile_clipboard import GridStamp
+from shiny_mushroom.tilemap_word import Layer2Word
 from shiny_mushroom.ui.layer2_attributes import Layer2Attributes
 from shiny_mushroom.ui.lists import TileGrid, add_tile
+from shiny_mushroom.ui.offer_page import OfferPage, clear_picked
 from shiny_mushroom.ui.palette_grid import Swatch
 from shiny_mushroom.ui.world_marks import marked_tile, tile_note
 
@@ -88,10 +90,10 @@ NOTHING_ARMED_SPRITES = (
     "Pick a sprite, then click the world map to put it in an empty slot."
 )
 NOTHING_ARMED_STAMPS = (
-    "Pick a stamp block, then click the map to add it to the focused event."
+    "Pick a sheet block, then click the map to add it to the focused event."
 )
 #: The stamp tabs' way into the sheet's own artwork: the offer shows what a
-#: block looks like, and the Tilemap editor is where its cells are drawn.
+#: sheet block looks like, and the Tilemap editor is where its cells are drawn.
 EDIT_SHEET = "Edit Sheet in Tilemap Editor"
 EDIT_SHEET_TIP = "Open this stamp sheet in the Tilemap editor."
 #: The Warps/Exits tab's line: it offers no hand, so it says what the mode's
@@ -105,8 +107,8 @@ ARMED = "Placing tile {what}. Click places it; Shift keeps it; Esc puts it down.
 ARMED_SPRITE = (
     "Placing {what}. Click fills an empty slot; Shift keeps it; Esc puts it down."
 )
-ARMED_STAMP = (
-    "Placing stamp {what}. Click adds it to the focused event; Shift keeps "
+ARMED_PLACEMENT = (
+    "Placing sheet block {what}. Click adds it to the focused event; Shift keeps "
     "it; Esc puts it down."
 )
 ARMED_SILENT = (
@@ -120,9 +122,9 @@ ARMED_REGION = (
 #: Thumbnails at twice the console's pixels, like the create panel's previews.
 ICON = 32
 
-#: The 6x6 stamp blocks at the console's own pixels -- 48 wide already, so
+#: The 6x6 sheet blocks at the console's own pixels -- 48 wide already, so
 #: doubling them would crowd the panel for no added legibility.
-STAMP_ICON = 48
+SHEET_BLOCK_ICON = 48
 
 #: How many 8x8 chars the Layer 2 tab offers: every one a tilemap entry can
 #: name that the background graphics actually fill.
@@ -211,8 +213,8 @@ class SpritePick:
 
 
 @dataclass(frozen=True)
-class StampBlock:
-    """A stamp placement in hand: one sheet block by its start offset,
+class PlacementPick:
+    """A placement in hand: one sheet block by its start offset,
     bound for the focused event as a new entry-table row."""
 
     sheet: int
@@ -227,7 +229,7 @@ class StampBlock:
 
     @property
     def block(self) -> int:
-        """The block's index within its own sheet."""
+        """The sheet block's index within its own sheet."""
         if self.small:
             return (self.sheet - SHEET_6X6_SIZE) // 4
         return self.sheet // 36
@@ -254,38 +256,10 @@ class SilentPick:
     @property
     def side(self) -> int:
         """The footprint's side in the layer's own grain: 8x8 tiles for a
-        stamp, one cell for a Layer 1 write."""
+        sheet block, one cell for a Layer 1 write."""
         if not self.stamped:
             return 1
-        return 2 if self.tile >= SHEET_6X6_SIZE else 6
-
-
-@dataclass(frozen=True)
-class Layer2Word:
-    """A Layer 2 placement in hand: one full 16-bit tilemap entry --
-    ``YXPCCCTT TTTTTTTT``, attributes included."""
-
-    word: int
-
-    @property
-    def char(self) -> int:
-        return self.word & 0x3FF
-
-    @property
-    def palette_row(self) -> int:
-        return (self.word >> 10) & 0x07
-
-    @property
-    def priority(self) -> bool:
-        return bool(self.word & 0x2000)
-
-    @property
-    def x_flip(self) -> bool:
-        return bool(self.word & 0x4000)
-
-    @property
-    def y_flip(self) -> bool:
-        return bool(self.word & 0x8000)
+        return block_side(self.tile)
 
 
 def sprite_name(number: int) -> str:
@@ -295,12 +269,13 @@ def sprite_name(number: int) -> str:
     return SPRITE_NAMES[number] if number < len(SPRITE_NAMES) else hexnum(number)
 
 
-class TilePalette(QWidget):
-    """The map's placeable offers, one of which can be in hand."""
+class TilePalette(OfferPage):
+    """The map's placeable offers, one of which can be in hand.
 
-    #: Something was picked: put it in hand. Carries a :class:`Layer1Tile`,
-    #: a :class:`Layer2Word`, a :class:`StampBlock` or a :class:`SpritePick`.
-    armed = Signal(object)
+    What is in hand, and what :attr:`armed` carries, is a :class:`Layer1Tile`,
+    a :class:`Layer2Word`, a :class:`PlacementPick`, a :class:`SpritePick`, a
+    :class:`SilentPick` or a :class:`GridStamp`.
+    """
 
     #: The offer switched layers. Carries the :class:`PaletteTab`. A switch
     #: also puts down whatever was in hand -- a tool belongs to the tab it
@@ -328,15 +303,6 @@ class TilePalette(QWidget):
         # The offer dock takes its title from the page it turns to.
         self.setWindowTitle("Tiles")
 
-        self._held: (
-            Layer1Tile
-            | Layer2Word
-            | StampBlock
-            | SpritePick
-            | SilentPick
-            | GridStamp
-            | None
-        ) = None
         self._layer1: list[QImage] = []
         #: The sprite offer: ``(number, image)`` pairs, in the order shown.
         self._sprites: list[tuple[int, QImage]] = []
@@ -349,10 +315,10 @@ class TilePalette(QWidget):
         #: answers their pictures. Handed in rather than imported, because
         #: drawing needs the snapshot and the dock must not hold a model.
         self._draw_layer2: Callable[[Sequence[int]], list[QImage]] | None = None
-        #: How the stamp blocks are drawn: handed ``small``, answers one
-        #: picture per block of that sheet -- the same contract, over the
-        #: document's own stamp bytes.
-        self._draw_stamps: Callable[[bool], list[QImage]] | None = None
+        #: How the sheet blocks are drawn: handed ``small``, answers one
+        #: picture per sheet block of that sheet -- the same contract, over
+        #: the document's own sheet bytes.
+        self._draw_sheet_blocks: Callable[[bool], list[QImage]] | None = None
         self._tabs = QTabBar()
         for tab in PaletteTab:
             self._tabs.addTab(tab.value)
@@ -391,16 +357,13 @@ class TilePalette(QWidget):
         self._attributes.changed.connect(self._attributes_changed)
         self._attributes.colour_activated.connect(self.colour_activated)
 
-        # The stamp tabs' one button: the blocks are drawn in the Tilemap
+        # The stamp tabs' one button: the sheet blocks are drawn in the Tilemap
         # editor, and this is the way there from the sheet being picked out
         # of. Like the colour strip's double-click, the panel only asks --
         # what opening an environment means belongs to the window.
         self._edit_sheet = QPushButton(EDIT_SHEET)
         self._edit_sheet.setToolTip(EDIT_SHEET_TIP)
         self._edit_sheet.clicked.connect(self._edit_sheet_clicked)
-
-        self._hint = QLabel()
-        self._hint.setWordWrap(True)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self._tabs)
@@ -441,15 +404,15 @@ class TilePalette(QWidget):
 
     def set_stamps(self, draw: Callable[[bool], list[QImage]] | None) -> None:
         """Turn the stamp tabs on, with ``draw`` answering one thumbnail per
-        block of the asked-for sheet. ``None`` turns them back off."""
-        self._draw_stamps = draw
+        sheet block of the asked-for sheet. ``None`` turns them back off."""
+        self._draw_sheet_blocks = draw
         self._held = None
         self._refill()
 
     def refresh_stamps(self) -> None:
-        """Redraw the open stamp tab's thumbnails -- a stamp edit changed
+        """Redraw the open stamp tab's thumbnails -- a sheet edit changed
         the artwork behind them. The hand keeps what it holds, and the held
-        block keeps its row."""
+        sheet block keeps its row."""
         if self.tab not in STAMP_TABS:
             return
         self._refill()
@@ -483,11 +446,6 @@ class TilePalette(QWidget):
         return self._list.count()
 
     @property
-    def hint(self) -> str:
-        """What the hint line says. The panel's own state, for tests."""
-        return self._hint.text()
-
-    @property
     def tile_marks(self) -> bool:
         """Whether the Layer 1 thumbnails wear what their tiles do."""
         return self._marks.isChecked()
@@ -500,21 +458,6 @@ class TilePalette(QWidget):
     # -- what is in hand -----------------------------------------------------
 
     @property
-    def held(
-        self,
-    ) -> (
-        Layer1Tile
-        | Layer2Word
-        | StampBlock
-        | SpritePick
-        | SilentPick
-        | GridStamp
-        | None
-    ):
-        """What is in hand, exactly as :attr:`armed` said it."""
-        return self._held
-
-    @property
     def armed_tile(self) -> int | None:
         """The Layer 1 tile number in hand, if that is what is held."""
         return self._held.number if isinstance(self._held, Layer1Tile) else None
@@ -523,7 +466,7 @@ class TilePalette(QWidget):
         self,
         payload: Layer1Tile
         | Layer2Word
-        | StampBlock
+        | PlacementPick
         | SpritePick
         | SilentPick
         | GridStamp
@@ -533,26 +476,12 @@ class TilePalette(QWidget):
         """Put ``payload`` in hand, or ``None`` to put down what is there.
 
         A bare int is a Layer 1 tile number -- the phase-one spelling, kept
-        because it is also the natural one for a test. Idempotent, like the
-        create panel's: a click and a press of Enter can both arrive at the
-        same row without the second undoing the first.
+        because it is also the natural one for a test.
         """
-        if isinstance(payload, int):
-            payload = Layer1Tile(payload)
-        if payload == self._held:
-            return
-        self._held = payload
-        self._show_state()
-        if payload is not None:
-            self.armed.emit(payload)
+        super().arm(Layer1Tile(payload) if isinstance(payload, int) else payload)
 
-    def disarm(self) -> None:
-        """Put down what is in hand, **without saying so** -- the window calls
-        this once a placement has been made or cancelled, and already knows."""
-        self._held = None
-        self._list.clearSelection()
-        self._list.setCurrentItem(None)
-        self._show_state()
+    def _clear_selection(self) -> None:
+        clear_picked(self._list)
 
     def hold(self, payload: object) -> None:
         """Put ``payload`` back in hand **without saying so**, and put the
@@ -570,7 +499,7 @@ class TilePalette(QWidget):
         self._show_state()
 
     def pickup(
-        self, payload: Layer1Tile | Layer2Word | StampBlock | SpritePick | SilentPick
+        self, payload: Layer1Tile | Layer2Word | PlacementPick | SpritePick | SilentPick
     ) -> None:
         """The eyedropper's entry: select ``payload``'s row, set the controls
         to its attributes, and arm it -- whatever tab was open. A silent slot
@@ -579,7 +508,7 @@ class TilePalette(QWidget):
             wanted = PaletteTab.LAYER1
         elif isinstance(payload, SpritePick):
             wanted = PaletteTab.SPRITES
-        elif isinstance(payload, StampBlock):
+        elif isinstance(payload, PlacementPick):
             wanted = PaletteTab.STAMPS_2X2 if payload.small else PaletteTab.STAMPS_6X6
         elif isinstance(payload, SilentPick):
             wanted = self.tab if self.tab in STAMP_TABS else PaletteTab.STAMPS_2X2
@@ -622,7 +551,7 @@ class TilePalette(QWidget):
                 ),
                 None,
             )
-        if isinstance(payload, StampBlock):
+        if isinstance(payload, PlacementPick):
             return payload.block if self.tab in STAMP_TABS else None
         if isinstance(payload, Layer2Word):
             return payload.char if self._offering_words else None
@@ -683,8 +612,8 @@ class TilePalette(QWidget):
         elif self._offering_words:
             self.arm(Layer2Word(self._composed(number)))
         else:
-            # The rows carry their block's sheet start offset directly.
-            self.arm(StampBlock(number))
+            # The rows carry their sheet block's start offset directly.
+            self.arm(PlacementPick(number))
 
     def _region_grabbed(
         self, entries: list[tuple[int, int, int]], width: int, height: int
@@ -694,20 +623,16 @@ class TilePalette(QWidget):
 
         Only the tabs whose rows are placeable tile material answer -- the
         Layer 1 tiles, and the chars wherever words are on offer. A sprite,
-        a stamp block or a transfer row is a record-shaped thing, and a
+        a sheet block or a transfer row is a record-shaped thing, and a
         rectangle of those means nothing. A one-cell drag never reaches
         here -- the grid degrades it to a pick.
         """
         if self.tab is PaletteTab.LAYER1:
-            leaves = tuple((dx, dy, Layer1Tile(number)) for dx, dy, number in entries)
+            self._arm_region(entries, width, height, Layer1Tile)
         elif self._offering_words:
-            leaves = tuple(
-                (dx, dy, Layer2Word(self._composed(number)))
-                for dx, dy, number in entries
+            self._arm_region(
+                entries, width, height, lambda char: Layer2Word(self._composed(char))
             )
-        else:
-            return
-        self.arm(GridStamp(leaves, width, height))
 
     def _composed(self, char: int) -> int:
         return self._attributes.composed(char)
@@ -736,20 +661,20 @@ class TilePalette(QWidget):
         self._list.clear()
         on_sprites = self.tab is PaletteTab.SPRITES
         on_transfers = self.tab is PaletteTab.TRANSFERS
-        on_stamps = self.tab in STAMP_TABS
+        on_stamp_sheet = self.tab in STAMP_TABS
         on_layer1 = self.tab is PaletteTab.LAYER1
         on_words = self._offering_words
         self._attributes.setVisible(on_words)
         self._marks.setVisible(on_layer1)
-        self._edit_sheet.setVisible(on_stamps)
-        self._edit_sheet.setEnabled(self._draw_stamps is not None)
+        self._edit_sheet.setVisible(on_stamp_sheet)
+        self._edit_sheet.setEnabled(self._draw_sheet_blocks is not None)
         self._attributes.set_controls_enabled(
             on_words and self._draw_layer2 is not None
         )
         # The tile and stamp tabs are a tight grid of pictures; the sprites
         # read as rows, because a sprite's name is half of what tells them
-        # apart. The 6x6 blocks get the one larger cell.
-        size = STAMP_ICON if self.tab is PaletteTab.STAMPS_6X6 else ICON
+        # apart. The 6x6 sheet blocks get the one larger cell.
+        size = SHEET_BLOCK_ICON if self.tab is PaletteTab.STAMPS_6X6 else ICON
         # The transfer rows read as rows for the sprites' reason and one
         # more: what tells two entries apart is where they go, which is words.
         rows = on_sprites or on_transfers
@@ -777,15 +702,17 @@ class TilePalette(QWidget):
                 for char, image in enumerate(self._draw_layer2(words)):
                     self._add(image, char, f"Tile {hexnum(char, 3)}")
             self._list.setEnabled(self._draw_layer2 is not None)
-        elif on_stamps:
-            if self._draw_stamps is not None:
+        elif on_stamp_sheet:
+            if self._draw_sheet_blocks is not None:
                 small = self.tab is PaletteTab.STAMPS_2X2
                 base = SHEET_6X6_SIZE if small else 0
                 stride = 4 if small else 36
-                for block, image in enumerate(self._draw_stamps(small)):
+                for block, image in enumerate(self._draw_sheet_blocks(small)):
                     offset = base + block * stride
-                    self._add(image, offset, f"Stamp {hexnum(offset, 3)}", size=size)
-            self._list.setEnabled(self._draw_stamps is not None)
+                    self._add(
+                        image, offset, f"Sheet block {hexnum(offset, 3)}", size=size
+                    )
+            self._list.setEnabled(self._draw_sheet_blocks is not None)
         else:
             marks = self._marks.isChecked()
             for number, image in enumerate(self._layer1):
@@ -815,40 +742,35 @@ class TilePalette(QWidget):
             decorate=marked_tile if mark else None,
         )
 
-    def _show_state(self) -> None:
+    def _hint_text(self) -> str:
+        held = self._held
         if self.tab is PaletteTab.TRANSFERS:
             # The one tab with no hand: its line is about the map's gestures
             # whatever is picked, so it is answered before the hand is asked.
-            self._hint.setText(TRANSFERS_HINT if self._transfers else NO_TRANSFERS)
-        elif not self._list.count():
-            self._hint.setText(NO_MAP)
-        elif self._held is None:
+            return TRANSFERS_HINT if self._transfers else NO_TRANSFERS
+        if not self._list.count():
+            return NO_MAP
+        if held is None:
             if self.tab is PaletteTab.SPRITES:
-                self._hint.setText(NOTHING_ARMED_SPRITES)
-            elif self._offering_words:
-                self._hint.setText(NOTHING_ARMED_LAYER2)
-            elif self.tab in STAMP_TABS:
-                self._hint.setText(NOTHING_ARMED_STAMPS)
-            else:
-                self._hint.setText(NOTHING_ARMED)
-        elif isinstance(self._held, Layer1Tile):
-            self._hint.setText(ARMED.format(what=hexnum(self._held.number)))
-        elif isinstance(self._held, StampBlock):
-            self._hint.setText(ARMED_STAMP.format(what=hexnum(self._held.sheet, 3)))
-        elif isinstance(self._held, SpritePick):
-            self._hint.setText(
-                ARMED_SPRITE.format(what=sprite_name(self._held.sprite_id))
-            )
-        elif isinstance(self._held, SilentPick):
+                return NOTHING_ARMED_SPRITES
+            if self._offering_words:
+                return NOTHING_ARMED_LAYER2
+            if self.tab in STAMP_TABS:
+                return NOTHING_ARMED_STAMPS
+            return NOTHING_ARMED
+        if isinstance(held, Layer1Tile):
+            return ARMED.format(what=hexnum(held.number))
+        if isinstance(held, PlacementPick):
+            return ARMED_PLACEMENT.format(what=hexnum(held.sheet, 3))
+        if isinstance(held, SpritePick):
+            return ARMED_SPRITE.format(what=sprite_name(held.sprite_id))
+        if isinstance(held, SilentPick):
             what = (
-                f"stamp {hexnum(self._held.tile, 3)}"
-                if self._held.stamped
-                else f"tile {hexnum(self._held.tile)}"
+                f"sheet block {hexnum(held.tile, 3)}"
+                if held.stamped
+                else f"tile {hexnum(held.tile)}"
             )
-            self._hint.setText(ARMED_SILENT.format(what=what))
-        elif isinstance(self._held, GridStamp):
-            self._hint.setText(
-                ARMED_REGION.format(w=self._held.width, h=self._held.height)
-            )
-        else:
-            self._hint.setText(ARMED.format(what=hexnum(self._held.char, 3)))
+            return ARMED_SILENT.format(what=what)
+        if isinstance(held, GridStamp):
+            return ARMED_REGION.format(w=held.width, h=held.height)
+        return ARMED.format(what=hexnum(held.char, 3))

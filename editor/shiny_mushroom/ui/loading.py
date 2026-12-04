@@ -5,7 +5,7 @@ cartridge is three: the worker starts and boots the cart to the title screen,
 the game's own loader runs the level, and a probe runs it far enough to capture
 what the player looks like -- and only when the last of those lands is the level
 really open: the document, the outlines *and* the spawn marker, which is where a
-test run starts and what a middle click moves.
+test run starts and what R moves.
 
 Nothing in that window can be edited. :meth:`MainWindow._commit` refuses while a
 level is being opened, because an edit made then would apply to a level on its

@@ -28,7 +28,8 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QToolBar, QWidget
 
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.overworld import REPLAYED_EVENTS, SUBMAP_NAMES
+from shiny_mushroom.overworld_events import REPLAYED_EVENTS
+from shiny_mushroom.overworld_geometry import SUBMAP_NAMES
 from shiny_mushroom.ui.tile_palette import STAMP_TABS, PaletteTab
 
 #: What the event box's fixed rows mean on the :attr:`WorldBar.event_picked`
@@ -40,7 +41,8 @@ NO_EVENTS = -2
 #: The Editing box's rows: each names the palette tabs it stands for. The
 #: two stamp tabs share one "Events" row -- they are one mode over two
 #: sheets, and the box mirrors modes, not sheets; "Events" because placing
-#: an event's blocks is what the mode is for, the stamps only its material.
+#: an event's sheet blocks is what the mode is for, the stamp sheets only its
+#: material.
 #: "Warps/Exits" is the one row that places nothing from a palette -- there is
 #: no arming a transfer, only picking one -- and is a mode all the same: the
 #: entries are dragged, retargeted, cut and pasted, which is editing.
@@ -101,7 +103,7 @@ class WorldBar(QToolBar):
         # instead of delivering.
         self._auto = QCheckBox("Auto-select map")
         self._auto.setToolTip(
-            "Clicking a tile, sprite or stamp switches to the map it is on."
+            "Clicking a tile, sprite or placement switches to the map it is on."
         )
         self._auto.setChecked(True)
         self._auto.clicked.connect(

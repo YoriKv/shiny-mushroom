@@ -2,30 +2,36 @@ includeonce
 
 ;#############################################################################################################
 ;# The second bank an expanded cartridge reserves: the level bank, shared by
-;# the level graphics, the per-level code, the custom level palettes, the
-;# project's own code and the managed level banks.
+;# the per-level code, the Lunar Magic tables, the extended level header, the
+;# level dimensions, the custom level palettes, the project's own code and the
+;# managed level banks, with the level number stash at its head.
 ;#
 ;# The growable features' run (Config/ReservedBank.asm) holds tables the
 ;# game reads with the data bank pointed at them, and is priced as one pool
-;# of rows. The features here are a different shape -- a fixed table of
-;# eight bytes per level, a 514-byte blob per dressed level, and whole
+;# of rows. The features here are a different shape -- fixed tables of
+;# a few bytes per level, a 514-byte blob per dressed level, and whole
 ;# level streams the two level banks no longer hold -- so they share a bank
 ;# of their own rather than a run of that one. Sharing it is what makes the
 ;# room fungible: a level that grew into the bank pays for it out of what
-;# the palettes did not take, and the other way round.
+;# the palettes did not take, and the other way round. The per-level
+;# graphics' rows are the one per-level table that is not here: sixteen
+;# words a level is $4000 bytes, more than this bank's packed head has to
+;# spare, so they sit at the head of the second graphics bank
+;# (Config/GraphicsBank.asm) and read only the stash here.
 ;#
-;# Six occupants, and the order is fixed by what each needs:
+;# The occupants, in an order fixed by what each needs:
 ;#
-;# - The level graphics, at the head (Config/LevelGraphics.asm): $200 rows
-;#   of eight bytes at the run's fixed start, so their address is the same
-;#   on every cartridge this bank is, then their stubs -- one block of one
-;#   size, whatever else is on.
-;# - The per-level code's tables and stubs behind them (Config/LevelCode.asm),
-;#   one block of one size too.
-;# - The Lunar Magic tables behind those (Config/LunarMagicLevels.asm): four
-;#   $200-row tables and their stubs, one block of one size too.
-;# - The Layer 3 tables behind those (Config/Layer3Settings.asm): four
-;#   $200-row tables and their stubs, one block of one size too.
+;# - The per-level code's tables and stubs (Config/LevelCode.asm), at the
+;#   packed head -- one block of one size, whatever else is on.
+;# - The Lunar Magic tables behind those (Config/LunarMagicLevels.asm): three
+;#   $200-row tables, the arrival table and their stubs, one block of one
+;#   size too.
+;# - The extended level header behind those (Config/ExtendedLevelHeader.asm):
+;#   seven $200-row tables -- the four Layer 3 ones and the music and time
+;#   limit a level names for itself -- and their stubs, one block of one
+;#   size too.
+;# - The level dimensions behind those (Config/LevelDimensions.asm): one
+;#   $200-row table, the heights and their stubs, one block of one size too.
 ;# - The custom level palettes, after those (Config/LevelCustomPalettes.asm):
 ;#   the pointer table at the run's start, or the fixed sizes behind it, so
 ;#   its address is one number per cartridge, then the stubs, then the
@@ -38,7 +44,10 @@ includeonce
 ;# - The managed level banks, last (Config/ManagedLevelMemory.asm):
 ;#   the level streams that reached the end of banks $06 and $07 are packed
 ;#   from where the occupants before them ended, and the level files the
-;#   project adds after those. The feature's sprite-bank stub and its per-level table
+;#   project adds after those; what reaches this bank's end goes on into the
+;#   level streams' banks (Config/LevelStreamsBank.asm), so the occupants
+;#   ahead of the streams take their room from the streams and never the
+;#   other way round. The feature's sprite-bank stub and its per-level table
 ;#   sit at the top of bank $07 rather than in this bank at all, where the
 ;#   loader's hook and SA-1 Pack's sprite-memory rewrite can both find the
 ;#   table without a symbol on every base -- this bank moves with the
@@ -81,39 +90,11 @@ endif
 ; occupants on reserves nothing, so a stock cartridge gains no RATS tag and
 ; no symbol. Every occupant wants it whatever the cartridge is, and the
 ; reservation refuses a cartridge without one.
-!SMW_LevelBankWanted #= !FALSE
-if !Define_SMW_LevelGraphics == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_LevelCustomPalettes == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_LevelCode == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_LunarMagicLevels == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_Layer3Settings == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_GameModeCode == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_GlobalCode == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_UberASM == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
 ; The frame stub lives here too, and the custom music wants it without
 ; wanting anything else of this bank's (Config/GlobalCode.asm).
-if !SMW_FrameHookWanted == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
-if !Define_SMW_ManagedLevelMemory == !TRUE
-	!SMW_LevelBankWanted #= !TRUE
-endif
+; The per-level graphics want it for the level number stash alone.
+; The switches are 0 or 1, so the OR of them is whether any is on.
+!SMW_LevelBankWanted #= !Define_SMW_LevelAnimations|!Define_SMW_LevelGraphics|!Define_SMW_LevelCustomPalettes|!Define_SMW_LevelCode|!Define_SMW_LunarMagicLevels|!Define_SMW_ExtendedLevelHeader|!Define_SMW_LevelDimensions|!Define_SMW_GameModeCode|!Define_SMW_GlobalCode|!Define_SMW_UberASM|!SMW_FrameHookWanted|!Define_SMW_ManagedLevelMemory
 
 !Loc_SMW_LevelBank_Tag		#= !Define_SMW_LevelBankBase+$0000	;> the RATS tag, 8 bytes
 !Loc_SMW_LevelBank_Stash	#= !Define_SMW_LevelBankBase+$0008	;> the run, and SMW_LevelBankStart
@@ -136,15 +117,9 @@ endif
 ; (Config/ManagedLevelMemory.asm).
 !Loc_SMW_LevelBank_RunEnd	#= !Loc_SMW_LevelBank_End
 
-; Where the per-level code's rows go: the packed head, or the level
-; graphics' fixed-size block behind it when that feature is on
-; (Config/PackedRuns.asm states the size). The code's placement asserts it
-; landed here.
-if !Define_SMW_LevelGraphics == !TRUE
-	!Loc_SMW_LevelBank_Code		#= !Loc_SMW_LevelBank_Packed+!Define_SMW_Block_LevelGraphics
-else
-	!Loc_SMW_LevelBank_Code		#= !Loc_SMW_LevelBank_Packed
-endif
+; Where the per-level code's rows go: the packed head. The code's
+; placement asserts it landed here.
+!Loc_SMW_LevelBank_Code		#= !Loc_SMW_LevelBank_Packed
 
 ; Where the Lunar Magic tables go: behind the code's block where that
 ; feature is on too (Config/LunarMagicLevels.asm). Their placement asserts
@@ -155,24 +130,33 @@ else
 	!Loc_SMW_LevelBank_LunarMagic	#= !Loc_SMW_LevelBank_Code
 endif
 
-; Where the Layer 3 tables go: behind the Lunar Magic tables' block where
-; that feature is on too (Config/Layer3Settings.asm). Their placement
-; asserts it landed here.
+; Where the extended level header's tables go: behind the Lunar Magic
+; tables' block where that feature is on too
+; (Config/ExtendedLevelHeader.asm). Their placement asserts it landed here.
 if !Define_SMW_LunarMagicLevels == !TRUE
-	!Loc_SMW_LevelBank_Layer3	#= !Loc_SMW_LevelBank_LunarMagic+!Define_SMW_Block_LunarMagicLevels
+	!Loc_SMW_LevelBank_ExtendedHeader	#= !Loc_SMW_LevelBank_LunarMagic+!Define_SMW_Block_LunarMagicLevels
 else
-	!Loc_SMW_LevelBank_Layer3	#= !Loc_SMW_LevelBank_LunarMagic
+	!Loc_SMW_LevelBank_ExtendedHeader	#= !Loc_SMW_LevelBank_LunarMagic
 endif
 
-; And where the custom level palettes' pointer table goes: behind the Layer
-; 3 tables' block where that feature is on too. The palettes are the packed
-; head's last occupant, because their blobs are its growing end and nothing
-; may declare an address behind them. Their placement asserts it landed
-; here.
-if !Define_SMW_Layer3Settings == !TRUE
-	!Loc_SMW_LevelBank_Palettes	#= !Loc_SMW_LevelBank_Layer3+!Define_SMW_Block_Layer3Settings
+; Where the level dimensions go: behind the extended header's block where
+; that feature is on too (Config/LevelDimensions.asm). Their placement
+; asserts it landed here.
+if !Define_SMW_ExtendedLevelHeader == !TRUE
+	!Loc_SMW_LevelBank_Dimensions	#= !Loc_SMW_LevelBank_ExtendedHeader+!Define_SMW_Block_ExtendedLevelHeader
 else
-	!Loc_SMW_LevelBank_Palettes	#= !Loc_SMW_LevelBank_Layer3
+	!Loc_SMW_LevelBank_Dimensions	#= !Loc_SMW_LevelBank_ExtendedHeader
+endif
+
+; And where the custom level palettes' pointer table goes: behind the
+; level dimensions' block where that feature is on too. The palettes are the
+; packed head's last occupant, because their blobs are its growing end and
+; nothing may declare an address behind them. Their placement asserts it
+; landed here.
+if !Define_SMW_LevelDimensions == !TRUE
+	!Loc_SMW_LevelBank_Palettes	#= !Loc_SMW_LevelBank_Dimensions+!Define_SMW_Block_LevelDimensions
+else
+	!Loc_SMW_LevelBank_Palettes	#= !Loc_SMW_LevelBank_Dimensions
 endif
 
 ; Where the bank's sequence ended, and so where the packer opens its
@@ -229,10 +213,10 @@ macro SMW_PlaceLevelBank()
 if !SMW_LevelBankWanted == !TRUE
 	org !Loc_SMW_LevelBank_Stash
 	%SMW_PlaceLevelNumberStash()
-	%SMW_PlaceLevelGraphics()
 	%SMW_PlaceLevelCode()
 	%SMW_PlaceLunarMagicLevels()
-	%SMW_PlaceLayer3Settings()
+	%SMW_PlaceExtendedLevelHeader()
+	%SMW_PlaceLevelDimensions()
 	%SMW_PlaceLevelCustomPalettes()
 ; Where the project's own code begins and where it ends -- and so where the
 ; packed streams open. Two labels the build's symbol file carries and

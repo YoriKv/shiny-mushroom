@@ -1357,11 +1357,13 @@ macro SMW_LoadROMMap()
 %SMW_ReserveLevelBank()
 %SMW_PlaceLevelBank()
 ; The managed level banks: the seven level macros' streams packed into
-; banks $06 and $07 and, where the cartridge has one, the level bank
-; behind its own sequence; then the level files the project adds, the
-; fills, and the sprite-bank stub and table at the top of bank $07.
-; Nothing unless the feature is on -- the mechanism is in
-; Config/ManagedLevelMemory.asm.
+; banks $06 and $07, the level bank behind its own sequence and the level
+; streams' banks past it; then the level files the project adds, the
+; fills, and the sprite-bank stub and table at the top of bank $07. The
+; level streams' banks are reserved first, a RATS tag over each, where the
+; build asks for any. Nothing unless the feature is on -- the mechanisms
+; are in Config/ManagedLevelMemory.asm and Config/LevelStreamsBank.asm.
+%SMW_ReserveLevelStreamsBanks()
 %SMW_PlaceManagedLevels()
 ; The sprite bank, on a cartridge with custom sprites: a RATS tag over
 ; the bank, the feature's tables and stubs at its head, the dialect the
@@ -1384,4 +1386,16 @@ macro SMW_LoadROMMap()
 ; the mechanisms are in Config/MusicBank.asm and Config/CustomMusic.asm.
 %SMW_ReserveMusicBanks()
 %SMW_PlaceMusicBanks()
+; The custom tiles' banks, above the music: a RATS tag over each, then the
+; Map16 pages the project holds -- every page's definitions, then every
+; page's acts-like words. Nothing unless the custom tiles are on; the
+; mechanisms are in Config/CustomTilesBank.asm and Config/CustomTiles.asm.
+%SMW_ReserveCustomTilesBanks()
+%SMW_PlaceCustomTilesBanks()
+; The level animations' banks, above the custom tiles': a RATS tag over
+; each, then the compiled tables and their frames' bytes, one blob a bank.
+; Nothing unless the level animations are on; the mechanisms are in
+; Config/LevelAnimationsBank.asm and Config/LevelAnimations.asm.
+%SMW_ReserveLevelAnimationsBanks()
+%SMW_PlaceLevelAnimationsBanks()
 endmacro

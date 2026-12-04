@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.2 - 2026-12-03
+
+- Level animations, compatible with ExAnimation under Level > Animations
+  and Project > Global Animations
+- Import from ROM functionality with support for LM roms
+- Custom Map16 tiles
+- Custom level dimensions
+- Extended level header
+- Lunar Magic Level Compatibility: tile-placed main, midway and secondary
+  entrances, cross-level midways, five-byte screen exits, horizontal Layer 2
+  scroll
+- Import .mwl support
+- Sprite header editing
+- Growable levels overflow into free space in banks
+- 4bpp graphics files, animated-tile, Layer 3 tile and Layer 3 tilemap formats
+- Audio preview plays in the editor's own sound chip
+- Editing: levels reopen at their last view, named Undo/Redo steps, middle-drag pan,
+  R sets the test level start position
+- Linux AppImage with delta updates; `--help` and `--version`
+- A bunch of other fixes
+
 ## v0.2.1 - 2026-09-04
 
 - More MWL file support

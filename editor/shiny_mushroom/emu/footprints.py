@@ -6,7 +6,7 @@ ledges -- the extent is whatever the object's routine decided. So the extent has
 to be observed, and the only thing that can observe it is the loader itself.
 
 **The core's write log is the path the editor takes** (`boundaries`,
-`attribute_writes`, ~2 ms): the vendored core is patched
+`attribute_writes`, ~2 ms): the core is built patched
 (`packaging/mesen-patches/0002-memory-write-log.patch`) to keep every write
 into the tilemap range with its master clock, so overdraw is kept -- a block
 drawn twice is in both objects' footprints. The plain access counters
@@ -44,13 +44,14 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable
 
+from shiny_mushroom.cart_image import record_offsets
+
 # `COLUMNS` is re-exported rather than defined here: the trace path is asked
 # for as one recipe -- condition, columns, parse -- and `emu.trace` is where the
 # format both of this package's parses read is settled.
 from shiny_mushroom.emu.trace import COLUMNS as COLUMNS
 from shiny_mushroom.emu.trace import pc_range, rows
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.rom_patches import record_offsets
 from smw_tools.rom_tables import VANILLA_TABLES
 
 #: ``SMW_LoadLevelDataObject_LevLoadContinue``. The object loop reaches it once
@@ -114,7 +115,7 @@ def parse(
 
     Offsets rather than blocks, because turning one into a block needs the
     level's geometry and this does not have it. That is
-    :meth:`shiny_mushroom.level.Geometry.block_at`.
+    :meth:`shiny_mushroom.level_geometry.Geometry.block_at`.
     """
     footprints: list[frozenset[int]] = []
     pending: set[int] = set()
@@ -200,6 +201,43 @@ def boundaries(
                 )
             previous = stamp
             found.append((stamp, at != offsets[-1]))
+    found.sort()
+    return found
+
+
+def marked_boundaries(
+    layers: list[tuple[list[int], int]], streams: Iterable[tuple[int, bytes]]
+) -> list[tuple[int, bool]]:
+    """:func:`boundaries`, from a run that marked the loop instead of stamping
+    the stream's reads.
+
+    ``layers`` is one ``(starts, done)`` per pass of the loop, in order: the
+    master clock at each entry to the loop's head and the clock at which
+    ``SMW_BeginLoadingLevelData`` resumed after the layer. The head is entered
+    once per record and reads the record's first byte before it stores
+    anything, and nothing between the terminator's read and the resume stores
+    anything either, so these are the same windows the read stamps give.
+    ``streams`` is what :func:`boundaries` takes, and a pass is matched to the
+    stream in the same position.
+    """
+    found: list[tuple[int, bool]] = []
+    streams = list(streams)
+    for index, (_, stream) in enumerate(streams):
+        offsets = record_offsets(stream)
+        if len(offsets) < 2:
+            continue
+        if index >= len(layers):
+            raise NotObserved(
+                f"the loop ran {len(layers)} times, so it never drew stream {index}"
+            )
+        starts, done = layers[index]
+        if len(starts) != len(offsets) - 1:
+            raise NotObserved(
+                f"the loop's head was entered {len(starts)} times for stream "
+                f"{index}'s {len(offsets) - 1} records"
+            )
+        found += [(stamp, True) for stamp in starts]
+        found.append((done, False))
     found.sort()
     return found
 

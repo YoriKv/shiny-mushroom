@@ -1,12 +1,13 @@
 """The pixel editor: a window that paints a :class:`~shiny_mushroom.pixel_edit.Surface`.
 
 Opened over a surface by whoever owns the picture -- the Level Graphics
-dialog's Level Tiles page today -- with a ``save`` that writes the surface
-wherever its tiles live. The window knows nothing about files: it holds the
-surface as a document under :class:`~shiny_mushroom.edit.History`, turns
-gestures into new surfaces, and hands the one that stands to ``save`` on
-Ctrl+S or on the way out. That is what lets the same window edit anything
-that is a surface of tiles.
+dialog's Level Tiles page over an area, and its slot rows' Edit over a
+whole file -- with a ``save`` that writes the surface wherever its tiles
+live. The window knows nothing about files: it holds the surface as a
+document under :class:`~shiny_mushroom.history.History`, turns gestures into
+new surfaces, and hands the one that stands to ``save`` on Ctrl+S or on the
+way out. That is what lets the same window edit anything that is a surface
+of tiles.
 
 **Every stroke is one step.** A gesture works on a copy of the surface it
 began over -- the pencil paints into it sample by sample, a shape tool
@@ -25,7 +26,7 @@ paste, and a landing are each a step whose mark is the selection as it
 stood -- marquee, or pixels in the air -- so an undo of a landing lifts the
 same pixels back up, still owing the same hole, and an undo of a drag puts
 them back where they hovered before (:class:`_Selection`,
-:meth:`~shiny_mushroom.edit.History.note`).
+:meth:`~shiny_mushroom.history.History.note`).
 
 **Right-click is the eyedropper on every tool**, as it is on every canvas
 here ([right-click.md](../../../docs/editor/right-click.md)): it takes the
@@ -67,11 +68,12 @@ from PySide6.QtWidgets import (
 )
 
 from shiny_mushroom import pixel_edit
-from shiny_mushroom.edit import History
 from shiny_mushroom.graphics import GraphicsError, redmean, snes_value
-from shiny_mushroom.level import snes_color
+from shiny_mushroom.history import History, walked
+from shiny_mushroom.palettes import snes_color
 from shiny_mushroom.pixel_edit import Region, Surface
 from shiny_mushroom.ui.dialogs import Choice, ChoiceBox, ask_to_save, warn
+from shiny_mushroom.ui.menus import walk_row
 from shiny_mushroom.ui.palette_grid import Swatch, SwatchGrid
 from shiny_mushroom.ui.pixel_canvas import GridMode, PixelCanvas
 from shiny_mushroom.ui.pixel_tools import (
@@ -230,7 +232,10 @@ class PixelEditor(QDialog):
             self._grid.addItem(GRID_LABELS[mode], mode)
         grid_label.setBuddy(self._grid)
         self._grid.setToolTip(
-            "What is drawn over the picture: nothing, the tiles, or every pixel (G)."
+            wrap_tip(
+                "What is drawn over the picture: nothing, the tiles, or every "
+                "pixel (G)."
+            )
         )
         self._grid.setCurrentIndex(
             list(GridMode).index(load_enum_setting(GRID_KEY, GridMode.PIXELS))
@@ -394,15 +399,6 @@ class PixelEditor(QDialog):
     def note(self) -> str:
         return self._note.text()
 
-    def set_surface(self, surface: Surface) -> None:
-        """Take ``surface`` as what is now on disk: the picture the owner
-        re-read after a save. The history is dropped with the old one."""
-        self._history = History(surface)
-        self._float = None
-        self._marquee = None
-        self._show()
-        self._sync_actions()
-
     def _state(self) -> _Selection:
         """The selection as it stands, for a step's mark."""
         return _Selection(
@@ -480,7 +476,8 @@ class PixelEditor(QDialog):
     def _sync_actions(self) -> None:
         self._undo.setEnabled(self._history.can_undo)
         self._redo.setEnabled(self._history.can_redo)
-        self._undo.setText("&Undo" if not self._history.can_undo else "&Undo Stroke")
+        self._undo.setText(walk_row("&Undo", self._history.undo_label))
+        self._redo.setText(walk_row("&Redo", self._history.redo_label))
         held = self.marquee is not None
         for action in (self._cut, self._copy, self._delete, self._flip_h, self._flip_v):
             action.setEnabled(held)
@@ -550,7 +547,8 @@ class PixelEditor(QDialog):
         try:
             if dialog.exec():
                 if self._commit(
-                    before.with_colour(row, index, _stored(dialog.selectedColor()))
+                    before.with_colour(row, index, _stored(dialog.selectedColor())),
+                    label="Set Colour",
                 ):
                     self._say(f"Row {row}, colour {index} changed.")
             else:
@@ -701,7 +699,7 @@ class PixelEditor(QDialog):
         stroke = self._stroke
         self._stroke = self._stroke_base = None
         assert stroke is not None
-        self._commit(stroke)
+        self._commit(stroke, label=_stroke_label(self._tool))
 
     def _fill(self, x: int, y: int) -> None:
         surface = self.surface
@@ -710,15 +708,18 @@ class PixelEditor(QDialog):
             m = self._marquee
             bounds = (m.left(), m.top(), m.right(), m.bottom())
         self._commit(
-            surface.filled(pixel_edit.flood_fill(surface, x, y, bounds), self._pen)
+            surface.filled(pixel_edit.flood_fill(surface, x, y, bounds), self._pen),
+            label="Fill",
         )
 
-    def _commit(self, surface: Surface, before: _Selection | None = None) -> bool:
-        """Make ``surface`` the present, remembering the selection it was
-        made under -- ``before``, else the one that stands -- so an undo puts
-        both back."""
+    def _commit(
+        self, surface: Surface, before: _Selection | None = None, *, label: str
+    ) -> bool:
+        """Make ``surface`` the present as a step called ``label``,
+        remembering the selection it was made under -- ``before``, else the
+        one that stands -- so an undo puts both back."""
         changed = self._history.commit(
-            surface, self._state() if before is None else before
+            surface, self._state() if before is None else before, label=label
         )
         self._show()
         self._sync_actions()
@@ -793,7 +794,7 @@ class PixelEditor(QDialog):
         before = self._before
         was = before.floating.rect if before.floating is not None else before.marquee
         if was != held.rect:
-            self._history.note(before)
+            self._history.note(before, label="Move Pixels")
         self._sync_actions()
 
     def _land(self, *, keep_selection: bool = False) -> None:
@@ -809,8 +810,8 @@ class PixelEditor(QDialog):
         landed = self._shown()
         self._float = None
         self._marquee = QRect(held.rect) if keep_selection else None
-        if not self._history.commit(landed, before):
-            self._history.note(before)
+        if not self._history.commit(landed, before, label="Drop Pixels"):
+            self._history.note(before, label="Drop Pixels")
         self._show()
         self._sync_actions()
 
@@ -887,10 +888,12 @@ class PixelEditor(QDialog):
             if held.source is not None:
                 s = held.source
                 written = self._history.commit(
-                    self.surface.cleared(s.x(), s.y(), s.width(), s.height()), before
+                    self.surface.cleared(s.x(), s.y(), s.width(), s.height()),
+                    before,
+                    label="Delete Pixels",
                 )
             if not written:
-                self._history.note(before)
+                self._history.note(before, label="Delete Pixels")
             self._show()
             self._sync_actions()
             return
@@ -899,7 +902,8 @@ class PixelEditor(QDialog):
             return
         self._marquee = None
         self._commit(
-            self.surface.cleared(rect.x(), rect.y(), rect.width(), rect.height())
+            self.surface.cleared(rect.x(), rect.y(), rect.width(), rect.height()),
+            label="Delete Pixels",
         )
 
     def paste(self) -> None:
@@ -907,36 +911,50 @@ class PixelEditor(QDialog):
         armed to drag them: into the selection where one is up of the
         pasted picture's own size, which is a place the user has already
         chosen, and centred on the view otherwise."""
-        region = self._clipboard_region()
-        if region is None:
+        held_region = self._clipboard_region()
+        if held_region is None:
             self._say("The clipboard holds no picture to paste.")
             return
+        if isinstance(held_region, QImage):
+            width, height = held_region.width(), held_region.height()
+        else:
+            width, height = held_region.width, held_region.height
         held = self.marquee
         self._land()
         before = self._state()
         surface = self.surface
-        if held is not None and held.size() == QSize(region.width, region.height):
+        if held is not None and held.size() == QSize(width, height):
             x, y = held.x(), held.y()
         else:
-            centre = self._area.viewport().rect().center()
-            cx = (self._area.horizontalScrollBar().value() + centre.x()) // (
-                self._zoom.zoom
+            # The pixel under the middle of the view, through the canvas's own
+            # hit-test: the zoom it draws at is not the rung on a scaled screen.
+            centre = self._canvas.mapFrom(
+                self._area.viewport(), self._area.viewport().rect().center()
             )
-            cy = (self._area.verticalScrollBar().value() + centre.y()) // (
-                self._zoom.zoom
-            )
-            x = max(0, min(cx - region.width // 2, surface.width - region.width))
-            y = max(0, min(cy - region.height // 2, surface.height - region.height))
+            cx, cy = self._canvas.pixel_at(centre, clamp=True) or (0, 0)
+            x = max(0, min(cx - width // 2, surface.width - width))
+            y = max(0, min(cy - height // 2, surface.height - height))
+        # A foreign picture is matched to colours only now that it is known
+        # where it lands: each pixel takes the row of the cell it will lie
+        # over, which is not the cell at the same place in the picture.
+        region = (
+            self._matched(held_region, x, y)
+            if isinstance(held_region, QImage)
+            else held_region
+        )
         self._float = _Float(region, x, y, None)
         self._marquee = None
         # A paste is a step: an undo takes the pixels back out of the air.
-        self._history.note(before)
+        self._history.note(before, label="Paste")
         self._tool_picked(Tool.SELECT)
         self._show()
         self._sync_actions()
         self._say("Pasted: drag the pixels into place; they land when deselected.")
 
-    def _clipboard_region(self) -> Region | None:
+    def _clipboard_region(self) -> Region | QImage | None:
+        """What the clipboard holds to paste: a region copied here by its
+        indices, or another program's picture still to be matched by colour
+        once it is known where it lands."""
         mime = QGuiApplication.clipboard().mimeData()
         if mime is None:
             return None
@@ -950,12 +968,13 @@ class PixelEditor(QDialog):
         image = QGuiApplication.clipboard().image()
         if image.isNull():
             return None
-        return self._matched(image)
+        return image
 
-    def _matched(self, image: QImage) -> Region:
-        """Any other program's picture as indices: each pixel the nearest
-        colour of the row the cell under its place would draw it through,
-        a transparent one colour 0."""
+    def _matched(self, image: QImage, left: int, top: int) -> Region:
+        """Any other program's picture as indices, landing with its corner
+        on surface pixel ``(left, top)``: each pixel the nearest colour of
+        the row the cell it lands over draws through, a transparent one
+        colour 0."""
         rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
         width, height = rgba.width(), rgba.height()
         surface = self.surface
@@ -969,9 +988,10 @@ class PixelEditor(QDialog):
                 r, g, b, a = raw[at], raw[at + 1], raw[at + 2], raw[at + 3]
                 if a == 0:
                     continue
+                landing = (left + x, top + y)
                 row = (
-                    surface.cell_at(x, y).row
-                    if surface.contains(x, y)
+                    surface.cell_at(*landing).row
+                    if surface.contains(*landing)
                     else self._pen_row
                 )
                 key = (row, (r, g, b))
@@ -987,10 +1007,10 @@ class PixelEditor(QDialog):
 
     # -- transforms --------------------------------------------------------------------
 
-    def _transform(self, op: Callable[[Region], Region], said: str) -> None:
+    def _transform(self, op: Callable[[Region], Region], said: str, label: str) -> None:
         held = self._float
         if held is not None:
-            self._history.note(self._state())
+            self._history.note(self._state(), label=label)
             self._float = _Float(op(held.region), held.x, held.y, held.source)
             self._show()
             self._sync_actions()
@@ -1002,22 +1022,22 @@ class PixelEditor(QDialog):
         region = op(
             self.surface.region(rect.x(), rect.y(), rect.width(), rect.height())
         )
-        if self._commit(self.surface.blitted(region, rect.x(), rect.y())):
+        if self._commit(self.surface.blitted(region, rect.x(), rect.y()), label=label):
             self._say(f"{said} the selection.")
 
     def flip_horizontal(self) -> None:
-        self._transform(Region.flipped_h, "Flipped")
+        self._transform(Region.flipped_h, "Flipped", "Flip Horizontally")
 
     def flip_vertical(self) -> None:
-        self._transform(Region.flipped_v, "Flipped")
+        self._transform(Region.flipped_v, "Flipped", "Flip Vertically")
 
     def rotate_right(self) -> None:
         if self._rotate_cw.isEnabled():
-            self._transform(Region.rotated_cw, "Rotated")
+            self._transform(Region.rotated_cw, "Rotated", "Rotate Right")
 
     def rotate_left(self) -> None:
         if self._rotate_ccw.isEnabled():
-            self._transform(Region.rotated_ccw, "Rotated")
+            self._transform(Region.rotated_ccw, "Rotated", "Rotate Left")
 
     # -- history ---------------------------------------------------------------
 
@@ -1033,9 +1053,11 @@ class PixelEditor(QDialog):
         restores is put back -- a float included, since one writes nothing
         until it lands and the pixels are still on the surface it hovers."""
         mark = self._state()
-        walked = self._history.undo(mark) if back else self._history.redo(mark)
-        if walked:
+        label = self._history.undo_label if back else self._history.redo_label
+        took = self._history.undo(mark) if back else self._history.redo(mark)
+        if took:
             self._restore(self._history.mark)
+            self._say(f"{walked(back, label)}.")
         self._show()
         self._sync_actions()
 
@@ -1112,6 +1134,14 @@ class PixelEditor(QDialog):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+def _stroke_label(tool: Tool) -> str:
+    """What a stroke of ``tool`` is called on the undo stack: the shape it
+    drew, or a pencil's stroke."""
+    if tool is Tool.PENCIL:
+        return "Pencil Stroke"
+    return f"Draw {SPEC_BY_TOOL[tool].label}"
 
 
 def _stored(colour: QColor) -> tuple[int, int, int]:

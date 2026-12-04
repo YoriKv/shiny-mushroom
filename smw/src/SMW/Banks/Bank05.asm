@@ -391,8 +391,12 @@ InitializeLayer2BackgroundLoLoop:					;| Also, why not put the LDA.b #$25 outsid
 	STZ.w !RAM_SMW_Blocks_ScreenToPlaceCurrentObject
 	LDA.b !RAM_SMW_Pointer_Layer2DataBank
 #LM000Hijack_LoadCustomLayer2Properties:
+if !Define_SMW_CustomTiles == !TRUE
+	JML.l SMW_CustomTiles_Layer2		;> A paged background too, by the pointer's bank (Config/CustomTiles.asm)
+else
 	CMP.b #$FF			; |If the layer 2 data is a background,
 	BNE.b Layer2Level		; / branch to $8074
+endif
 #LM_JMLHere_OriginalBG:
 	REP.b #$10							;\ Optimization: X/Y is already 16-bit!
 	LDY.w #$0000							;/
@@ -447,8 +451,19 @@ LevelCodeLanding:			;> Named either way, so the stub assembles; only reached abo
 endif
 LevelCodeReturn:
 	LDA.w !RAM_SMW_Misc_GameMode
+if !Define_SMW_ExtendedLevelHeader == !TRUE
+	; The same four bytes as the compare and the branch below. The level's
+	; music and time limit are written here, behind the header parse that
+	; set both and ahead of game mode $11 handing the music register to the
+	; sound chip; the stub reads the game mode again, since the row it
+	; loaded took the accumulator, and makes the branch itself. See
+	; Config/ExtendedLevelHeader.asm.
+	JML.l SMW_ExtendedLevelHeader_Apply
+else
 	CMP.b #!Define_SMW_GameMode22_FadeOutToEnemyRollcall
 	BPL.b CODE_05809C		; |If level mode is less than x22,
+endif
+ExtendedHeaderLanding:			;> Named either way, so the stub assembles
 if defined("Define_SMW_SA1")
 	JSL.l SpriteLoading_Sprite_Load_Reset
 else
@@ -643,14 +658,24 @@ namespace SMW_BeginLoadingLevelData
 Main:
 	PHP
 #LM160Hijack_InitializeLevelExAnimations:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Load	;\ The level's animations set up, then these two (Config/LevelAnimations.asm)
+	NOP				;/
+else
 	SEP.b #$30			; AXY->8
 	STZ.w !RAM_SMW_Misc_CurrentLayerBeingProcessedLo	; Layer number (0=Layer 1, 1=Layer 2)
+endif
 	JSR.w SMW_LoadLevelHeader_Main	; Loads level header
 	JSR.w SMW_InitializeMap16Pointers_Main
 Loop:
 #LM000Hijack_GetSuperGFXBypassTableLocation:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_BeginLayer	;\ The vertical screen jump starts each layer at nothing
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	LDA.w !RAM_SMW_Misc_LevelModeSetting	; Get current level mode
 	CMP.b #$09
+endif
 	BEQ.b IsBossLevel
 	CMP.b #$0B			; |If the current level is a boss level,
 	BEQ.b IsBossLevel		; |don't load anything else.
@@ -1197,8 +1222,12 @@ CODE_05863E:
 	ADC.w !RAM_SMW_Blocks_ScreenToPlaceCurrentObject	; |Set Y to A
 	TAY
 #LM300Hijack_CustomLevelDimensions09:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_ObjectPointer	;> The screen's pointer from the level's own screens, the vertical jump added (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Misc_ScratchRAM00],y
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo
+endif
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0D],y
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo
 	INY
@@ -1586,8 +1615,14 @@ CODE_05D7B3:
 	LDA.b !RAM_SMW_Misc_LevelLayoutFlags
 	AND.b #$01
 #LM300Hijack_CustomLevelDimensions01:
+if !Define_SMW_LevelDimensions == !TRUE
+	; The same four bytes: a tall level's exit is on the screen grid its
+	; height makes, as Lunar Magic's is (Config/LevelDimensions.asm).
+	JSL.l SMW_LevelDimensions_ExitScreen
+else
 	BEQ.b CODE_05D7BD
 	LDX.b !RAM_SMW_Player_YPosHi
+endif
 CODE_05D7BD:
 	LDA.w !RAM_SMW_Misc_SubscreenExitEntranceNumberLo,x
 	STA.w !RAM_SMW_UnusedRAM_7E17BB					; Optimization: This is unused
@@ -1597,8 +1632,16 @@ CODE_05D7BD:
 	LSR
 	TAY
 	LDA.w !RAM_SMW_Overworld_MarioMap,y
+if !Define_SMW_LunarMagicLevels == !TRUE
+	; The same four bytes as the two instructions below. The stub answers
+	; the same high bit -- the map's -- unless the exit taken names its own,
+	; and settles whether that exit is a secondary one
+	; (Config/LunarMagicLevels.asm). X is still the exit's screen.
+	JSL.l SMW_LunarMagicLevels_ExitHigh
+else
 	BEQ.b CODE_05D7D2						; Note: !Define_SMW_Overworld_MainMap
 	LDA.b #$01
+endif
 CODE_05D7D2:
 	STA.b !RAM_SMW_Misc_ScratchRAM0F
 	LDA.w !RAM_SMW_Flag_UseSecondaryEntrance			;\ Note: Levels in SMW can only use either main entrances or secondary entrances for screen exits.
@@ -1608,9 +1651,20 @@ CODE_05D7D2:
 	SEP.b #$20			; A->8
 	LDY.b !RAM_SMW_Misc_ScratchRAM0E
 #LM250Hijack_Expand05F800:
+if !Define_SMW_LunarMagicLevels == !TRUE
+	; The same eight bytes as the three instructions below. The stub
+	; stages the entrance's row of the arrival table and returns its
+	; destination, in place of the stock table's; the store to the unused
+	; byte is what makes room for it (Config/LunarMagicLevels.asm).
+	JSL.l SMW_LunarMagicLevels_SecondaryArrival
+	STA.b !RAM_SMW_Misc_ScratchRAM0E
+	NOP
+	NOP
+else
 	LDA.w SecondaryEntrance1,y
 	STA.b !RAM_SMW_Misc_ScratchRAM0E
 	STA.w !RAM_SMW_UnusedRAM_7E17BB					; Optimization: This is unused
+endif
 #LM250Hijack_Expand05FA00:
 	LDA.w SecondaryEntrance2,y
 	STA.b !RAM_SMW_Misc_ScratchRAM00
@@ -1813,8 +1867,12 @@ else
 	LDA.b #SMW_SpriteDataBank>>16						;| The one bank every sprite list is in on a stock
 	STA.b !RAM_SMW_Pointer_SpriteListDataBank				;/ cartridge
 endif
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteHeader	;> The list-format bit kept, the memory setting five bits (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo]	; \ Get first byte of sprite data (header)
 	AND.b #$3F			; |Get level's sprite memory
+endif
 	STA.w !RAM_SMW_Sprites_SpriteMemorySetting	; / Store in $1692
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo]	; \ Get first byte of sprite data (header) again
 	AND.b #$C0			; |Get level's sprite buoyancy settings
@@ -1958,9 +2016,12 @@ CODE_05DA12:
 	LDA.b #$01
 	STA.w !RAM_SMW_Flag_Layer1VerticalScrollLevelSetting
 CODE_05DA17:
-if !Define_SMW_LunarMagicLevels == !TRUE
-	JSL.l SMW_LunarMagicLevels_ScrollSettings	;\ A level with settings of its own writes them over
-	NOP						;/ the pair (Config/LunarMagicLevels.asm)
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_Measure		;\ The level's height and floor first, then the Lunar
+	NOP						;/ Magic tables' stub where those are on (Config/LevelDimensions.asm)
+elseif !Define_SMW_LunarMagicLevels == !TRUE
+	JSL.l SMW_LunarMagicLevels_ScrollSettings	;\ The player placed by the arrival's row, and a level's
+	NOP						;/ own scroll settings over the pair (Config/LunarMagicLevels.asm)
 else
 	SEP.b #$30			; AXY->8
 	LDA.w !RAM_SMW_Overworld_LevelNumberLo				;\ Optimization: Junk code.
@@ -2023,8 +2084,12 @@ CODE_05DA60:
 	STA.b !RAM_SMW_Pointer_SpriteListDataHi
 	LDA.b #SMW_LEVEL_SP_0BD>>16
 	STA.b !RAM_SMW_Pointer_SpriteListDataBank
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteHeader	;> The list-format bit kept, the memory setting five bits (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo]						;\ LM: Hijacks here for something related to the custom level dimensions
 	AND.b #$3F										;/
+endif
 	STA.w !RAM_SMW_Sprites_SpriteMemorySetting
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo]
 	AND.b #$C0
@@ -3684,9 +3749,16 @@ namespace SMW_BufferScrollingTiles
 
 Layer1:
 .HorizontalLevel:
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_Column1	;\ A tall level's window of the column, or the stock
+	NOP					;| column with the level's own screens
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	PHP
 	REP.b #$30			; AXY->16
 	LDA.w !RAM_SMW_Misc_LevelModeSetting
+endif
+..DimensionsLanding:
 	AND.w #$00FF
 	ASL
 	TAX
@@ -3728,8 +3800,13 @@ Layer1:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	TAY
+..DimensionsPointer:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_ColumnPointer1	;> The screen's pointer from the level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0A],y
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo
+endif
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0D],y
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo
 	SEP.b #$20			; A->8
@@ -3792,7 +3869,12 @@ endif
 	CLC
 	ADC.w #$0010
 	STA.b !RAM_SMW_Misc_ScratchRAM08
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.b !RAM_SMW_LevelDimensions_Height	;\ The level's own bottom (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	CMP.w #$01B0
+endif
 	BCC.b .CODE_058A55
 	PLP
 .NoScroll:
@@ -3939,9 +4021,16 @@ endif
 
 Layer2:
 .HorizontalLevel:
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_Column2	;\ A tall level's window of the column, or the stock
+	NOP					;| column with the level's own screens
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	PHP
 	REP.b #$30			; AXY->16
 	LDA.w !RAM_SMW_Misc_LevelModeSetting
+endif
+..DimensionsLanding:
 	AND.w #$00FF
 	ASL
 	TAX
@@ -3990,8 +4079,13 @@ Layer2:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	TAY
+..DimensionsPointer:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_ColumnPointer2	;> The screen's pointer from the level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0A],y
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo
+endif
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0D],y
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo
 	SEP.b #$20			; A->8
@@ -4058,7 +4152,12 @@ endif
 	CLC
 	ADC.w #$0010
 	STA.b !RAM_SMW_Misc_ScratchRAM08
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.b !RAM_SMW_LevelDimensions_Height	;\ The level's own bottom (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	CMP.w #$01B0
+endif
 	BCC.b .CODE_058C23
 	PLP
 .NoScroll:
@@ -4215,9 +4314,24 @@ endif
 	RTL
 
 .Background:
+if !Define_SMW_CustomTiles == !TRUE
+	JML.l SMW_CustomTiles_BackgroundColumn	;\ A paged background's thirty-two rows, or the stock
+	NOP					;| background's twenty-seven and five blank
+	NOP					;/ (Config/CustomTiles.asm)
+elseif !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_BackgroundColumn	;\ The stock background's twenty-seven rows and
+	NOP					;| five blank (Config/LevelDimensions.asm,
+	NOP					;/ Config/BackgroundRows.asm)
+elseif !Define_SMW_LunarMagicLevels == !TRUE
+	JML.l SMW_LunarMagicLevels_BackgroundColumn	;\ The stock background's twenty-seven rows and
+	NOP					;| five blank (Config/LunarMagicLevels.asm,
+	NOP					;/ Config/BackgroundRows.asm)
+else
 	PHP
 	SEP.b #$30			; AXY->8
 	LDA.w !RAM_SMW_Blocks_ScreenToPlaceCurrentObject
+endif
+..CustomTilesLanding:
 	AND.b #$0F
 	ASL
 	STA.w !RAM_SMW_Blocks_Layer2VRAMUploadAddressHi
@@ -4269,10 +4383,14 @@ endif
 	LDA.b [!RAM_SMW_Pointer_HiMap16BlockDataLo],y
 	STA.b !RAM_SMW_Misc_ScratchRAM01
 	LDA.b !RAM_SMW_Misc_ScratchRAM00
+if !Define_SMW_CustomTiles == !TRUE
+	JSL.l SMW_CustomTiles_BackgroundDefinition	;> A tile on any background page (Config/CustomTiles.asm)
+else
 	ASL
 	ASL
 	ASL
 	TAY
+endif
 	LDA.b [!RAM_SMW_Misc_ScratchRAM0A],y
 	STA.w !RAM_SMW_Blocks_Layer2TilesToUploadBuffer,x
 	INY
@@ -4416,9 +4534,16 @@ Main:
 	PHP
 	REP.b #$30			; AXY->16
 	JSR.w SMW_CalculateRowOrColumnOfTilemapToUpdate_Main
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_ScrollCheck	;\ A tall level's rows as well as its columns
+	NOP					;|
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	SEP.b #$20			; A->8
 	LDA.b !RAM_SMW_Misc_LevelLayoutFlags
 	AND.b #$01
+endif
+DimensionsLanding:
 	BNE.b CODE_058713
 	REP.b #$20			; A->16
 	LDA.b !RAM_SMW_Camera_Layer1ScrollingDirection
@@ -4737,7 +4862,7 @@ TideMaxYPos:
 	db $30,$A0
 
 Main:
-if !Define_SMW_Layer3Settings == !TRUE
+if !Define_SMW_ExtendedLevelHeader == !TRUE
 	JML.l SMW_Layer3Settings_Scroll	;\ A level that places Layer 3 itself does
 	NOP				;/ so here (Config/Layer3Settings.asm)
 else

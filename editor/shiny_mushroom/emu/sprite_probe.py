@@ -44,6 +44,7 @@ from shiny_mushroom.emu.core import (
     CoreBroke,
     EmulatorUnavailable,
 )
+from shiny_mushroom.emu.disk_cache import Miss
 from shiny_mushroom.emu.oam_writes import COLUMNS as OAM_COLUMNS
 from shiny_mushroom.emu.oam_writes import condition as oam_condition
 from shiny_mushroom.emu.oam_writes import parse as parse_oam_writes
@@ -51,7 +52,9 @@ from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.memtype import SPACES, MemoryType
 from shiny_mushroom.metadata import SPRITES
 from shiny_mushroom.sprite_art import CUSTOM_ART_BASE, PlayerArt, SpriteTile
-from smw_tools.features import CUSTOM_SPRITES
+from shiny_mushroom.sprites import sprite_records
+from smw_tools.features import CUSTOM_SPRITES, LEVEL_DIMENSIONS
+from smw_tools.sprite_code import CUSTOM_BIT, is_custom_record
 
 #: Where a capture reports what it did -- see
 #: :data:`shiny_mushroom.emu.smw._log`, which this follows.
@@ -340,6 +343,30 @@ def _oam_object(oam: bytes, obj: int) -> tuple[int, int, int, int, bool]:
     )
 
 
+def _claimed_entry(
+    buffer: bytes, sizes: bytes, oam_at: int, sizes_at: int, index: int
+) -> tuple[int, int, int, int, bool]:
+    """Object ``index`` out of the game's OAM *buffer*, as ``(x, y, tile,
+    attributes, large)``.
+
+    :func:`_oam_object`'s sibling for the mirror in work RAM rather than the
+    PPU's own table. The game keeps the high table unpacked there -- one byte
+    per object, bit 0 the ninth X bit and bit 1 the size -- at ``sizes_at`` in
+    ``sizes``, which is ``buffer`` itself on a base that keeps low RAM in one
+    memory. ``oam_at`` is where this base keeps the buffer, so ``index`` is a
+    vanilla object number whatever base the bytes came off.
+    """
+    entry = oam_at + index * 4
+    size = sizes[sizes_at + index]
+    return (
+        buffer[entry] | ((size & 0x01) << 8),
+        buffer[entry + 1],
+        buffer[entry + 2] | ((buffer[entry + 3] & 0x01) << 8),
+        buffer[entry + 3],
+        bool(size & 0x02),
+    )
+
+
 def _signed(value: int, modulus: int) -> int:
     """``value`` wrapped into the signed half of ``modulus``."""
     value %= modulus
@@ -404,11 +431,7 @@ CUSTOM_TRUE_ID = 0x1AB9E
 
 #: What the spawn seam stores for a custom slot: the record's extra bits as
 #: the loader masks them into the Y high byte, bit 3 the custom flag.
-CUSTOM_FLAG = 0x08
-
-#: The one number the custom bit cannot mark: Lunar Magic spends both of the
-#: goal tape's extra bits on secret exits, and the spawn stub says the same.
-_GOAL_TAPE = 0x7B
+CUSTOM_FLAG = CUSTOM_BIT
 
 
 def _stream_key(first: int, number: int, custom: bool) -> int:
@@ -419,33 +442,32 @@ def _stream_key(first: int, number: int, custom: bool) -> int:
     sprite -- whose picture is its own code's, so it is keyed apart
     (:data:`~shiny_mushroom.sprite_art.CUSTOM_ART_BASE`).
     """
-    if custom and first & 0x08 and number < FIRST_SPAWNER and number != _GOAL_TAPE:
+    if custom and is_custom_record(first, number):
         return number | CUSTOM_ART_BASE
     return number
 
 
 def _sprite_records(
-    stream: bytes, counts: Mapping[int, int] = {}
+    stream: bytes, counts: Mapping[int, int] = {}, deep: bool = False
 ) -> Iterator[tuple[int, int, int]]:
     """Each ``(first, second, number)`` record of a sprite stream, in order.
 
-    The one walk everything that reads a stream makes, so a number and the
-    position it was read at can never come from two different readings of the
-    same bytes. ``counts`` is the custom sprites' extra-byte stride.
+    :func:`~shiny_mushroom.sprites.sprite_records`' walk, the parser's own, so
+    a number and the position it was read at can never come from two different
+    readings of the same bytes. ``counts`` is the custom sprites' extra-byte
+    stride, and ``deep`` whether the cartridge reads the header's bit 5 as
+    Lunar Magic's list format.
     """
-    cursor = 1  # past the stream's header byte
-    while cursor + SPRITE_RECORD_SIZE <= len(stream) and stream[cursor] != 0xFF:
-        first, second, number = stream[cursor : cursor + SPRITE_RECORD_SIZE]
+    for offset, _base in sprite_records(stream, counts, deep):
+        first, second, number = stream[offset : offset + SPRITE_RECORD_SIZE]
         yield first, second, number
-        cursor += SPRITE_RECORD_SIZE
-        if counts and first & 0x08 and number < FIRST_SPAWNER and number != _GOAL_TAPE:
-            # A custom record's extra bytes, stepped over exactly as the
-            # loader's stride does.
-            cursor += counts.get(number, 0)
 
 
 def _sprite_numbers(
-    stream: bytes, custom: bool = False, counts: Mapping[int, int] = {}
+    stream: bytes,
+    custom: bool = False,
+    counts: Mapping[int, int] = {},
+    deep: bool = False,
 ) -> list[int]:
     """The distinct capture keys a stream carries, in ascending order.
 
@@ -459,7 +481,7 @@ def _sprite_numbers(
     return sorted(
         {
             _stream_key(first, number, custom)
-            for first, _second, number in _sprite_records(stream, counts)
+            for first, _second, number in _sprite_records(stream, counts, deep)
         }
     )
 
@@ -496,6 +518,7 @@ def _drawing_sprite_positions(
     vertical: bool = False,
     custom: bool = False,
     counts: Mapping[int, int] = {},
+    deep: bool = False,
 ) -> dict[int, tuple[int, int]]:
     """Where in the level each drawable number first appears, in pixels.
 
@@ -512,7 +535,7 @@ def _drawing_sprite_positions(
     probe per number is what makes a load affordable.
     """
     positions: dict[int, tuple[int, int]] = {}
-    for first, second, number in _sprite_records(stream, counts):
+    for first, second, number in _sprite_records(stream, counts, deep):
         key = _stream_key(first, number, custom)
         if key in positions:
             continue
@@ -538,6 +561,11 @@ def slot_sprite_number(number: int) -> int:
     if number < STUNNED_SPRITE_FIRST:
         return number
     return number - STUNNED_SPRITE_FIRST + GREEN_KOOPA
+
+
+class LevelNotHeld(RuntimeError):
+    """Sprite artwork asked for a level the machine does not hold by a load
+    that finished -- see :meth:`SpriteProbe.artwork_for`."""
 
 
 class SpriteProbe:
@@ -695,16 +723,10 @@ class SpriteProbe:
             claimed = OAM_BUFFER + object_index * 4
             if not any(claimed + byte in written for byte in range(4)):
                 continue
-            entry = oam_at + object_index * 4
-            size = sizes[sizes_at + object_index]
-            entries.add(
-                (
-                    buffer[entry] | ((size & 0x01) << 8),
-                    buffer[entry + 2] | ((buffer[entry + 3] & 0x01) << 8),
-                    buffer[entry + 3],
-                    bool(size & 0x02),
-                )
+            x, _y, tile, attributes, large = _claimed_entry(
+                buffer, sizes, oam_at, sizes_at, object_index
             )
+            entries.add((x, tile, attributes, large))
         return frozenset(entries)
 
     @staticmethod
@@ -782,6 +804,12 @@ class SpriteProbe:
         addresses were built with, which is the build the capture runs."""
         return CUSTOM_SPRITES.id in self.addresses.base.features
 
+    @property
+    def _lists_on(self) -> bool:
+        """Whether this cartridge reads the sprite header's bit 5 as Lunar
+        Magic's list format: the level dimensions feature."""
+        return LEVEL_DIMENSIONS.id in self.addresses.base.features
+
     def _custom_slot0(self, table: int) -> tuple[MemoryType, int]:
         """Slot 0 of one custom per-slot table, as a core read or write.
 
@@ -805,15 +833,18 @@ class SpriteProbe:
         holds, each number where its first record stands.
 
         **The capture is the expensive half of a load** -- measured on level
-        ``$105``, 367 ms of 645 for twelve numbers, because each one is a
-        savestate restore and three traced ``call``s. It is also the half an
+        ``$105``, 315 ms for twelve numbers (789 on a core without
+        ``0005-short-paused-wait.patch``), because each one is a savestate
+        restore and three traced ``call``s. It is also the half an
         edit almost never changes, which is what the cache is for.
         """
         return self._artwork(
-            _sprite_numbers(stream, self._custom_on, counts),
+            _sprite_numbers(stream, self._custom_on, counts, self._lists_on),
             level,
             header,
-            _drawing_sprite_positions(stream, vertical, self._custom_on, counts),
+            _drawing_sprite_positions(
+                stream, vertical, self._custom_on, counts, self._lists_on
+            ),
         )
 
     def artwork_for(
@@ -834,7 +865,20 @@ class SpriteProbe:
         Asked for a few numbers at a time, on demand, and never for the whole
         catalogue at once: each is a savestate restore and three traced calls,
         ~30 ms, so probing all 166 the cartridge places would be five seconds.
+
+        **Only over the level it is asked for**, reached by a load that
+        finished with that header: a capture is a function of the machine it
+        is taken on, and filed under ``level``. After a load that failed every
+        attempt the machine is on the title screen or wherever the last
+        attempt stopped, and a capture there would be the title's graphics
+        filed as this level's -- so that raises :class:`LevelNotHeld`, which
+        the editor's catalogue takes as "no preview", instead.
         """
+        if self._holding != (level, bytes(header)):
+            raise LevelNotHeld(
+                f"sprite artwork for level {hexnum(level, 3)} was asked of a "
+                "machine that does not hold it: its load has not finished"
+            )
         return self._artwork(numbers, level, header, {})
 
     def _artwork(
@@ -928,9 +972,11 @@ class SpriteProbe:
         found: dict[int, tuple[SpriteTile, ...]] = {
             number: () for number in wanted if number not in keys
         }
-        found |= {
-            number: self._art[key] for number, key in keys.items() if key in self._art
-        }
+        for number, key in keys.items():
+            if key in self._art:
+                # Moved to the end, so the bound below drops the capture used
+                # longest ago rather than the one made longest ago.
+                found[number] = self._art[key] = self._art.pop(key)
         missing = [number for number in keys if number not in found]
         if missing:
             probed = self._capture_sprite_art(missing, where)
@@ -940,7 +986,9 @@ class SpriteProbe:
             for stale in list(self._art)[: -self.art_cache_size]:
                 del self._art[stale]
             for stale in list(self._silent)[: -self.art_cache_size]:
-                self._silent.discard(stale)
+                del self._silent[stale]
+            self._unfiled &= self._art.keys() | self._silent.keys()
+            self._keep_art()
         # In the order they were asked for, so a reader sees the same mapping
         # whether it was captured or remembered.
         return {number: found[number] for number in wanted}
@@ -973,11 +1021,92 @@ class SpriteProbe:
         settles into the cache one probe later than it used to and stays there;
         a number that failed once is asked again and answers.
         """
+        # Filed only while every observation behind the entry was made over
+        # the cartridge as opened: a preview is another image, and the file
+        # is keyed by this one.
+        if self._previewing or (not tiles and key in self._unfiled):
+            self._unfiled.add(key)
+        else:
+            self._unfiled.discard(key)
         if tiles or key in self._silent:
             self._art[key] = tiles
-            self._silent.discard(key)
+            self._silent.pop(key, None)
             return
-        self._silent.add(key)
+        self._silent[key] = None
+
+    def read_art_file(self) -> None:
+        """Start from the captures :attr:`art_file` holds.
+
+        A file missing, damaged or another key's is the state every worker
+        was in before there was a file -- an empty cache -- and is logged
+        rather than raised: the captures are taken again and the file
+        rewritten by the first of them (:meth:`_keep_art`).
+
+        The keys a file says drew nothing once go back to :attr:`_silent`,
+        not to :attr:`_art`: they are one observation, and the next one --
+        here or in a later worker -- is the second. An empty capture the file
+        holds among its captures had already been seen twice when it was
+        written, so it is served like any other.
+
+        **Only a level whose context is still the file's.** The file's key
+        masks the level data, so it outlives a build that changed levels; an
+        entry of a level whose context (:attr:`art_context`) differs was
+        captured over level data this cartridge no longer has, and is left
+        behind -- the next write drops it.
+        """
+        if self.art_file is None:
+            return
+        art, silent, contexts, why = self.art_file.read()
+        if why == Miss.MISSING.value:
+            _log.info("no sprite art file for this cartridge yet")
+        elif why:
+            _log.warning("sprite art file %s not used: %s", self.art_file.path, why)
+        if self.art_context is not None:
+            current = {
+                level: contexts.get(level) == self.art_context(level)
+                for level in {key[0] for key in (*art, *silent)}
+            }
+            changed = sorted(level for level, same in current.items() if not same)
+            if changed:
+                _log.info(
+                    "sprite art file: the captures of %d level(s) are not used, "
+                    "their level data changed (%s)",
+                    len(changed),
+                    ", ".join(hexnum(level, 3) for level in changed),
+                )
+            art = {key: tiles for key, tiles in art.items() if current[key[0]]}
+            silent = [key for key in silent if current[key[0]]]
+        self._art.update(art)
+        self._silent.update(dict.fromkeys(silent))
+
+    def _keep_art(self) -> None:
+        """Write :attr:`_art` and :attr:`_silent` to :attr:`art_file`, whole,
+        less every entry in :attr:`_unfiled`.
+
+        After every capture that changed them, so a worker that dies has
+        filed everything it captured up to the request that killed it. A file
+        that cannot be written costs the next worker its captures, so it is a
+        warning rather than an error.
+        """
+        if self.art_file is None:
+            return
+        unfiled = self._unfiled
+        art = {key: tiles for key, tiles in self._art.items() if key not in unfiled}
+        silent = [key for key in self._silent if key not in unfiled]
+        context = self.art_context
+        contexts = (
+            {}
+            if context is None
+            else {
+                level: context(level) for level in {key[0] for key in (*art, *silent)}
+            }
+        )
+        try:
+            self.art_file.write(art, silent, contexts)
+        except OSError as error:
+            _log.warning(
+                "the sprite art file %s was not written: %s", self.art_file.path, error
+            )
 
     def _capture_sprite_art(
         self, numbers: list[int], where: Mapping[int, tuple[int, int]]
@@ -1243,18 +1372,17 @@ class SpriteProbe:
             # so which entry a sprite claimed is asked in vanilla numbering and
             # the bytes are then read at wherever this base keeps them.
             claimed = OAM_BUFFER + object_index * 4
-            entry = oam_at + object_index * 4
             # Any of the four: a sprite that set a tile number and left the
             # position alone has still claimed the entry, and dropping it would
             # lose a tile that is genuinely on screen.
             if not any(claimed + byte in written for byte in range(4)):
                 continue
-            y = buffer[entry + 1]
+            x, y, tile, attributes, large = _claimed_entry(
+                buffer, sizes, oam_at, sizes_at, object_index
+            )
             # Written, but parked rather than drawn -- see OAM_OFFSCREEN_Y.
             if y >= OAM_OFFSCREEN_Y:
                 continue
-            size = sizes[sizes_at + object_index]
-            x = buffer[entry] | ((size & 0x01) << 8)
             tiles.append(
                 SpriteTile(
                     # Signed, and wrapped through the 9-bit X the PPU uses: a
@@ -1262,9 +1390,9 @@ class SpriteProbe:
                     # negative one.
                     x=_signed(x - origin_x, 0x200),
                     y=_signed(y - origin_y, 0x100),
-                    tile=buffer[entry + 2] | ((buffer[entry + 3] & 0x01) << 8),
-                    attributes=buffer[entry + 3],
-                    large=bool(size & 0x02),
+                    tile=tile,
+                    attributes=attributes,
+                    large=large,
                 )
             )
         return tuple(tiles)

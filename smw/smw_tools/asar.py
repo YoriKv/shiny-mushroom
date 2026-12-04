@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from smw_tools.errors import SmwToolsError
 from smw_tools.paths import logs_dir
 
 #: Warnings this project deliberately silences, by name.
@@ -50,7 +51,7 @@ _WARNING_LINE = re.compile(r"(^|\s)warning:")
 #: :func:`~smw_tools.paths.logs_dir`.
 #:
 #: One file, overwritten each time. The run worth reading is the one that just
-#: failed -- a build makes eight assembler passes and stops at the first that
+#: failed -- a build makes nine assembler passes and stops at the first that
 #: does not work -- and a directory of timestamped logs is a thing nobody ever
 #: prunes.
 FAILURE_LOG = "asar-failure.log"
@@ -61,9 +62,9 @@ FAILURE_LOG = "asar-failure.log"
 MESSAGE_ERRORS = 20
 
 #: Serialises the write of :data:`FAILURE_LOG`. A build runs the SPC700 passes
-#: on three threads at once, so two of them can fail within a moment of each
-#: other -- and one truncating the file while the other is writing it would
-#: leave a log that is neither run's output.
+#: several at once (:data:`smw_tools.build.SPC_WORKERS`), so two of them can
+#: fail within a moment of each other -- and one truncating the file while the
+#: other is writing it would leave a log that is neither run's output.
 _LOG_LOCK = threading.Lock()
 
 
@@ -84,7 +85,7 @@ class AsarResult:
     warnings: list[str] = field(default_factory=list)
 
 
-class AsarError(RuntimeError):
+class AsarError(SmwToolsError, RuntimeError):
     """A run of the assembler that did not produce what was asked for.
 
     :attr:`log_path` is where the whole of that run's output was written, for a

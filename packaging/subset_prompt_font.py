@@ -11,7 +11,7 @@ until this is re-run**, and draws as nothing until then.
 Usage::
 
     uv run --with fonttools packaging/subset_prompt_font.py \\
-        ../Icons/PromptFont/promptfont.sfd
+        ../../Icons/PromptFont/promptfont.sfd
 
 **This compiles the outlines rather than subsetting a built face**, which is
 not what the Material script does and needs saying. PromptFont ships as a

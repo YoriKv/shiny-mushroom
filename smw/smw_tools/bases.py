@@ -46,13 +46,13 @@ module reads them; it does not restate them.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
 from . import pack
+from .asm_includes import Include, include_in, iter_includes  # noqa: F401
+from .errors import SmwToolsError
 from .extract import GFX_SETS
 from .paths import (
     ASSETS_DIR,
@@ -75,47 +75,8 @@ from .rom_versions import ALL_VERSIONS, ROM_VERSIONS
 RESERVATION_BANK = 0x10
 
 
-class BaseError(ValueError):
+class BaseError(SmwToolsError, ValueError):
     """A base or target that is not one this repository knows about."""
-
-
-#: Every way a source line names a file. All three spellings are in the tree and
-#: a reader that knows only one is blind to the rest: ``incbin "GFX/x.lz2"`` and
-#: ``incsrc "x.asm"`` quoted, a bare ``incsrc ../RAM_Map_SMW.asm`` in the ROM
-#: maps, and the quoted form the framework's ``%LoadExtraRAMFile`` expands to.
-#: A label may precede the directive, and a line that only mentions one in a
-#: comment does not name it.
-_INCLUDE = re.compile(
-    r'^\s*(?:[\w?.]+:\s*)?(?:incbin|incsrc)\s+(?:"(?P<quoted>[^"]+)"|(?P<plain>\S+))'
-    r'|^\s*%LoadExtraRAMFile\(\s*"(?P<macro>[^"]+)"\s*\)',
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True)
-class Include:
-    """One file a source line names, and where it says so."""
-
-    #: 1-based line number within the text it was found in.
-    line: int
-    #: The path exactly as written, which is the whole point on a
-    #: case-insensitive filesystem.
-    path: str
-
-
-def iter_includes(text: str) -> Iterator[Include]:
-    """Every file ``text`` names, in source order.
-
-    One reader for all three spellings. Two that each knew a different subset is
-    what left the ROM maps' bare ``incsrc`` invisible to the include-casing
-    check -- and those are the lines that name the memory map.
-    """
-    for number, raw in enumerate(text.split("\n"), start=1):
-        found = _INCLUDE.match(raw)
-        if found is None:
-            continue
-        named = found.group("quoted") or found.group("plain") or found.group("macro")
-        yield Include(line=number, path=named)
 
 
 # -- what a target claims about its own bytes --------------------------------
@@ -463,11 +424,6 @@ class VendoredPack:
     #: ``defined(...)``, so a command-line define wins over the default
     #: without any file being edited.
     source_defines: tuple[tuple[str, str], ...] = ()
-
-    @property
-    def pin_path(self) -> Path:
-        """The pin beside the vendored tree: its revision and its hash."""
-        return VENDOR_DIR / f"{self.vendor_dir}-pin.json"
 
     def tree(self) -> pack.PackTree | None:
         """The tree's sites and guards, read from the located tree without

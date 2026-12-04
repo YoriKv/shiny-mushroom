@@ -180,16 +180,6 @@ def overworld_runs(submap: int, cleared: bool = False) -> tuple[Run, ...]:
     )
 
 
-def title_runs() -> tuple[Run, ...]:
-    """``SMW_BufferPalettesRoutines_TitleScreen``: colours 8-F of rows 0 and 1,
-    and nothing else. Everything the title screen shows below those two rows is
-    left by whatever ran before it."""
-    return (
-        Run("DATA_00B63C", 0, first=0x08, count=8),
-        Run("TS_Layer3", 0, first=0x18, count=8),
-    )
-
-
 #: Which run of the palette file each header field picks out of, and how many
 #: colours it takes -- the two rows of six ``LoadColors`` writes for each.
 #: ``back_area_color`` is not here: it is one colour, and it does not reach

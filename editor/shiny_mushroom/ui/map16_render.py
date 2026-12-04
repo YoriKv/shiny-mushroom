@@ -19,14 +19,16 @@ on screen.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from PySide6.QtGui import QImage, QPainter
 
-from shiny_mushroom.level import BLOCK, TILE, Blocks, Raster
+from shiny_mushroom.level import Blocks
+from shiny_mushroom.level_geometry import BLOCK, TILE
 from shiny_mushroom.level_graphics import ANIMATED_TILES, SLOT_WORDS
 from shiny_mushroom.level_snapshot import LevelSnapshot
 from shiny_mushroom.map16 import TILE_COUNT
+from shiny_mushroom.raster import Raster
 from shiny_mushroom.ui.render import raster_to_image
 
 #: The sheet's shape: sixteen blocks a row, as Lunar Magic pages them.
@@ -52,34 +54,50 @@ ANIMATED_CHARS: frozenset[int] = frozenset(
 )
 
 
+def tilemap_chars(compact: bool) -> frozenset[int]:
+    """The picker's chars that are a tilemap rather than tiles: VRAM words
+    ``$2000``-``$3FFF``, the two layer tilemaps, in a level laid out the
+    stock way, and only ``$3000``-``$3FFF`` in a compact one, whose
+    ``$2000``-``$2FFF`` are BG2's and BG3's tiles
+    (``docs/smw/compact-levels.md``). The picker hatches them as it does the
+    animated tiles: a char drawn from one is a picture of tilemap words."""
+    first = (0x3000 if compact else 0x2000) // CHAR_WORDS
+    return frozenset(range(first, VRAM_TILES))
+
+
 class Viewed:
     """A snapshot whose definitions are the held tables' -- what
     :class:`~shiny_mushroom.level.Blocks` reads: ``definition``, ``vram``,
-    ``cgram`` and ``back_area_color`` and nothing else."""
+    ``cgram`` and ``back_area_color`` -- and whether that VRAM is laid out
+    compactly, for the picker (:func:`tilemap_chars`)."""
 
     def __init__(
         self, snapshot: LevelSnapshot, definition: Callable[[int], bytes]
     ) -> None:
         self.vram = snapshot.vram
+        self.compact = snapshot.compact
         self.cgram = snapshot.cgram
         self.back_area_color = snapshot.back_area_color
         self.definition = definition
         self.layer2_definition = definition
 
 
+def grid_raster(
+    columns: int, side: int, count: int, rows_of: Callable[[int], Sequence[bytes]]
+) -> Raster:
+    """``count`` cells of ``side`` pixels, ``columns`` to a row, as one
+    raster -- each cell's scanlines answered by ``rows_of(index)`` and joined
+    by :meth:`Raster.from_grid`."""
+    cells = [rows_of(index) for index in range(count // columns * columns)]
+    return Raster.from_grid(cells, columns, side)
+
+
 def sheet_image(viewed: Viewed, tiles: int = TILE_COUNT) -> QImage:
     """The whole tileset: ``tiles`` blocks -- :data:`TILE_COUNT` for the
     tables, the custom tiles' four pages for their sheet --
     :data:`SHEET_COLUMNS` to a row, drawn from block 0 up."""
-    blocks = Blocks(viewed)
-    lines: list[bytes] = []
-    for row in range(tiles // SHEET_COLUMNS):
-        drawn = [
-            blocks.rows(row * SHEET_COLUMNS + column) for column in range(SHEET_COLUMNS)
-        ]
-        lines.extend(b"".join(block[y] for block in drawn) for y in range(BLOCK))
     return raster_to_image(
-        Raster(SHEET_COLUMNS * BLOCK, tiles // SHEET_COLUMNS * BLOCK, b"".join(lines))
+        grid_raster(SHEET_COLUMNS, BLOCK, tiles, Blocks(viewed).rows)
     )
 
 
@@ -95,13 +113,6 @@ def blit_block(sheet: QImage, viewed: Viewed, tile: int) -> None:
     painter.end()
 
 
-def block_image(snapshot: LevelSnapshot, raw: bytes) -> QImage:
-    """One block on its own, drawn from ``raw`` -- the definition under the
-    editor's fields, which may be one nobody has committed."""
-    rows = Blocks(Viewed(snapshot, lambda _: raw)).rows(0)
-    return raster_to_image(Raster(BLOCK, BLOCK, b"".join(rows)))
-
-
 def picker_image(viewed: Viewed, attributes: int) -> QImage:
     """The level's whole VRAM as 8x8 tiles under one set of attributes --
     :data:`VRAM_TILES` of them, :data:`PICKER_COLUMNS` to a row.
@@ -111,18 +122,12 @@ def picker_image(viewed: Viewed, attributes: int) -> QImage:
     it -- the world map's Layer 2 tab's rule.
     """
     blocks = Blocks(viewed)
-    lines: list[bytes] = []
-    for row in range(VRAM_TILES // PICKER_COLUMNS):
-        tiles = [
-            blocks.tile_rows((row * PICKER_COLUMNS + column) | attributes)
-            for column in range(PICKER_COLUMNS)
-        ]
-        lines.extend(b"".join(tile[y] for tile in tiles) for y in range(TILE))
     return raster_to_image(
-        Raster(
-            PICKER_COLUMNS * TILE,
-            VRAM_TILES // PICKER_COLUMNS * TILE,
-            b"".join(lines),
+        grid_raster(
+            PICKER_COLUMNS,
+            TILE,
+            VRAM_TILES,
+            lambda char: blocks.tile_rows(char | attributes),
         )
     )
 
@@ -135,7 +140,8 @@ __all__ = [
     "VRAM_TILES",
     "Viewed",
     "blit_block",
-    "block_image",
+    "grid_raster",
     "picker_image",
     "sheet_image",
+    "tilemap_chars",
 ]

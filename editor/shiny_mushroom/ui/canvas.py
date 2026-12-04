@@ -12,7 +12,7 @@ handing it an image and reading pixels back, with no application behind it.
 What it does own is everything that is a property of the *picture* rather than
 of the document: the zoom (:data:`ZOOM_LEVELS`), the two grids and the screen
 labels, the marks it is handed to stroke over the picture
-(:class:`Overlay` -- geometry and colours, never a record), and which gesture a
+(:class:`Mark` -- geometry and colours, never a record), and which gesture a
 press turned out to be (:data:`DRAG_THRESHOLD`, measured on the screen because
 what it measures is a hand). None of that needs a level to be true of a
 picture, which is why none of it is upstairs.
@@ -26,9 +26,16 @@ as its neighbours, and a halving gives every *surviving* pixel the same size.
 Halving is also the only reduction nearest-neighbour can do evenly - it keeps
 one pixel in two, or one in four, rather than inventing an average of them.
 
-Being powers of two, the fractional steps are exact in binary floating point, so
-the geometry below is exact rather than merely close: the widget's size, the
-mapping back to an image pixel and the grid's spacing all come out whole.
+A step on the ladder is what the reader *asks* for; what the picture is drawn
+at is that step made whole in **physical** pixels
+(:class:`~shiny_mushroom.ui.device_pixels.Magnification`). On an unscaled
+screen the two are the same. On one scaled to 150% a whole logical zoom is not a
+whole physical one -- 1x would be 1.5 physical pixels a game pixel, drawn as
+uneven columns -- so 100% there is two physical pixels a game pixel, the nearest
+whole number to what was asked, and every edge, line and hit-test below is
+worked in those physical pixels: the picture through a transform, the grid and
+the outlines with the screen's scale undone, and every point mapped back to a
+pixel by :meth:`Canvas.image_pos`, the exact inverse of the draw.
 """
 
 from __future__ import annotations
@@ -36,9 +43,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from math import ceil, floor
+from math import ceil, lcm
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -49,12 +56,25 @@ from PySide6.QtGui import (
     QPainterPath,
     QPaintEvent,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from PySide6.QtWidgets import QWidget
 
-# The zoom ladder, in device pixels per image pixel. Every step, no gaps: a
-# level is thousands of pixels wide, so the useful range is the low end of it -
+from shiny_mushroom.ui.device_pixels import (
+    Magnification,
+    ScreenRatio,
+    draw_magnified,
+    logical_rect,
+    physical_area,
+    physical_pixels,
+    physical_rect,
+)
+
+# The zoom ladder, as multipliers of the picture's own pixels -- what the reader
+# asks for, made whole in physical pixels where it is drawn (`Magnification`).
+# Every step, no gaps: a level is thousands of pixels wide, so the useful range
+# is the low end of it -
 # 1x to see a whole level, 5x to place a single block - and a ladder that
 # reached the magnifications a tile editor wants would spend most of its steps
 # above anything the canvas is used for.
@@ -121,13 +141,40 @@ CANVAS_BACKGROUND = QColor(0x80, 0x80, 0x80)
 GRID_FINE_COLOR = QColor(0xC8, 0xC8, 0xC8)
 GRID_STRUCTURE_COLOR = QColor(0x00, 0x00, 0xFF)
 
-# 1:1 and up. Below it the picture is being *reduced*, so a one-device-pixel
-# line falls between cells that are no longer whole pixels apart: the lattice
-# lands on rounded positions over pixels the rescale has already dropped, which
-# reads as an uneven grid rather than as structure. Suppressed there rather than
-# drawn into mush. At 1x and above every step of the ladder is a whole multiple,
-# so the spacing comes out exact.
-MIN_GRID_ZOOM = 1
+# The lattice **fades as its cells get small on screen**, and a level is dropped
+# once it is nearly invisible. A grid line is one physical pixel, so a lattice of
+# cells n physical pixels apart covers 1/n of every row and column: the 8-pixel
+# tile grid drawn opaque at 1:1 buries close to a quarter of the picture. Below
+# GRID_FADE_PX the line's opacity falls in proportion to the cell, which keeps
+# the ink the lattice lays over the picture -- opacity times coverage -- at what
+# it is at GRID_FADE_PX however small the cells get: it tints the art rather than
+# burying it, and thins away as the view zooms out with nothing popping in or out
+# at a threshold. Under GRID_MIN_ALPHA -- a cell of four physical pixels -- a
+# level is not worth drawing at all: at half size the tile lattice bows out and
+# the block lattice holds the grid alone, and at a quarter neither is drawn.
+#
+# Measured in **physical** pixels, because the coverage is: the same lattice
+# lays the same share of ink over the picture at every screen scale.
+GRID_FADE_PX = 32
+GRID_MIN_ALPHA = 32
+
+
+# The largest lattice period, in physical pixels a side, worth holding as one
+# tile. The lattice is laid down as a tiled pixmap of one period of it rather
+# than stroked a line at a time, because a translucent line is far dearer to
+# stroke than to blit: a 1x level's faded block grid cost ~60 ms a repaint
+# stroked and ~1 ms tiled. Past this the period is a block at a magnification
+# where the lines are few, and they are filled one by one instead.
+GRID_PATTERN_MAX = 512
+
+
+def grid_alpha(cell: int) -> int:
+    """The opacity a lattice of cells ``cell`` physical pixels apart is drawn
+    at: full from :data:`GRID_FADE_PX` up, in proportion below it, and 0 -- not
+    drawn -- once that is under :data:`GRID_MIN_ALPHA`."""
+    alpha = min(255, 255 * cell // GRID_FADE_PX)
+    return alpha if alpha >= GRID_MIN_ALPHA else 0
+
 
 # The screen grid is a different instrument from the lattice above and is drawn
 # in a different key. A screen is 256 pixels of level rather than a unit of
@@ -151,7 +198,7 @@ SCREEN_NOTE_COLOR = QColor(239, 140, 41, 214)
 LABEL_PADDING = 2
 LABEL_POINT_SIZE = 8
 
-# The hairline under a filled mark -- an `Overlay.wedge`. Black, because that is
+# The hairline under a filled mark -- a `Mark.wedge`. Black, because that is
 # the understroke every stroked mark already wears here and in the tile palette:
 # a fill of any hue lands on artwork of the same hue sooner or later, and the
 # outline is what keeps its shape readable when it does.
@@ -165,7 +212,7 @@ WEDGE_FLOOR = 3.0
 WEDGE_OUTLINED = 6.0
 
 # The smallest radius a line's endcap is drawn at, in device pixels. A
-# reducing zoom takes an `Overlay.line_cap` down with the picture like any
+# reducing zoom takes a `Mark.line_cap` down with the picture like any
 # other image-pixel extent, and under this it stops reading as a ring at the
 # end of the line and becomes a thickening of it -- so this is where it stops
 # shrinking.
@@ -200,7 +247,7 @@ def label_box(
 ) -> QRect:
     """Where :func:`draw_label` would put its box, in device pixels.
 
-    Its own function because the box is also a *target*: a screen's label can
+    Its own function because the box is also hit-tested: a screen's label can
     be clicked, and the only thing that knows how big it is is the font it is
     drawn in. One piece of arithmetic, so what is drawn and what is aimed at
     cannot drift apart.
@@ -215,6 +262,23 @@ def label_box(
     )
 
 
+def _holds(box: QRect, pos: QPoint | QPointF) -> bool:
+    """Whether ``box`` covers ``pos``, a widget position that may fall between
+    two logical pixels -- which a ``QRect`` will not be asked."""
+    return (
+        box.left() <= pos.x() < box.left() + box.width()
+        and box.top() <= pos.y() < box.top() + box.height()
+    )
+
+
+def _label_font(font: QFont) -> QFont:
+    """``font`` at the labels' fixed point size -- the one every label is
+    drawn in, and the one its box is measured in."""
+    font = QFont(font)
+    font.setPointSize(LABEL_POINT_SIZE)
+    return font
+
+
 def draw_label(
     painter: QPainter,
     text: str,
@@ -227,7 +291,7 @@ def draw_label(
 ) -> None:
     """A filled text box just inside a corner, at the labels' fixed device
     size -- what the screen numbers draw, shared with the
-    :attr:`Overlay.label` marks and with the same mark drawn into a list
+    :attr:`Mark.label` marks and with the same mark drawn into a list
     row's icon
     (:func:`shiny_mushroom.ui.overworld_transfers.mark_image`).
 
@@ -238,9 +302,7 @@ def draw_label(
     passing a smaller rectangle.
     """
     if metrics is None:
-        font = painter.font()
-        font.setPointSize(LABEL_POINT_SIZE)
-        painter.setFont(font)
+        painter.setFont(_label_font(painter.font()))
         metrics = painter.fontMetrics()
     box = label_box(metrics, text, edge_x, edge_y, bottom=bottom, right=right)
     painter.fillRect(box, fill)
@@ -249,23 +311,23 @@ def draw_label(
 
 
 @dataclass(frozen=True)
-class Overlay:
+class Mark:
     """One rectangle stroked over the picture, in **image-pixel** coordinates.
 
     The canvas is handed geometry, never a model: a box is a rectangle and a
     colour, and what it stands for - an object, a sprite, the selection - is the
     caller's business. That is what keeps the canvas testable by handing it
     rectangles and reading pixels back, and what lets the same three fields
-    carry every overlay the editor draws.
+    carry every mark the editor draws.
 
     The line never scales with the zoom -- **one device pixel** unless
-    :attr:`width` says otherwise. An overlay is a readout about the picture
+    :attr:`width` says otherwise. A mark is a readout about the picture
     rather than part of it: at 4x a line scaled with the artwork would be four
     pixels of furniture over every object in the level, and at a quarter it
     would be three quarters of a pixel, which nearest-neighbour renders as
     nothing at all.
 
-    ``dash`` is in image pixels and *is* scaled, so a magnified overlay keeps
+    ``dash`` is in image pixels and *is* scaled, so a magnified mark keeps
     the rhythm it has at 1:1 - but it is not allowed to scale away, and stays
     legible at the reducing zooms. ``inset`` is in device pixels and is not
     scaled at all: it separates two lines of one mark, which is a fact about
@@ -278,18 +340,18 @@ class Overlay:
     dash: int = 0
     #: The stroke's width in **device pixels** -- like the line itself it does
     #: not scale with the picture, and the default is the one-pixel line every
-    #: other overlay draws. A wider stroke under a narrower one is how an
+    #: other mark draws. A wider stroke under a narrower one is how an
     #: arrow gets the halo the ants get from their two lines.
     width: float = 1.0
     #: A direction to draw as a small arrow instead of stroking :attr:`rect`:
     #: shaft and open head filling the rectangle, pointing along this
-    #: ``(dx, dy)`` vector, antialiased -- vector art in the overlay's key,
+    #: ``(dx, dy)`` vector, antialiased -- vector art in the mark's key,
     #: not artwork's. Still geometry: what the arrow *means*, and which way
     #: is worth pointing, is the caller's business.
     arrow: tuple[float, float] | None = None
     #: A segment to draw instead of stroking :attr:`rect`: this ``(dx, dy)``
     #: extent in **image pixels**, centred in the rectangle, antialiased at
-    #: the overlay's fixed stroke weight. The extent scales with the picture
+    #: the mark's fixed stroke weight. The extent scales with the picture
     #: the way the rectangle does, so a diagonal drawn at 1:1 stays that
     #: diagonal at every zoom.
     line: tuple[float, float] | None = None
@@ -306,7 +368,7 @@ class Overlay:
     #: How a :attr:`line` ends: a ring of this radius in **image pixels**
     #: around the segment's far end -- the ``(dx, dy)`` end, not the one it
     #: starts from -- in the same stroke of the same pen. An **endcap**, not a
-    #: second mark: one overlay draws both, so the ring is where the line
+    #: second mark: one mark draws both, so the ring is where the line
     #: stops rather than something drawn near where it stops.
     #:
     #: The radius scales with the picture the way :attr:`line` does, and is
@@ -375,9 +437,10 @@ class GridMode(Enum):
         """The lattices to draw, as ``(cell side in image pixels, color)``, in
         paint order.
 
-        Coarsest last: where two levels coincide the structural line is the one
-        that has to survive, and painting it over the fine one is cheaper than
-        skipping those cells in the fine pass.
+        Coarsest last, and where two levels coincide the structural line is the
+        one that survives: the fine pass leaves out every line the structural
+        one draws, since a faded line laid over another would mix the two
+        rather than show the one that matters.
         """
         if self is GridMode.BLOCK:
             return ((8, GRID_FINE_COLOR), (16, GRID_STRUCTURE_COLOR))
@@ -386,7 +449,7 @@ class GridMode(Enum):
         return ()
 
 
-class Canvas(QWidget):
+class Canvas(ScreenRatio, QWidget):
     """Paints an image at a zoom off the ladder, with an optional two-level
     grid."""
 
@@ -425,13 +488,6 @@ class Canvas(QWidget):
     #: The drag ended there. Always follows a :attr:`drag_begun`, so a listener
     #: can hold state between the two without checking whether it is in one.
     drag_ended = Signal(QPoint)
-    #: The **middle** button was pressed on image pixel ``(x, y)``.
-    #:
-    #: Its own signal rather than a button argument on :attr:`clicked`, because
-    #: what the two mean has nothing in common: a left click is about the
-    #: document and this one is about a test run. Keeping them apart is also
-    #: what lets everything already listening to `clicked` stay unchanged.
-    middle_clicked = Signal(QPoint, Qt.KeyboardModifier)
     #: The **right** button was pressed and released without travelling: on
     #: image pixel ``(x, y)``, or on the surround with ``None`` for the pixel.
     #:
@@ -446,7 +502,7 @@ class Canvas(QWidget):
     #: began, for the reason :attr:`drag_begun` does. Its own signal rather
     #: than a button argument on `drag_begun`, because the two gestures share
     #: nothing: a left drag is a marquee or a stroke over the document, a
-    #: right drag catches a region to stamp with, and a button argument would
+    #: right drag grabs a rectangle to stamp with, and a button argument would
     #: put a branch in every listener that only ever wants one of them.
     right_drag_begun = Signal(QPoint, Qt.KeyboardModifier)
     #: The right drag reached image pixel ``(x, y)``, clamped into the picture
@@ -487,7 +543,14 @@ class Canvas(QWidget):
         super().__init__(parent)
         self._image = QImage()
         self._zoom = DEFAULT_ZOOM
+        # What the zoom lands on, on this screen: kept rather than recomputed,
+        # since every mark of every repaint asks it.
+        self._magnification = Magnification.of(DEFAULT_ZOOM, self.device_ratio)
         self._grid = GridMode.OFF
+        # The lattice's one period as a tile, with the strips that put back the
+        # lines along the picture's top and left edges, and what it was drawn
+        # for -- rebuilt only when the zoom, the ratio or the mode moves it.
+        self._grid_tile: tuple[object, QPixmap, QPixmap, QPixmap] | None = None
         # A screen is a property of the picture, not of the document: the canvas
         # is told how big the cells are and what to write in them, and never
         # what a screen means. An invalid size is "this picture has none",
@@ -497,13 +560,14 @@ class Canvas(QWidget):
         self._screen_labels = True
         self._screens_selectable = False
         self._show_screens = False
-        self._overlays: tuple[Overlay, ...] = ()
+        self._marks: tuple[Mark, ...] = ()
         # The gesture in progress: where the button went down, in widget
-        # coordinates, which button it was, what was held with it, and whether
+        # coordinates -- fractional, as Qt reports them on a scaled screen --
+        # which button it was, what was held with it, and whether
         # it has travelled far enough to be a drag. All of it is cleared on
         # release, so "no press" is one state rather than several that can
         # disagree -- and one gesture at a time, whichever button began it.
-        self._press: QPoint | None = None
+        self._press: QPointF | None = None
         self._button = Qt.MouseButton.LeftButton
         # And where it went down in the *picture*, resolved at the press rather
         # than at the release -- refused off the picture, and clamped into it
@@ -537,7 +601,25 @@ class Canvas(QWidget):
 
     @property
     def zoom(self) -> float:
+        """The step of the ladder the picture is at -- what the reader asked
+        for, and what the zoom box shows."""
         return self._zoom
+
+    @property
+    def magnification(self) -> Magnification:
+        """What :attr:`zoom` lands on, on this screen: the whole physical
+        pixels a game pixel is drawn over."""
+        return self._magnification
+
+    @property
+    def logical_zoom(self) -> float:
+        """Logical pixels per image pixel, as the picture is actually drawn.
+
+        :attr:`zoom` itself on an unscaled screen, and close to it on a scaled
+        one: whatever measures a distance on the picture in the widget's own
+        coordinates -- a scroll anchor, a grip's reach -- measures by this.
+        """
+        return self._magnification.logical
 
     def set_zoom(self, zoom: float) -> None:
         """Set the zoom, snapped to the nearest level on :data:`ZOOM_LEVELS`."""
@@ -545,22 +627,22 @@ class Canvas(QWidget):
         if zoom == self._zoom:
             return
         self._zoom = zoom
-        self._resize()
-        self.update()
+        self._refit()
         self.zoom_changed.emit(zoom)
 
-    def zoom_in(self) -> None:
-        self.set_zoom(zoom_level_after(self._zoom, +1))
-
-    def zoom_out(self) -> None:
-        self.set_zoom(zoom_level_after(self._zoom, -1))
+    def _refit(self) -> None:
+        """Land the zoom on the screen's physical pixels again, and take the
+        size that gives -- after a zoom, and when the screen's ratio changed."""
+        self._magnification = Magnification.of(self._zoom, self.device_ratio)
+        self._resize()
+        self.update()
 
     @property
-    def overlays(self) -> tuple[Overlay, ...]:
-        return self._overlays
+    def marks(self) -> tuple[Mark, ...]:
+        return self._marks
 
-    def set_overlays(self, overlays: Sequence[Overlay]) -> None:
-        """Stroke ``overlays`` over the picture, replacing whatever was there.
+    def set_marks(self, marks: Sequence[Mark]) -> None:
+        """Stroke ``marks`` over the picture, replacing whatever was there.
 
         The whole set at once, in paint order, because that is how the caller
         thinks about them: which box wins where two coincide is a decision about
@@ -569,7 +651,7 @@ class Canvas(QWidget):
         Cheap enough to re-send on every selection change - the picture itself is
         untouched, so nothing is re-rendered and nothing is copied.
         """
-        self._overlays = tuple(overlays)
+        self._marks = tuple(marks)
         self.update()
 
     @property
@@ -653,42 +735,56 @@ class Canvas(QWidget):
         """
         self._screens_selectable = selectable
 
-    def screen_at_label(self, pos: QPoint) -> int | None:
+    def screen_at_label(self, pos: QPoint | QPointF) -> int | None:
         """Which screen's number box covers widget position ``pos``, or
         ``None`` -- for a position on no box, and for a picture whose labels
         are not being drawn at all.
 
         Measured from the same font and the same arithmetic that draws them
-        (:func:`label_box`), because a target the eye cannot see is worse than
-        no target: the box is only a handle if it is exactly the thing that
-        looks like one.
+        (:func:`label_box`, :meth:`_screen_corner`), because a hit area the eye
+        cannot see is worse than none: the box is only a handle if it is
+        exactly the thing that looks like one.
         """
         if not (self._show_screens and self._screen_labels and self._screen.isValid()):
             return None
-        if not self.rect().contains(pos):
+        image = self.image_pos(pos)
+        if image is None:
             return None
-        step_x = max(1, round(self._screen.width() * self._zoom))
-        step_y = max(1, round(self._screen.height() * self._zoom))
-        left = (pos.x() // step_x) * step_x
-        top = (pos.y() // step_y) * step_y
-        screen = (top // step_y) * self._screens_across(step_x) + left // step_x
+        column = image.x() // max(1, self._screen.width())
+        row = image.y() // max(1, self._screen.height())
+        screen = row * self._screens_across() + column
+        left, top = self._screen_corner(column, row)
         box = label_box(
             self._label_metrics(), self._screen_label_text(screen), left, top
         )
-        return screen if box.contains(pos) else None
+        return screen if _holds(box, pos) else None
 
-    def _screens_across(self, step_x: int) -> int:
+    def _screens_across(self) -> int:
         """Screens per row of the picture, which is how a cell's column and row
         become the one number the level counts in."""
-        return max(1, -(-self.width() // step_x))
+        return max(1, -(-self._image.width() // max(1, self._screen.width())))
+
+    def _screen_corner(self, column: int, row: int) -> tuple[int, int]:
+        """The logical corner a screen's label hangs from: the line on its
+        left and top edges, as :func:`label_box` takes them."""
+        mag = self._magnification
+        return (
+            self._after_line(mag.edge(column * self._screen.width())),
+            self._after_line(mag.edge(row * self._screen.height())),
+        )
+
+    def _after_line(self, physical: int) -> int:
+        """The logical edge a label inside a line at ``physical`` hangs from:
+        one short of the first logical pixel wholly past the line, which is
+        where :func:`label_box` puts the box. The line's own column on an
+        unscaled screen."""
+        return self._magnification.logical_ceil(physical + 1) - 1
 
     def _label_metrics(self) -> QFontMetrics:
         """The font the labels are drawn in, measured. The widget's own at the
         labels' fixed point size -- what a painter would hand back, asked for
         without one."""
-        font = QFont(self.font())
-        font.setPointSize(LABEL_POINT_SIZE)
-        return QFontMetrics(font)
+        return QFontMetrics(_label_font(self.font()))
 
     def _screen_label_text(self, screen: int) -> str:
         """What one screen's box says: its number, and its note where it has
@@ -705,31 +801,41 @@ class Canvas(QWidget):
         widget's actual geometry, and a hint alone leaves the canvas stretched to
         the viewport with the image floating in a corner.
 
-        Rounded **up**, which only matters at a reducing zoom: half of an odd
-        width is not a whole number of device pixels, and rounding down would
-        leave the image's last column with nowhere to be drawn.
+        Every logical pixel the picture's last physical one reaches into
+        (:meth:`Magnification.extent`): on a scaled screen a whole physical
+        zoom is rarely a whole logical one, and rounding down would leave the
+        last column with nowhere to be drawn.
         """
+        mag = self._magnification
         self.setFixedSize(
             QSize(
-                max(1, ceil(self._image.width() * self._zoom)),
-                max(1, ceil(self._image.height() * self._zoom)),
+                max(1, mag.extent(self._image.width())),
+                max(1, mag.extent(self._image.height())),
             )
         )
 
-    def image_pos(self, pos: QPoint) -> QPoint | None:
+    def image_pos(self, pos: QPoint | QPointF) -> QPoint | None:
         """Map a widget position to an image pixel, or ``None`` if it is outside
         the painted area.
 
-        At a reducing zoom several image pixels share one device pixel, and this
-        answers with the first of them - the one actually painted there, since
-        nearest-neighbour keeps that one and drops the rest.
+        **The one hit-test.** Every gesture that names a pixel -- a click, a
+        hover, a drag, a resize grip, the eyedropper, a screen's label -- comes
+        through here or :meth:`image_pos_within`, and both are the exact inverse
+        of the draw (:meth:`Magnification.pixel`): the physical pixel under the
+        point, then the image pixel drawn over it. Fractional positions are
+        taken as they are, which on a scaled screen is the only way to tell two
+        physical pixels of one logical one apart.
+
+        At a reducing zoom several image pixels share one physical pixel, and
+        this answers with the first of them.
         """
-        x, y = floor(pos.x() / self._zoom), floor(pos.y() / self._zoom)
+        mag = self._magnification
+        x, y = mag.pixel(pos.x()), mag.pixel(pos.y())
         if 0 <= x < self._image.width() and 0 <= y < self._image.height():
             return QPoint(x, y)
         return None
 
-    def image_pos_within(self, pos: QPoint) -> QPoint:
+    def image_pos_within(self, pos: QPoint | QPointF) -> QPoint:
         """The same, held inside the picture instead of refused.
 
         What a *drag* needs, and the reason the two are separate: a press has to
@@ -739,26 +845,31 @@ class Canvas(QWidget):
 
         An empty image has no pixel to clamp to, and answers with its origin.
         """
+        mag = self._magnification
         return QPoint(
-            max(0, min(self._image.width() - 1, floor(pos.x() / self._zoom))),
-            max(0, min(self._image.height() - 1, floor(pos.y() / self._zoom))),
+            max(0, min(self._image.width() - 1, mag.pixel(pos.x()))),
+            max(0, min(self._image.height() - 1, mag.pixel(pos.y()))),
+        )
+
+    def widget_rect(self, source: QRect) -> QRectF:
+        """A rectangle of image pixels where it is drawn, in the widget's own
+        logical coordinates -- exactly, fractions and all, which on a scaled
+        screen a whole-pixel rectangle cannot say."""
+        box = self._device_rect(source)
+        ratio = self._magnification.ratio
+        return QRectF(
+            box.x() / ratio, box.y() / ratio, box.width() / ratio, box.height() / ratio
         )
 
     def _device_rect(self, source: QRect) -> QRect:
-        """A rectangle of image pixels, as the device rectangle it covers.
+        """A rectangle of image pixels, as the **physical** rectangle its draw
+        covers.
 
         Each edge is rounded on its own and the far one is derived from the near
-        one, so a fractional zoom cannot round one rectangle's width up while its
+        one, so a reducing zoom cannot round one rectangle's width up while its
         neighbour's near edge rounds down and leave a seam between two repaints.
         """
-        left = round(source.left() * self._zoom)
-        top = round(source.top() * self._zoom)
-        return QRect(
-            left,
-            top,
-            round((source.left() + source.width()) * self._zoom) - left,
-            round((source.top() + source.height()) * self._zoom) - top,
-        )
+        return physical_rect(self._magnification, source)
 
     # -- painting -----------------------------------------------------------
 
@@ -776,131 +887,339 @@ class Canvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         # Draw only the exposed region, scaled from the source rectangle it came
         # from. Blitting the whole image on every partial repaint costs the full
-        # rescale for a few dirty rows.
+        # rescale for a few dirty rows. Through a transform rather than into a
+        # target rectangle, which is what puts every image pixel on exactly the
+        # same whole number of physical pixels on a scaled screen too.
+        mag = self._magnification
         target = event.rect().intersected(self.rect())
-        source = QRect(
-            floor(target.left() / self._zoom),
-            floor(target.top() / self._zoom),
-            ceil(target.width() / self._zoom) + 1,
-            ceil(target.height() / self._zoom) + 1,
-        ).intersected(self._image.rect())
-        painter.drawImage(self._device_rect(source), self._image, source)
-        if self._zoom >= MIN_GRID_ZOOM:
-            self._draw_grid(painter, target)
-        if self._show_screens and self._screen.isValid():
-            self._draw_screens(painter, target)
-        # Last, over both grids: an overlay marks one particular thing in the
+        area = physical_area(mag, target)
+        first = QPoint(
+            mag.pixel_of_physical(area.left()), mag.pixel_of_physical(area.top())
+        )
+        last = QPoint(
+            mag.pixel_of_physical(area.right() + 1),
+            mag.pixel_of_physical(area.bottom() + 1),
+        )
+        source = QRect(first, last).intersected(self._image.rect())
+        draw_magnified(painter, mag, self._image, source)
+        # The marks below sit on the picture's edges, which on a scaled screen
+        # fall between logical pixels: they are placed and stroked in physical
+        # ones, so a one-pixel line is one physical pixel and lands on the edge
+        # it marks rather than beside it.
+        with physical_pixels(painter, mag.ratio):
+            self._draw_grid(painter, area)
+            if self._show_screens and self._screen.isValid():
+                self._draw_lattice(
+                    painter,
+                    area,
+                    self._screen.width(),
+                    self._screen.height(),
+                    SCREEN_LINE_COLOR,
+                )
+        if self._show_screens and self._screen.isValid() and self._screen_labels:
+            self._draw_screen_labels(painter, area)
+        # Last, over both grids: a mark singles out one particular thing in the
         # level, and a lattice line through the box around it would read as part
         # of the box.
-        if self._overlays:
-            self._draw_overlays(painter, target)
+        if self._marks:
+            self._draw_marks(painter, target)
+
+    def grid_lattices(self) -> tuple[tuple[int, QColor], ...]:
+        """The lattices the grid draws at this zoom, as ``(cell side in image
+        pixels, color)``, fine first -- each faded by its cell's size in
+        physical pixels (:func:`grid_alpha`), and left out where it would be
+        too faint to see or where its cells are not a whole number of physical
+        pixels and the lines would land unevenly."""
+        mag = self._magnification
+        drawn: list[tuple[int, QColor]] = []
+        for cell, color in self._grid.levels:
+            if not mag.whole(cell):
+                continue
+            alpha = grid_alpha(mag.edge(cell))
+            if not alpha:
+                continue
+            faded = QColor(color)
+            faded.setAlpha(alpha * color.alpha() // 255)
+            drawn.append((cell, faded))
+        return tuple(drawn)
 
     def _draw_grid(self, painter: QPainter, area: QRect) -> None:
-        """Draw the current mode's lattices over the exposed rect."""
-        for cell, color in self._grid.levels:
-            # Whole device pixels: the lattice is only drawn from 1x up, where
-            # the zoom is a whole multiple, but a line is placed by counting and
-            # counting is done in integers.
-            step = round(cell * self._zoom)
-            painter.setPen(QPen(color, 1))
-            self._draw_lattice(painter, area, step, step)
+        """Draw the current mode's lattices over ``area``, in physical pixels.
+
+        The fine level leaves out the lines the structural one draws: faded,
+        two lines on one column would mix rather than show the one that
+        matters.
+
+        One period of the whole lattice is a tile (:meth:`_grid_pattern`),
+        repeated over the area anchored on the picture's corner -- inset by a
+        pixel, since the picture's own top and left edges carry no line, with
+        the two edge strips putting back the lines that cross them.
+        """
+        lattices = self.grid_lattices()
+        if not lattices:
+            return
+        mag = self._magnification
+        period = mag.edge(lcm(*(cell for cell, _ in lattices)))
+        if period > GRID_PATTERN_MAX:
+            for at, (cell, color) in enumerate(lattices):
+                coarser = tuple(other for other, _ in lattices[at + 1 :])
+                self._draw_lattice(painter, area, cell, cell, color, skip=coarser)
+            return
+        tile, top, left = self._grid_pattern(lattices, period)
+        span_w = mag.edge(self._image.width())
+        span_h = mag.edge(self._image.height())
+        inside = area.intersected(QRect(1, 1, span_w - 1, span_h - 1))
+        if not inside.isEmpty():
+            painter.drawTiledPixmap(
+                inside, tile, QPoint(inside.x() % period, inside.y() % period)
+            )
+        if area.top() == 0 and span_w > 1:
+            strip = QRect(QPoint(max(1, area.left()), 0), QPoint(area.right(), 0))
+            strip = strip.intersected(QRect(1, 0, span_w - 1, 1))
+            if not strip.isEmpty():
+                painter.drawTiledPixmap(strip, top, QPoint(strip.x() % period, 0))
+        if area.left() == 0 and span_h > 1:
+            strip = QRect(QPoint(0, max(1, area.top())), QPoint(0, area.bottom()))
+            strip = strip.intersected(QRect(0, 1, 1, span_h - 1))
+            if not strip.isEmpty():
+                painter.drawTiledPixmap(strip, left, QPoint(0, strip.y() % period))
+
+    def _grid_pattern(
+        self, lattices: tuple[tuple[int, QColor], ...], period: int
+    ) -> tuple[QPixmap, QPixmap, QPixmap]:
+        """One ``period`` (physical pixels) of the lattice as a tile, and the
+        strips of it the picture's top and left edges take: the lines that
+        cross each edge, without the one along it.
+
+        Filled by replacing rather than blending, so where two lines cross the
+        pixel is the later lattice's colour once -- not a faded line laid over
+        another, which would be darker than either.
+        """
+        key = (lattices, self._magnification, period)
+        held = self._grid_tile
+        if held is not None and held[0] == key:
+            return held[1], held[2], held[3]
+        mag = self._magnification
+        image = QImage(period, period, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        for at, (cell, color) in enumerate(lattices):
+            coarser = [mag.edge(other) for other, _ in lattices[at + 1 :]]
+            step = mag.edge(cell)
+            for offset in range(0, period, step):
+                if any(offset % other == 0 for other in coarser):
+                    continue
+                painter.fillRect(QRect(offset, 0, 1, period), color)
+                painter.fillRect(QRect(0, offset, period, 1), color)
+        painter.end()
+        # Row and column 1 carry only the lines that cross them: no lattice is
+        # drawn with cells under four physical pixels (`grid_alpha`).
+        tile = QPixmap.fromImage(image)
+        top = QPixmap.fromImage(image.copy(0, 1, period, 1))
+        left = QPixmap.fromImage(image.copy(1, 0, 1, period))
+        self._grid_tile = (key, tile, top, left)
+        return tile, top, left
 
     def _draw_lattice(
-        self, painter: QPainter, area: QRect, step_x: int, step_y: int
+        self,
+        painter: QPainter,
+        area: QRect,
+        cell_x: int,
+        cell_y: int,
+        color: QColor,
+        skip: tuple[int, ...] = (),
     ) -> None:
-        """Rule the exposed rect every ``step_x`` and ``step_y`` device pixels,
-        in whatever pen the painter is holding.
+        """Rule ``area`` (physical pixels) every ``cell_x`` and ``cell_y``
+        **image** pixels in ``color`` -- each line on the physical edge the
+        picture's own pixel lands on, one physical pixel wide, and none on a
+        multiple of a ``skip`` cell, which a coarser lattice draws instead.
+        Filled rather than stroked: a translucent stroke costs several times
+        the fill of the same pixels.
 
         Starts at the first line inside ``area`` rather than at zero: on a large
         image most of the lattice is scrolled out of view. The lines *on* the
-        widget's own edges are skipped -- there is nothing on the far side of
+        picture's own edges are skipped -- there is nothing on the far side of
         one to separate it from.
         """
-        width, height = self.width(), self.height()
-        for x in range(area.left() - area.left() % step_x, area.right() + 1, step_x):
-            if 0 < x < width:
-                painter.drawLine(x, area.top(), x, area.bottom())
-        for y in range(area.top() - area.top() % step_y, area.bottom() + 1, step_y):
-            if 0 < y < height:
-                painter.drawLine(area.left(), y, area.right(), y)
+        mag = self._magnification
+        width, height = self._image.width(), self._image.height()
+        for cell, span, low, high, vertical in (
+            (cell_x, width, area.left(), area.right(), True),
+            (cell_y, height, area.top(), area.bottom(), False),
+        ):
+            cell = max(1, cell)
+            start = max(1, mag.pixel_of_physical(low) // cell)
+            stop = mag.pixel_of_physical(high) // cell + 1
+            for line in range(start, stop + 1):
+                at = line * cell
+                if at >= span or any(at % other == 0 for other in skip):
+                    continue
+                edge = mag.edge(at)
+                if not low <= edge <= high:
+                    continue
+                if vertical:
+                    painter.fillRect(QRect(edge, area.top(), 1, area.height()), color)
+                else:
+                    painter.fillRect(QRect(area.left(), edge, area.width(), 1), color)
 
-    def _draw_overlays(self, painter: QPainter, area: QRect) -> None:
-        """Stroke each overlay's rectangle over the exposed rect.
+    def _draw_marks(self, painter: QPainter, area: QRect) -> None:
+        """Stroke each mark's rectangle over the exposed rect.
 
         Pens are one device pixel wide and are never scaled, which is the whole
         point of drawing these here rather than into the picture: an outline
         painted into the image at 1:1 loses three quarters of itself the moment
         the picture is drawn at a quarter, and the zoom that fits a whole level
         on screen is exactly the one an object box is wanted at.
+
+        A device pixel is a **physical** one. The strokes, the traced outlines
+        and the ghosted pictures sit on the picture's own edges, so they are
+        placed and drawn with the screen's scale undone and land on those
+        edges on a scaled screen too. The labels and the antialiased marks --
+        an arrow, a segment, a wedge -- are drawn in logical pixels at the same
+        places, so text keeps its size and a floor keeps its meaning.
+
+        A mark is skipped where nothing it *draws* falls in ``area`` --
+        measured by :meth:`_footprint`, not by its rectangle. The widget paints
+        opaquely, so a scroll repaints only the strip it exposed, and a mark
+        that reaches past its rectangle -- a label's box, a line's end -- has
+        to be redrawn there whether or not the rectangle is.
         """
-        for overlay in self._overlays:
+        mag = self._magnification
+        metrics: QFontMetrics | None = None
+        for mark in self._marks:
             # Device pixels, unscaled: an inset separates the two lines of one
             # mark, and a magnified gap between them is not that mark magnified.
-            inset = overlay.inset
+            inset = mark.inset
+            box = self._device_rect(mark.rect)
             # Qt strokes a rectangle *through* the far edge of the QRect it is
             # given, one pixel past the box; taking that pixel back keeps the
             # outline inside the thing it is outlining.
-            rect = self._device_rect(overlay.rect).adjusted(
-                inset, inset, -inset - 1, -inset - 1
-            )
-            if rect.width() < 0 or rect.height() < 0 or not rect.intersects(area):
+            rect = box.adjusted(inset, inset, -inset - 1, -inset - 1)
+            if rect.width() < 0 or rect.height() < 0:
                 continue
-            if overlay.image is not None and not overlay.image.isNull():
+            if mark.label and metrics is None:
+                metrics = self._label_metrics()
+            if not self._footprint(mark, rect, metrics).intersects(area):
+                continue
+            if mark.image is not None and not mark.image.isNull():
                 # Under the line, so an outline is never half-hidden by the
                 # picture it surrounds. Nearest-neighbour and stated, for the
                 # reason `paintEvent` states it for the level itself.
-                painter.setOpacity(overlay.opacity)
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-                painter.drawImage(self._device_rect(overlay.rect), overlay.image)
-                painter.setOpacity(1.0)
-            if overlay.label:
+                with physical_pixels(painter, mag.ratio):
+                    painter.setOpacity(mark.opacity)
+                    painter.setRenderHint(
+                        QPainter.RenderHint.SmoothPixmapTransform, False
+                    )
+                    painter.drawImage(box, mark.image)
+            if mark.label:
+                edge_x, edge_y = self._label_edges(mark, rect)
                 draw_label(
                     painter,
-                    overlay.label,
-                    rect.right() if overlay.label_right else rect.left(),
-                    rect.bottom() if overlay.label_bottom else rect.top(),
-                    overlay.color,
-                    bottom=overlay.label_bottom,
-                    right=overlay.label_right,
+                    mark.label,
+                    edge_x,
+                    edge_y,
+                    mark.color,
+                    bottom=mark.label_bottom,
+                    right=mark.label_right,
                 )
                 continue
-            pen = QPen(overlay.color, overlay.width)
-            if overlay.dash:
+            pen = QPen(mark.color, mark.width)
+            if mark.dash:
                 # In pen widths, which is device pixels here, so the pattern is
                 # the same rhythm wherever the picture is scrolled to.
-                dash = self._overlay_scale(overlay.dash, floor=2)
+                dash = self._mark_scale(mark.dash, floor=2)
                 pen.setDashPattern((dash, dash))
                 pen.setCapStyle(Qt.PenCapStyle.FlatCap)
             painter.setPen(pen)
-            if overlay.wedge:
+            if mark.wedge:
                 self._draw_wedge(
                     painter,
-                    overlay.wedge * self._zoom,
-                    self._device_rect(overlay.rect),
-                    overlay.color,
+                    mark.wedge * mag.logical,
+                    self._logical_box(box),
+                    mark.color,
                 )
-            elif overlay.arrow is not None:
-                self._draw_arrow(
-                    painter, overlay.arrow, self._device_rect(overlay.rect)
-                )
-            elif overlay.line is not None:
+            elif mark.arrow is not None:
+                self._draw_arrow(painter, mark.arrow, self._logical_box(box))
+            elif mark.line is not None:
                 self._draw_segment(
-                    painter, overlay.line, overlay.rect, overlay.line_cap
+                    painter, mark.line, self._logical_box(box), mark.line_cap
                 )
-            elif overlay.cells:
-                painter.drawPath(self._outline_of(overlay.cells))
             else:
-                painter.drawRect(rect)
+                with physical_pixels(painter, mag.ratio):
+                    if mark.cells:
+                        painter.drawPath(self._outline_of(mark.cells))
+                    else:
+                        painter.drawRect(rect)
+
+    def _logical_box(self, box: QRect) -> QRectF:
+        """A physical rectangle in the widget's logical coordinates, exactly --
+        where an antialiased mark is laid out."""
+        ratio = self._magnification.ratio
+        return QRectF(
+            box.x() / ratio, box.y() / ratio, box.width() / ratio, box.height() / ratio
+        )
+
+    def _label_edges(self, mark: Mark, rect: QRect) -> tuple[int, int]:
+        """The logical edges a mark's label hangs from, given the physical
+        rectangle its outline is stroked on: just inside the stroke at the
+        near corner, just short of it at the far one -- the stroke's own
+        column and row on an unscaled screen."""
+        mag = self._magnification
+        edge_x = (
+            mag.logical_floor(rect.right())
+            if mark.label_right
+            else self._after_line(rect.left())
+        )
+        edge_y = (
+            mag.logical_floor(rect.bottom())
+            if mark.label_bottom
+            else self._after_line(rect.top())
+        )
+        return edge_x, edge_y
+
+    def _footprint(
+        self, mark: Mark, rect: QRect, metrics: QFontMetrics | None
+    ) -> QRect:
+        """The logical pixels ``mark`` draws on -- what culling asks about.
+
+        ``rect`` is the inset physical rectangle the outline is stroked on. A
+        label hangs its box off a corner of it and is as wide as its text; a
+        line runs its extent through the centre and ends in a ring; every
+        other mark stays inside the rectangle it is given.
+        """
+        mag = self._magnification
+        if mark.label:
+            assert metrics is not None
+            edge_x, edge_y = self._label_edges(mark, rect)
+            return label_box(
+                metrics,
+                mark.label,
+                edge_x,
+                edge_y,
+                bottom=mark.label_bottom,
+                right=mark.label_right,
+            )
+        if mark.line is not None:
+            device = logical_rect(mag, self._device_rect(mark.rect))
+            half_x = abs(mark.line[0]) * mag.logical / 2
+            half_y = abs(mark.line[1]) * mag.logical / 2
+            reach = 0.0
+            if mark.line_cap:
+                reach = max(CAP_FLOOR, mark.line_cap * mag.logical)
+            grow = ceil(max(half_x, half_y) + reach + mark.width)
+            return device.adjusted(-grow, -grow, grow, grow)
+        return logical_rect(mag, rect.adjusted(0, 0, 1, 1))
 
     def _draw_segment(
         self,
         painter: QPainter,
         extent: tuple[float, float],
-        rect: QRect,
+        box: QRectF,
         cap: float = 0.0,
     ) -> None:
-        """A straight stroke of ``extent`` image pixels through ``rect``'s
-        centre -- an :attr:`Overlay.line` -- ending in a ring of ``cap``
+        """A straight stroke of ``extent`` image pixels through ``box``'s
+        centre -- a :attr:`Mark.line` -- ending in a ring of ``cap``
         image pixels where it stops.
 
         Antialiased for the arrow's reason: most of what this draws is
@@ -909,12 +1228,10 @@ class Canvas(QWidget):
         the two share a centre by construction, and nothing can order them
         apart or give one a colour the other has not got.
         """
-        device = self._device_rect(rect)
-        center = QPointF(
-            device.x() + device.width() / 2, device.y() + device.height() / 2
-        )
-        half_x = extent[0] * self._zoom / 2
-        half_y = extent[1] * self._zoom / 2
+        zoom = self._magnification.logical
+        center = box.center()
+        half_x = extent[0] * zoom / 2
+        half_y = extent[1] * zoom / 2
         pen = painter.pen()
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
@@ -922,17 +1239,17 @@ class Canvas(QWidget):
         far = QPointF(center.x() + half_x, center.y() + half_y)
         painter.drawLine(QPointF(center.x() - half_x, center.y() - half_y), far)
         if cap:
-            reach = max(CAP_FLOOR, cap * self._zoom)
+            reach = max(CAP_FLOOR, cap * zoom)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(far, reach, reach)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     @staticmethod
     def _draw_wedge(
-        painter: QPainter, reach: float, rect: QRect, color: QColor
+        painter: QPainter, reach: float, box: QRectF, color: QColor
     ) -> None:
-        """A filled right triangle in ``rect``'s top-right corner, its legs
-        ``reach`` device pixels long -- an :attr:`Overlay.wedge`.
+        """A filled right triangle in ``box``'s top-right corner, its legs
+        ``reach`` logical pixels long -- a :attr:`Mark.wedge`.
 
         The same treatment the tile palette paints into a thumbnail's corner,
         so one shape means one thing in both keys: the fill over a hairline
@@ -945,8 +1262,8 @@ class Canvas(QWidget):
         pixels of triangle is most of the triangle: what has to survive the
         reducing zooms is the hue, not the edge around it.
         """
-        reach = max(WEDGE_FLOOR, min(reach, rect.width(), rect.height()))
-        right, top = rect.right() + 1.0, float(rect.top())
+        reach = max(WEDGE_FLOOR, min(reach, box.width(), box.height()))
+        right, top = box.x() + box.width(), box.y()
         wedge = QPolygonF(
             [
                 QPointF(right - reach, top),
@@ -965,16 +1282,16 @@ class Canvas(QWidget):
 
     @staticmethod
     def _draw_arrow(
-        painter: QPainter, direction: tuple[float, float], rect: QRect
+        painter: QPainter, direction: tuple[float, float], box: QRectF
     ) -> None:
-        """A small vector arrow filling ``rect``: a shaft with an open head,
+        """A small vector arrow filling ``box``: a shaft with an open head,
         pointing along ``direction``.
 
         Antialiased, unlike the rectangle strokes: a diagonal head stroke
-        aliases into stairsteps at the one-pixel weights overlays draw at,
+        aliases into stairsteps at the one-pixel weights marks draw at,
         where a rectangle's axis-aligned lines cannot. The geometry scales
-        with the picture -- the rect is image pixels like every overlay's --
-        while the stroke keeps the overlay's fixed weight, which is what
+        with the picture -- the rect is image pixels like every mark's --
+        while the stroke keeps the mark's fixed weight, which is what
         makes it read as a mark about the map rather than pixels in it.
         """
         dx, dy = direction
@@ -982,9 +1299,9 @@ class Canvas(QWidget):
         if not length:
             return
         dx, dy = dx / length, dy / length
-        center = QPointF(rect.x() + rect.width() / 2, rect.y() + rect.height() / 2)
+        center = box.center()
         # Held to a floor so the reducing zooms leave a mark, not a speck.
-        half = max(2.5, min(rect.width(), rect.height()) / 2)
+        half = max(2.5, min(box.width(), box.height()) / 2)
         tip = QPointF(center.x() + dx * half, center.y() + dy * half)
         pen = painter.pen()
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -1004,14 +1321,14 @@ class Canvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def _outline_of(self, cells: tuple[QRect, ...]) -> QPainterPath:
-        """The boundary of a set of blocks, in device pixels.
+        """The boundary of a set of blocks, in physical pixels.
 
         United as a path rather than stroked cell by cell, so the edges two
         neighbouring blocks share are not drawn: a run of forty ledge blocks is
         one outline, not forty boxes. ``simplified`` is what merges them.
 
         The line lands on the union's outer edge rather than one pixel inside
-        it, unlike a rectangle overlay -- which is the right reading for an
+        it, unlike a rectangle mark -- which is the right reading for an
         outline that surrounds a region rather than marking one rectangle.
         """
         path = QPainterPath()
@@ -1019,46 +1336,49 @@ class Canvas(QWidget):
             path.addRect(self._device_rect(cell))
         return path.simplified()
 
-    def _overlay_scale(self, length: int, floor: int = 1) -> int:
-        """An overlay length in image pixels, in device pixels.
+    def _mark_scale(self, length: int, floor: int = 1) -> int:
+        """A mark length in image pixels, in physical pixels.
 
-        Scaled with the picture so a magnified overlay keeps its proportions,
+        Scaled with the picture so a magnified mark keeps its proportions,
         but never below ``floor``: the reducing zooms would otherwise round a
         dash away to nothing, which is the failure this whole path exists to
         avoid.
         """
-        return max(floor, round(length * self._zoom)) if length else 0
+        return max(floor, self._magnification.edge(length)) if length else 0
 
-    def _draw_screens(self, painter: QPainter, area: QRect) -> None:
-        """Draw the screen boundaries, and their numbers if the cells carry
-        them, over the exposed rect.
+    def _draw_screen_labels(self, painter: QPainter, area: QRect) -> None:
+        """The screens' numbers, each in the corner its lines meet at, over
+        ``area`` (physical pixels).
 
         Not suppressed at low zoom, unlike the lattice: one line every 256
         pixels of level is still sparse at a quarter, and the zooms that fit a
         whole level on screen are exactly where its boundaries matter most.
+        The lines themselves are :meth:`_draw_lattice`'s, in physical pixels;
+        the labels are text and keep the widget's logical size, hung from the
+        logical corner just inside those lines (:meth:`_screen_corner`) --
+        which is also what :meth:`screen_at_label` aims at.
         """
-        # A screen is 256 pixels, so even the quarter step leaves 64 device
-        # pixels between lines - room for the label, and never the zero that
-        # would make the counting below a division by nothing.
-        step_x = max(1, round(self._screen.width() * self._zoom))
-        step_y = max(1, round(self._screen.height() * self._zoom))
-
-        painter.setPen(QPen(SCREEN_LINE_COLOR, 1))
-        self._draw_lattice(painter, area, step_x, step_y)
-        if not self._screen_labels:
-            return
-
-        across = self._screens_across(step_x)
+        mag = self._magnification
+        across = self._screens_across()
         font = painter.font()
         font.setPointSize(LABEL_POINT_SIZE)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        lefts = range(area.left() - area.left() % step_x, area.right() + 1, step_x)
-        tops = range(area.top() - area.top() % step_y, area.bottom() + 1, step_y)
-        for left in lefts:
-            for top in tops:
-                screen = (top // step_y) * across + left // step_x
-                self._draw_screen_label(painter, metrics, screen, left, top)
+        width, height = self._screen.width(), self._screen.height()
+        columns = range(
+            mag.pixel_of_physical(area.left()) // width,
+            mag.pixel_of_physical(area.right()) // width + 1,
+        )
+        rows = range(
+            mag.pixel_of_physical(area.top()) // height,
+            mag.pixel_of_physical(area.bottom()) // height + 1,
+        )
+        for column in columns:
+            for row in rows:
+                left, top = self._screen_corner(column, row)
+                self._draw_screen_label(
+                    painter, metrics, row * across + column, left, top
+                )
 
     def _draw_screen_label(
         self, painter: QPainter, metrics, screen: int, left: int, top: int
@@ -1078,12 +1398,15 @@ class Canvas(QWidget):
             SCREEN_LINE_COLOR if note is None else SCREEN_NOTE_COLOR,
             metrics=metrics,
         )
-        painter.setPen(QPen(SCREEN_LINE_COLOR, 1))
 
     # -- input --------------------------------------------------------------
 
+    # Every handler hands on the position as Qt reports it, fractions and all:
+    # on a scaled screen two physical pixels share a logical one, and rounding
+    # the point first would aim a click at the pixel beside the one under it.
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        self.move_to(event.position().toPoint())
+        self.move_to(event.position())
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         # The two side buttons are nobody's here: they walk the trail, which is
@@ -1092,7 +1415,7 @@ class Canvas(QWidget):
         if event.button() in SIDE_BUTTONS:
             event.ignore()
             return
-        self.press_at(event.position().toPoint(), event.button(), event.modifiers())
+        self.press_at(event.position(), event.button(), event.modifiers())
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         # Declined here for the reason a press is, and it is the *second* tap
@@ -1101,12 +1424,10 @@ class Canvas(QWidget):
         if event.button() in SIDE_BUTTONS:
             event.ignore()
             return
-        self.double_click_at(
-            event.position().toPoint(), event.button(), event.modifiers()
-        )
+        self.double_click_at(event.position(), event.button(), event.modifiers())
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        self.release_at(event.position().toPoint(), event.button())
+        self.release_at(event.position(), event.button())
 
     # The three below are public because the widget is not the whole surface: the
     # canvas is exactly as big as its image, so the gray around a level belongs
@@ -1116,7 +1437,7 @@ class Canvas(QWidget):
 
     def press_at(
         self,
-        pos: QPoint,
+        pos: QPoint | QPointF,
         button: Qt.MouseButton,
         modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
     ) -> None:
@@ -1125,12 +1446,10 @@ class Canvas(QWidget):
         Nothing is emitted yet for a left or right press, because what either
         *is* is not known until it ends: a press that stays put is a click and
         one that travels is a drag, and the difference is only visible in
-        hindsight. The middle button has no such ambiguity and is reported at
-        once.
+        hindsight. The middle button is the view's, which pans with it, and
+        is dropped here.
 
-        A middle click off the picture is dropped rather than reported: it
-        names a place to put something, and there is no place out there. A
-        right press is tracked wherever it lands, with no pixel when it has
+        A right press is tracked wherever it lands, with no pixel when it has
         none: picking up nothing is how a tool is put down, and the surround
         is the reliable place to find nothing.
 
@@ -1141,15 +1460,10 @@ class Canvas(QWidget):
         """
         if self._press is not None:
             return
-        if button == Qt.MouseButton.MiddleButton:
-            image = self.image_pos(pos)
-            if image is not None:
-                self.middle_clicked.emit(image, modifiers)
-            return
         if button not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             return
         self._button = button
-        self._press = pos
+        self._press = QPointF(pos)
         self._press_at = self.image_pos(pos)
         self._press_within = self.image_pos_within(pos)
         self._modifiers = modifiers
@@ -1157,7 +1471,7 @@ class Canvas(QWidget):
 
     def double_click_at(
         self,
-        pos: QPoint,
+        pos: QPoint | QPointF,
         button: Qt.MouseButton = Qt.MouseButton.LeftButton,
         modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
     ) -> None:
@@ -1186,7 +1500,7 @@ class Canvas(QWidget):
                 self.double_clicked.emit(image, modifiers)
         self.press_at(pos, button, modifiers)
 
-    def move_to(self, pos: QPoint) -> None:
+    def move_to(self, pos: QPoint | QPointF) -> None:
         """Follow the pointer to widget position ``pos``.
 
         Two things at once, because one movement is both: the hover readout
@@ -1204,7 +1518,7 @@ class Canvas(QWidget):
         if self._press is None:
             return
         if not self._dragging:
-            travelled = pos - self._press
+            travelled = QPointF(pos) - self._press
             if max(abs(travelled.x()), abs(travelled.y())) < DRAG_THRESHOLD:
                 return
             self._dragging = True
@@ -1217,7 +1531,9 @@ class Canvas(QWidget):
         else:
             self.drag_moved.emit(self.image_pos_within(pos))
 
-    def release_at(self, pos: QPoint, button: Qt.MouseButton | None = None) -> None:
+    def release_at(
+        self, pos: QPoint | QPointF, button: Qt.MouseButton | None = None
+    ) -> None:
         """End the gesture: a drag if it travelled, and a click if it did not.
 
         Only the button that began the gesture may end it: the release of a

@@ -69,11 +69,12 @@ the macro**, against the gap to whatever the map places next. See
 **Unless the level banks are managed**, which is the ``managed-level-memory``
 feature (``Config/ManagedLevelMemory.asm``): then the seven level macros of
 banks ``$06`` and ``$07`` emit their streams end to end into four runs --
-:data:`PACKING_RUNS`, and the level bank behind them (:func:`runs_for`) -- a
-stream that would run past the end of one moving to the next, and what bounds
-an edit is the whole of them. :func:`pack` is that packer's arithmetic, run
-over the same insertions in the same order, so a save can be priced exactly
-where a build would refuse it.
+:data:`PACKING_RUNS`, and the level bank behind them (:func:`runs_for`) --
+and on into the level streams' banks the build reserves past the growable
+runs (``Config/LevelStreamsBank.asm``), a stream that would run past the end
+of one moving to the next, and what bounds an edit is the whole of them.
+:func:`pack` is that packer's arithmetic, run over the same insertions in the
+same order, so a save can be priced exactly where a build would refuse it.
 """
 
 # Nine of the 437 insertions name a target other than ``SMW_U`` and so resolve to
@@ -92,10 +93,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import rom_map
-from .asm_defines import define
+from .asm_defines import block, define
 from .bases import DEFAULT_TARGET, VANILLA, BuildTarget, RomBase
 from .packing import lay_out
 from .paths import GAME_DIR
+from .rom_image import BANK_RUN
 
 if TYPE_CHECKING:
     from .symbols import SymbolTable
@@ -132,6 +134,12 @@ NAMESPACE = "SMW_"
 LAYER_1 = "LAYER_1"
 LAYER_2 = "LAYER_2"
 SPRITES = "SPRITES"
+
+#: A fourth kind of insertion, which no container region is: an added
+#: file's paged background, the blob :func:`smw_tools.custom_tiles.paged_background`
+#: encodes from the file's Layer 2 and the project writes to
+#: :func:`added_background_path`, inserted by ``%SMW_InsertLevelBackground``.
+BACKGROUND = "BACKGROUND"
 
 _POINTER = re.compile(r"^\s*d[lw]\s+(\S+)")
 #: Layer 2 definitions (``LEVEL_L2_``) are matched like the other two, but only
@@ -678,8 +686,15 @@ LEVEL_BANK_OFFSET = 1
 #: The run starts past the RATS tag and the end label is the bank's last
 #: byte, and nothing is held back from it: what packs there has the whole
 #: run.
-LEVEL_BANK_RUN = 0x8008
+LEVEL_BANK_RUN = BANK_RUN
 LEVEL_BANK_END = 0xFFFF
+
+#: The **packed head**: where the level bank's first occupant starts, past the
+#: RATS tag and the level number stash the bank lays down in front of every
+#: occupant. Every per-level table feature declares its tables here, as though
+#: it led the bank; :func:`smw_tools.features.applied` moves them past
+#: whichever occupants the cartridge has ahead.
+PACKED_HEAD = LEVEL_BANK_RUN + block("LevelNumberStash")
 
 #: The managed level banks' **tail**: the sprite-bank stub and the table
 #: after it -- one byte per level -- at the top of bank ``$07``, exactly as
@@ -730,6 +745,12 @@ EMPTY_STREAM_SIZES = {LAYER_1: 6, LAYER_2: 6, SPRITES: 2}
 #: banks' own by the feature's close, and the deleted streams' defines, read
 #: at the start of every pass.
 ADDED_FRAGMENT = Path("levels/added/added-levels.asm")
+
+
+def added_background_path(name: str) -> Path:
+    """Where, relative to the game folder, an added file's paged background
+    blob is -- beside :data:`ADDED_FRAGMENT`, which incbins it."""
+    return ADDED_FRAGMENT.parent / f"{name}.background.bin"
 DELETED_FRAGMENT = Path("levels/deleted-levels.asm")
 
 #: Where each stream's bounds are kept in a container's own table: the offset
@@ -767,7 +788,9 @@ def code_bytes(symbols: SymbolTable) -> int | None:
     Read off the two labels the bank's sequence drops around the code
     (:data:`LEVEL_BANK_CODE_LABELS`), because the code's length is whatever
     the project's files assembled to and nothing but a build knows it. Zero
-    on a build whose level bank holds no code.
+    on a build with no code feature on; with one on it counts what that
+    feature places whatever the project holds -- the game modes' row tables
+    and dispatch, the frame stub -- as well as the project's files.
     """
     found = [symbols.by_name.get(label) for label in LEVEL_BANK_CODE_LABELS]
     if any(one is None for one in found):
@@ -780,11 +803,10 @@ def level_bank_run(base: RomBase, ahead: int = 0) -> LevelRun:
 
     From the run's head to whatever ends it -- the bank's end label, or the
     managed level banks' fixed tail where ``base`` packs its levels -- less
-    the level number stash the bank lays at that head for whichever of its
-    readers it has, less what the level graphics, the per-level code and the
-    Lunar Magic tables take at the front where ``base`` carries them
-    (their block is one fixed size, :data:`level_graphics.BLOCK_BYTES`), and
-    less ``ahead`` bytes behind that: what the custom level palettes put
+    the packed head -- the level number stash and the blocks of whichever of
+    the head's occupants ``base`` carries, summed once in
+    :func:`smw_tools.features.head_bytes` -- and less ``ahead`` bytes behind
+    that: what the custom level palettes put
     there -- their pointer table, their stubs and every blob a dressed level
     wears -- and what the project's own code assembled to behind them
     (:func:`code_bytes`). A caller pricing a project passes the project's
@@ -792,41 +814,70 @@ def level_bank_run(base: RomBase, ahead: int = 0) -> LevelRun:
     opens its fourth run here (:func:`runs_for`), and a palette save prices
     itself against the same run with the streams in it.
     """
-    from . import level_graphics
-    from .asm_defines import block
-    from .features import (
-        LEVEL_CUSTOM_PALETTES,
-        LEVEL_GRAPHICS,
-        LUNAR_MAGIC_LEVELS,
-        UBERASM_SUPPORT,
-    )
+    from .features import LEVEL_CUSTOM_PALETTES, head_bytes
 
-    held = set(base.features)
-    readers = {
-        LEVEL_GRAPHICS.id,
-        UBERASM_SUPPORT.id,
-        LUNAR_MAGIC_LEVELS.id,
-        LEVEL_CUSTOM_PALETTES.id,
-    }
+    # The palettes' block arrives in ``ahead``, priced by the caller with the
+    # blobs behind it, so the head is summed without it.
+    head = head_bytes(base, excluding=(LEVEL_CUSTOM_PALETTES.id,))
     base_address = level_bank(base) << 16
     end = base_address | LEVEL_BANK_END
-    start = base_address | LEVEL_BANK_RUN
-    if readers & held:
-        start += block("LevelNumberStash")
-    if level_graphics.is_enabled(base):
-        start += level_graphics.BLOCK_BYTES
-    if UBERASM_SUPPORT.id in held:
-        start += UBERASM_SUPPORT.block_bytes
-    if LUNAR_MAGIC_LEVELS.id in held:
-        start += LUNAR_MAGIC_LEVELS.block_bytes
+    start = base_address | (LEVEL_BANK_RUN + head)
     return LevelRun(start=start + ahead, end=end)
 
 
-def runs_for(base: RomBase, ahead: int = 0) -> tuple[LevelRun, ...]:
+#: Where the level bank's run is among :func:`runs_for`'s: behind the stock
+#: ones, and ahead of every level streams' bank.
+LEVEL_BANK_INDEX = len(PACKING_RUNS)
+
+
+#: The build define that says how many level streams' banks the build
+#: reserves (``Config/LevelStreamsBank.asm``), none where it is not given.
+STREAM_BANKS_DEFINE = "Define_SMW_LevelStreamsBankCount"
+
+#: The token every refusal of ``Config/ManagedLevelMemory.asm`` for streams
+#: that outran the banks the build reserved carries, so a build can tell that
+#: one from every other failure without reading its prose
+#: (:func:`ran_out_of_banks`).
+STREAM_BANKS_SHORT = "LEVEL_STREAMS_BANKS_SHORT"
+
+
+def ran_out_of_banks(said: str) -> bool:
+    """Whether an assembler's output ``said`` is the managed level banks
+    refusing streams the reserved level streams' banks could not hold."""
+    return STREAM_BANKS_SHORT in said
+
+
+def stream_bank_count_define(banks: int) -> tuple[str, str]:
+    """The ``--define`` pair that reserves ``banks`` level streams' banks,
+    in the shape :func:`smw_tools.build.build_rom` takes."""
+    if banks < 0:
+        raise ValueError("a build reserves no fewer than no level streams' banks")
+    return (STREAM_BANKS_DEFINE, str(banks))
+
+
+def stream_bank_run(bank: int) -> LevelRun:
+    """One of the level streams' banks as a run of the packing, exactly as
+    ``Config/ManagedLevelMemory.asm`` opens it: from behind the bank's RATS
+    tag to its last byte, which nothing is packed into."""
+    at = bank << 16
+    return LevelRun(start=at | LEVEL_BANK_RUN, end=at | LEVEL_BANK_END)
+
+
+def stream_bank_runs(first: int, count: int) -> tuple[LevelRun, ...]:
+    """``count`` of the level streams' banks from ``first``, in the order the
+    packing fills them."""
+    return tuple(stream_bank_run(first + index) for index in range(count))
+
+
+def runs_for(
+    base: RomBase, ahead: int = 0, streams: Sequence[LevelRun] = ()
+) -> tuple[LevelRun, ...]:
     """The runs ``base``'s packer fills, in order: the three stock ones
-    (:data:`PACKING_RUNS`), and the level bank behind them --
-    :func:`level_bank_run`, with ``ahead`` bytes of palettes in front."""
-    return (*PACKING_RUNS, level_bank_run(base, ahead))
+    (:data:`PACKING_RUNS`), the level bank behind them --
+    :func:`level_bank_run`, with ``ahead`` bytes of palettes in front -- and
+    ``streams``, the level streams' banks the build reserves
+    (:func:`stream_bank_runs`), none by default."""
+    return (*PACKING_RUNS, level_bank_run(base, ahead), *streams)
 
 
 def sprite_bank_rows(sprite_labels: Iterable[str]) -> list[str]:
@@ -898,6 +949,18 @@ class Packing:
     #: How many bytes of each run the packing used, by run index -- the head
     #: and every stream placed there, up to where the packing left the run.
     used: tuple[int, ...]
+    #: The runs the packing fills, in order: those it was given, and as many
+    #: of the further ones it was offered as a stream landed in
+    #: (:func:`pack`'s ``room``). Where it does not fit, what is left over is
+    #: :attr:`unplaced`, and no run is listed for it.
+    runs: tuple[LevelRun, ...] = ()
+    #: How many of those further runs it opened -- the ones a stream landed
+    #: in: the level streams' banks a build of it reserves.
+    opened: int = 0
+    #: What ends the further runs, as a sentence a refusal can carry -- the
+    #: bank the cartridge maps no higher than, and what to lower -- or empty
+    #: where none were offered.
+    limit: str = ""
 
     @property
     def fits(self) -> bool:
@@ -922,6 +985,8 @@ def pack(
     size_of: Callable[[Insertion], int],
     runs: Sequence[LevelRun] = PACKING_RUNS,
     head: int = MANAGED_HEAD_BYTES,
+    room: Sequence[LevelRun] = (),
+    limit: str = "",
 ) -> Packing:
     """Lay ``regions``' streams into ``runs`` the way the managed banks do.
 
@@ -941,20 +1006,38 @@ def pack(
     ``size_of`` answers each insertion's stream size -- :func:`stream_size`
     over whichever copy of the container the caller means, since a project
     prices its own edited copies and the checkout's for the rest.
+
+    ``room`` is further runs the packing may open after ``runs`` -- the level
+    streams' banks a cartridge could still reserve, up to the highest bank
+    it maps -- and the packing keeps only as many of them as it had to open
+    (:attr:`Packing.opened`): the smallest count the streams fit, which is
+    the count a build of them asks for. A run added at the end moves nothing
+    placed before it, so the streams land where a build with exactly that
+    many banks puts them. ``limit`` is what ends ``room``, for a refusal.
     """
+    offered = (*runs, *room)
     laid = lay_out(
         (insertion for region in regions for insertion in region.insertions),
         size_of,
-        runs,
+        offered,
         head,
     )
+    # The banks a stream landed in, whether or not everything fit: a stream
+    # no bank holds passes every one without filling it, and a bank nothing
+    # landed in is no run of this packing's.
+    last = max((slot.run for slot in laid.placed), default=0)
+    opened = max(0, last + 1 - len(runs))
+    kept = offered[: len(runs) + opened]
     return Packing(
         placed=tuple(
             Placed(insertion=slot.item, address=slot.address, size=slot.size)
             for slot in laid.placed
         ),
         unplaced=laid.leftover,
-        used=laid.used(runs),
+        used=laid.used(offered)[: len(kept)],
+        runs=tuple(kept),
+        opened=opened,
+        limit=limit if room else "",
     )
 
 

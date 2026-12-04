@@ -11,6 +11,9 @@ are mixed into.
 from __future__ import annotations
 
 __all__ = [
+    "EDIT_REFUSED",
+    "EDIT_REFUSED_MS",
+    "EDIT_UNWRITABLE",
     "BUILD_ONLY",
     "DISASSEMBLY",
     "LEVEL_PALETTE",
@@ -43,14 +46,15 @@ LEVEL_PALETTE = "level palette"
 #: see :meth:`MainWindow._check_source_files`. Not a gatherer like the others:
 #: nothing skipped it, it simply is not in the cartridge yet.
 SOURCE_FILES = "source files"
-#: The project's raw graphics files, changed on disk since it was last built --
-#: the other half of what :meth:`MainWindow._check_source_files` notices,
-#: whether a tile editor or the editor's own save wrote them. A build is owed
-#: for the shipped cartridge, so they arm Rebuild and the title like
+#: The project's files a run patches in -- raw graphics, the Layer 2 pointer
+#: table, the level and overworld tables -- changed on disk since it was last
+#: built: the other half of what :meth:`MainWindow._check_source_files`
+#: notices, whether a hand edit or the editor's own save wrote them. A build
+#: is owed for the shipped cartridge, so they arm Rebuild and the title like
 #: :data:`SOURCE_FILES`; unlike those, every run carries them
 #: (:func:`shiny_mushroom.source_files.carried_by_a_run`), so the run's notice
 #: never names them.
-RAW_FILES = "raw files"
+CARRIED_FILES = "carried files"
 
 #: Subjects the editor can save that **no patch can carry** into a running
 #: cartridge: they reach it only through a build. Not a gatherer's reading like
@@ -98,3 +102,27 @@ def _rebuild_detail(detail: str) -> str:
         f"names it -- Project > Rebuild (Ctrl+B) builds it again against the "
         f"source in hand, and the save works from there."
     )
+
+
+# What an edit made while a level is being opened is told. It is refused -- the
+# document is the outgoing level's, or the level in hand has no marker on it yet
+# -- and the whole point of saying it is that the refusal is otherwise invisible:
+# the gesture is made, nothing happens, and nothing says why.
+#
+# In the status bar rather than a dialog. It answers a keystroke somebody may
+# already have thought better of, and a modal for that would be a worse
+# interruption than the one it is explaining.
+EDIT_REFUSED = "The level is still opening; that edit was not applied."
+
+# What an edit the streams cannot hold is told -- the other refusal, and the
+# other thing that would otherwise look exactly like a gesture that did
+# nothing. `Level` hands back `None` for it, and there is one cause: a sprite
+# whose first byte would be the sprite list's terminator, so the records behind
+# it would never load. Named rather than described as "invalid", because the
+# person can act on it -- move the sprite a block, or clear an extra bit.
+EDIT_UNWRITABLE = "A sprite would end the sprite list where it lands; not applied."
+
+# The same span as the window's other transient messages. It does not have to
+# outlast the load: the level arriving writes its own line over this one, which
+# is the right moment for it to go.
+EDIT_REFUSED_MS = 4000

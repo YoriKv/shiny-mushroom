@@ -50,21 +50,26 @@ from dataclasses import dataclass, replace
 from enum import Enum
 
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.level import Geometry
+from shiny_mushroom.level_geometry import Geometry
 from shiny_mushroom.metadata import OBJECTS
 from shiny_mushroom.objects import (
+    COMMANDS,
+    CRASHING_EXTENDED,
     EXTENDED_OBJECT,
     RECORD_SIZE,
     SCREEN_EXIT,
-    SCREEN_JUMP,
     LevelObject,
     ObjectKind,
     direct_form_of,
     direct_tile_of,
     encode_objects,
+    exit_destination,
+    exit_secondary,
     parse_objects,
     screen_exit_record,
     whole_direct,
+    with_exit_destination,
+    with_exit_secondary,
 )
 from shiny_mushroom.sprite_art import CUSTOM_ART_BASE
 from shiny_mushroom.sprites import (
@@ -76,6 +81,7 @@ from shiny_mushroom.sprites import (
     category_of,
     name_of,
 )
+from shiny_mushroom.words import matches_search, search_needles
 from smw_tools import custom_tiles
 
 #: The nibble a runaway extent must start at, and the smallest it can hold: a
@@ -215,21 +221,20 @@ class Entry:
 
         Over the name, the id and the category at once, because those are the
         three things somebody knows about what they are looking for and there is
-        no reason to make them say which they are typing. Case-insensitive, and
-        the ``$`` every id in this application is written with is ignored rather
+        no reason to make them say which they are typing. Word-wise, like every
+        other filter box (:func:`~shiny_mushroom.words.matches_search`), so
+        "koopa green" finds what "green koopa" does. Case-insensitive, and the
+        ``$`` every id in this application is written with is ignored rather
         than required -- typing ``c7`` and typing ``$c7`` are the same search.
         """
-        query = query.strip().lower().removeprefix("$")
-        if not query:
-            return True
-        return (
-            query in self.name.lower()
-            or query in self.id_text.lower().replace("$", "")
-            or query in self.category
+        needles = tuple(needle.removeprefix("$") for needle in search_needles(query))
+        return matches_search(
+            f"{self.name} {self.id_text.replace('$', '')} {self.category}", needles
         )
 
-    def at(self, column: int, row: int, shape: Geometry) -> LevelObject | Sprite:
-        """The record this entry becomes, placed at block ``(column, row)``.
+    def at(self, column: int, row: int, shape: Geometry) -> LevelObject | Sprite | None:
+        """The record this entry becomes, placed at block ``(column, row)`` --
+        or ``None`` for a template nothing can be placed from, a screen jump.
 
         Everything a stream computes rather than stores is left at zero -- the
         index, the offset, and a non-command's own bytes. That is not
@@ -252,23 +257,32 @@ class Entry:
         template = self.template
         if template is not None:
             return self._like(template, column, row, screen, shape)
+        if self.stream is Stream.OBJECT and self.number == EXTENDED_OBJECT:
+            if self.settings == SCREEN_EXIT:
+                return screen_exit_record(screen, shape)
+            if self.settings in COMMANDS:
+                return None
         if self.stream is Stream.SPRITE:
             # A custom entry arrives as its record will be read back: the
             # bit set, the name on it, and the declared count's worth of
             # zero extra bytes -- the loader's stride, without which the
             # re-encoded stream would misparse every record behind it.
+            #
+            # Placed through ``placed_at`` rather than at the click as given,
+            # for the one record that needs it: a scroll command's row is its
+            # scroll type, and a new one takes the click's screen with type
+            # zero rather than whatever type the click's row would spell.
             return Sprite(
                 number=self.number,
-                column=column,
-                row=row,
-                screen=screen,
+                column=0,
+                row=0,
+                screen=0,
                 extra_bits=0b10 if self.custom else 0,
                 custom_capable=self.custom,
                 extra_bytes=self.extra_bytes,
                 custom_name=self.name if self.custom else "",
-            )
-        if self.number == EXTENDED_OBJECT and self.settings == SCREEN_EXIT:
-            return screen_exit_record(screen, shape)
+                vertical=shape.vertical,
+            ).placed_at(column, row, shape)
         return LevelObject(
             number=self.number,
             settings=self.settings,
@@ -290,21 +304,31 @@ class Entry:
         row: int,
         screen: int,
         shape: Geometry,
-    ) -> LevelObject | Sprite:
+    ) -> LevelObject | Sprite | None:
         """A copy of ``template`` placed at ``(column, row)``: its properties
         kept, everything a stream computes reset as :meth:`at` resets it.
 
         A screen exit keeps its destination and its entrance flag and takes
-        the screen it lands on, which is the whole of what one is.
+        the screen it lands on, which is the whole of what one is. A scroll
+        command keeps its scroll type the same way, through
+        :meth:`~shiny_mushroom.sprites.Sprite.placed_at`. A screen jump is
+        ``None``: it exists to place other records, and a copy of one would
+        move every record after it to a screen nobody chose.
         """
         if isinstance(template, LevelObject) and template.kind is ObjectKind.COMMAND:
-            fresh = screen_exit_record(screen, shape)
             if template.settings != SCREEN_EXIT or len(template.data) != 4:
-                return fresh
-            data = bytes(
-                (fresh.data[0], template.data[1], SCREEN_EXIT, template.data[3])
+                return None
+            fresh = screen_exit_record(screen, shape)
+            fresh = with_exit_destination(fresh, exit_destination(template))
+            return with_exit_secondary(fresh, exit_secondary(template))
+        if isinstance(template, Sprite):
+            return replace(
+                template.placed_at(column, row, shape),
+                index=0,
+                offset=0,
+                data=b"",
+                uid=0,
             )
-            return replace(fresh, data=data)
         return replace(
             template,
             column=column,
@@ -314,9 +338,7 @@ class Entry:
             offset=0,
             # A direct-tile record's tile and form live past its third
             # byte, so those travel with a copy; nothing else's bytes do.
-            data=template.data
-            if isinstance(template, LevelObject) and template.direct
-            else b"",
+            data=template.data if template.direct else b"",
             uid=0,
         )
 
@@ -329,7 +351,7 @@ class Entry:
         **What the record claims, not what the object will draw.** What an object
         puts on screen is the game's own work and is not known until the loader
         has been asked -- which is the same bargain
-        :class:`~shiny_mushroom.ui.overlays.Stretching` makes for a resize. So
+        :class:`~shiny_mushroom.ui.marks.Stretching` makes for a resize. So
         this is the record's own extent: the settings byte's rectangle where the
         format promises one, and one block where it does not. A preview that drew
         a shape nobody has measured would be a picture of a guess.
@@ -343,7 +365,7 @@ class Entry:
                 columns, rows = shape.screen
                 return (column - column % columns, row - row % rows, columns, rows)
         record = self.at(column, row, shape)
-        if isinstance(record, Sprite):
+        if not isinstance(record, LevelObject):
             return (column, row, 1, 1)
         return (column, row, record.width, record.height)
 
@@ -439,7 +461,14 @@ def object_entries(tileset: int) -> list[Entry]:
             category=ObjectKind.of(EXTENDED_OBJECT, settings).value,
         )
         for settings, name in sorted(OBJECTS.extended.items())
-        if settings != SCREEN_JUMP
+        # A command other than the exit is not a thing to place: the jumps
+        # exist to place other records -- the encoder emits them and the
+        # rewrite drops the invented ones, so a hand-placed one moves every
+        # record after it to a screen nobody chose. The crashing extended
+        # objects have no routine to dispatch to, and a level holding one
+        # does not load.
+        if settings not in CRASHING_EXTENDED
+        and (settings not in COMMANDS or settings == SCREEN_EXIT)
     ]
     return entries
 
@@ -709,12 +738,14 @@ def tilesets_loading(
     sprite_files: Sequence[int], sprite_rows: Sequence[bytes]
 ) -> frozenset[int]:
     """Which rows of ``SpriteGFXList`` -- ``sprite_rows``, as
-    :func:`~shiny_mushroom.rom_patches.gfx_list_rows` reads them -- load exactly
+    :func:`~shiny_mushroom.cart_image.gfx_list_rows` reads them -- load exactly
     ``sprite_files`` in SP1-SP4: the stock tilesets whose evidence a level
-    loading those four files may borrow. Empty when none does."""
-    wanted = bytes(sprite_files)
+    loading those four files may borrow. Empty when none does -- which is
+    also the answer for a level whose graphics row names a file past
+    ``$FF``, which no row of the list can hold."""
+    wanted = tuple(sprite_files)
     return frozenset(
-        tileset for tileset, row in enumerate(sprite_rows) if bytes(row) == wanted
+        tileset for tileset, row in enumerate(sprite_rows) if tuple(row) == wanted
     )
 
 

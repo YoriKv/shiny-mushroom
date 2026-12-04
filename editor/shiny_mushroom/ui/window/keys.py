@@ -277,6 +277,11 @@ class KeyRouting:
             self.put_hand_down()
             return True
         if watched is self.view and event.type() == QEvent.Type.KeyPress:
+            # R sets up a test run where the pointer is, in the level and on
+            # the map alike. From anywhere else in the window it arrives
+            # through the view's pointer keys instead -- see `_start_key`.
+            if self._start_key(event):
+                return True
             if self._mode is EditorMode.WORLD:
                 # Escape, and the arrows while a sprite is selected -- those
                 # nudge it, a map pixel a press, eight with Shift. Any other

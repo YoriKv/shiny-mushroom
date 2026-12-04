@@ -15,10 +15,10 @@ international builds' routine (``SMW_UpdateLevelName`` in ``Banks/Bank04.asm``):
 - **part 3** -- ``lo & $0F``, indexing the 13-entry third table, emitted
   unconditionally; its "none" entry is that same lone terminal space.
 
-A part's characters are tile numbers with bit 7 marking the last one (the
-last character is kept, masked), and every part vanilla writes ends in a
-space tile -- which is where the gaps between words come from. The box is 19
-characters, padded with spaces.
+A part's characters are chars -- the font tile each byte names -- with bit 7
+marking the last one (the last character is kept, masked), and every part
+vanilla writes ends in a space -- which is where the gaps between words come
+from. The box is 19 characters, padded with spaces.
 
 The tables live in the cartridge, so they are *read* from the session's ROM
 image through the ``overworld_level_name_*`` roles -- absent on the Japanese
@@ -188,8 +188,8 @@ def _emitted(strings: bytes, offset: int) -> str:
     at = offset
     while at < len(strings):
         byte = strings[at]
-        tile = byte & 0x7F
-        out.append(_GLYPHS.get(tile) or _FONT.get(tile) or f"[{tile:02X}]")
+        char = byte & 0x7F
+        out.append(_GLYPHS.get(char) or _FONT.get(char) or f"[{char:02X}]")
         if byte & 0x80:
             break
         at += 1

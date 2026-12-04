@@ -22,9 +22,18 @@ No Qt, no emulator: a record in, a record out.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from shiny_mushroom.fields import Choice, Choices, Field, Flags, Number, Switch
+from shiny_mushroom.fields import (
+    ByteRecord,
+    Choice,
+    Choices,
+    Field,
+    Flags,
+    bit_field,
+    flag,
+)
+from smw_tools.levels import LEVEL_COUNT
 
 #: The four bytes, in table order.
 SIZE = 4
@@ -48,7 +57,7 @@ ROLES = (
 )
 
 #: How many levels each table holds a byte for.
-LEVELS = 0x200
+LEVELS = LEVEL_COUNT
 
 #: Byte 4's flag bit: the level skips the No Yoshi intro room.
 NO_ENTRANCE_ROOM = 0x80
@@ -59,60 +68,15 @@ NO_ENTRANCE_ROOM = 0x80
 #: level mode, so these steer only where the entrance lands.
 LAYER1_VERTICAL = 0x20
 LAYER2_VERTICAL = 0x40
+VERTICAL_MASK = LAYER1_VERTICAL | LAYER2_VERTICAL
 
 
 @dataclass(frozen=True)
-class SecondaryHeader:
-    """One level's four secondary-header bytes, in table order.
+class SecondaryHeader(ByteRecord):
+    """One level's four secondary-header bytes, in table order."""
 
-    Frozen like every record: an edit is a new one, and
-    :meth:`with_byte` is the one write everything narrows to.
-    """
-
+    size = SIZE
     data: bytes = bytes(SIZE)
-
-    def __post_init__(self) -> None:
-        if len(self.data) != SIZE:
-            raise ValueError(
-                f"a secondary header is {SIZE} bytes, not {len(self.data)}"
-            )
-
-    def with_byte(self, index: int, value: int) -> SecondaryHeader:
-        held = bytearray(self.data)
-        held[index] = value & 0xFF
-        return replace(self, data=bytes(held))
-
-    def _bits(self, index: int, shift: int, mask: int) -> int:
-        return (self.data[index] >> shift) & mask
-
-    def _with_bits(
-        self, index: int, shift: int, mask: int, value: int
-    ) -> SecondaryHeader:
-        held = (self.data[index] & ~(mask << shift)) | ((value & mask) << shift)
-        return self.with_byte(index, held)
-
-
-def _bit_field(
-    key: str,
-    label: str,
-    byte: int,
-    shift: int,
-    bits: int,
-    hint: str,
-    hexadecimal: bool = True,
-    choices: Choices | None = None,
-) -> Field:
-    mask = (1 << bits) - 1
-    return Field(
-        key=key,
-        label=label,
-        kind=choices
-        if choices is not None
-        else Number(0, mask, hexadecimal=hexadecimal, digits=1 if mask < 0x10 else 2),
-        read=lambda record: record._bits(byte, shift, mask),
-        write=lambda record, value: record._with_bits(byte, shift, mask, value),
-        hint=hint,
-    )
 
 
 #: The eight entrance actions, as ``SMW_InitializeLevelRAM`` dispatches the
@@ -212,7 +176,35 @@ BG_POSITIONS = Choices(
 )
 
 
+#: The rows that say where the main entrance and the midway entrance are:
+#: what a cartridge with the ``lunar-magic-levels`` feature no longer reads
+#: off this record, having an arrival table to place the player by
+#: (:mod:`shiny_mushroom.arrival`).
+ENTRANCE_KEYS = frozenset(
+    (
+        "entrance-screen",
+        "entrance-x",
+        "entrance-y",
+        "entrance-action",
+        "midway-screen",
+        "fg-initial",
+        "bg-initial",
+    )
+)
+
+
 def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
+    """The secondary header's rows as a cartridge reads them: all of
+    :func:`every_field` on a stock one, and without :data:`ENTRANCE_KEYS` on
+    one with the ``lunar-magic-levels`` feature, where those bits are still
+    in the bytes and decide nothing."""
+    found = every_field(lunar_magic)
+    if not lunar_magic:
+        return found
+    return tuple(one for one in found if one.key not in ENTRANCE_KEYS)
+
+
+def every_field(lunar_magic: bool = False) -> tuple[Field, ...]:
     """The secondary header's rows, in the order the panel shows them:
     what shapes the entrance first, then where it lands, then the layers.
 
@@ -226,31 +218,22 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
     alone: the Layer 2 scroll field's choices say so only then.
     """
     return (
-        Field(
-            key="no-entrance-room",
-            label="Skip intro room",
-            kind=Switch(),
-            read=lambda record: 1 if record.data[3] & NO_ENTRANCE_ROOM else 0,
-            write=lambda record, value: record.with_byte(
-                3,
-                (record.data[3] & ~NO_ENTRANCE_ROOM)
-                | (NO_ENTRANCE_ROOM if value else 0),
-            ),
-            hint="Skip the No Yoshi intro room this level would enter through.",
+        flag(
+            "no-entrance-room",
+            "Skip intro room",
+            3,
+            NO_ENTRANCE_ROOM,
+            "Skip the No Yoshi intro room this level would enter through.",
         ),
         Field(
             key="vertical-entrance",
             label="Vertical entrance",
             kind=Flags(((LAYER1_VERTICAL, "Layer 1"), (LAYER2_VERTICAL, "Layer 2"))),
-            read=lambda record: record.data[3],
-            write=lambda record, value: record.with_byte(
-                3,
-                (record.data[3] & ~(LAYER1_VERTICAL | LAYER2_VERTICAL))
-                | (value & (LAYER1_VERTICAL | LAYER2_VERTICAL)),
-            ),
+            read=lambda record: record.bits(3, 0, VERTICAL_MASK),
+            write=lambda record, value: record.with_bits(3, 0, VERTICAL_MASK, value),
             hint="Place the entrance as if the named layers were vertical.",
         ),
-        _bit_field(
+        bit_field(
             "entrance-screen",
             "Entrance screen",
             3,
@@ -258,7 +241,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             5,
             "The screen the main entrance lands on.",
         ),
-        _bit_field(
+        bit_field(
             "entrance-x",
             "Entrance X",
             1,
@@ -267,7 +250,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             "The main entrance's column: one of eight shared positions, "
             "roughly one per screen.",
         ),
-        _bit_field(
+        bit_field(
             "entrance-y",
             "Entrance Y",
             0,
@@ -275,7 +258,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             4,
             "The main entrance's height: one of sixteen shared positions.",
         ),
-        _bit_field(
+        bit_field(
             "entrance-action",
             "Entrance action",
             1,
@@ -284,7 +267,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             "How the player enters -- walking, sliding, shot from a pipe.",
             choices=ENTRANCE_ACTIONS,
         ),
-        _bit_field(
+        bit_field(
             "midway-screen",
             "Midway screen",
             2,
@@ -293,7 +276,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             "The screen the level is entered on once its midway point has "
             "been passed. Zero, and the midway point records nothing.",
         ),
-        _bit_field(
+        bit_field(
             "layer2-scroll",
             "Layer 2 scroll",
             0,
@@ -309,7 +292,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             if lunar_magic
             else _STOCK_LAYER2_SCROLLS,
         ),
-        _bit_field(
+        bit_field(
             "layer3",
             "Layer 3",
             1,
@@ -318,7 +301,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             "The tide or tileset-specific Layer 3 background setting.",
             choices=_LAYER3_SETTINGS,
         ),
-        _bit_field(
+        bit_field(
             "fg-initial",
             "FG initial Y",
             2,
@@ -328,7 +311,7 @@ def fields(lunar_magic: bool = False) -> tuple[Field, ...]:
             "vertical scrolling by itself.",
             choices=FG_POSITIONS,
         ),
-        _bit_field(
+        bit_field(
             "bg-initial",
             "BG initial Y",
             2,

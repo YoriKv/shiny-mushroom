@@ -23,7 +23,16 @@ different things by mode have no menu row that could say so.
 
 An action whose menu label is rebuilt at runtime -- Save and Revert name the
 document they would write, Test the one it would run -- sets a ``guideLabel``
-property to pin the text the guide shows.
+property to pin the text the guide shows. A row whose key is written after a
+tab in its label rather than registered -- Bring Forward and Send Back, whose
+bare ``=`` and ``-`` must not be stolen from the toolbar's spin box -- is read
+the way Qt draws it: the text after the tab is its key.
+
+The page opens with a filter box focused, because it is a long page and the
+question it is opened for is usually one key or one action: every word typed
+has to appear somewhere in a row's section, name or keys, in any order, so
+"palette" keeps the Palettes rows wherever they sit and "shift f" finds every
+Shift+F-something.
 """
 
 from __future__ import annotations
@@ -34,11 +43,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QScrollArea,
     QVBoxLayout,
@@ -48,8 +57,19 @@ from PySide6.QtWidgets import (
 from shiny_mushroom import APP_NAME, __version__, mesen_keys, resources
 from shiny_mushroom.pad_bindings import BUTTON_ORDER
 from shiny_mushroom.ui.controls_dialog import bindings as pad_bindings
+from shiny_mushroom.ui.dialogs import close_box, section_heading
+from shiny_mushroom.words import matches_search, search_needles
 
-__all__ = ["AboutDialog", "ShortcutGuide", "shortcut_sections"]
+__all__ = [
+    "AboutDialog",
+    "Section",
+    "ShortcutGuide",
+    "filtered_sections",
+    "shortcut_sections",
+]
+
+#: One titled section of the guide: ``(title, [(what, keys), ...])``.
+Section = tuple[str, list[tuple[str, str]]]
 
 AUTHOR = "Epi"
 HOMEPAGE = "https://github.com/YoriKv/shiny-mushroom"
@@ -64,7 +84,7 @@ SA1_PACK = "https://github.com/VitorVilela7/SMW-SA1-Pack"
 # streams, and Layer 2, where it is blocks of a pattern. Which one is up is the
 # question this section exists to answer.
 PIXEL_EDITOR: tuple[tuple[str, str], ...] = (
-    ("Pan the view", "Hold Space + drag"),
+    ("Pan the view", "Middle-drag, or hold Space + drag"),
     ("Pick a tool", "1 to 9, top to bottom of the rail"),
     ("Paint, draw or fill with the tool", "Drag or click"),
     ("Take the colour under the pointer", "Right-click, with any tool"),
@@ -83,7 +103,7 @@ PIXEL_EDITOR: tuple[tuple[str, str], ...] = (
 )
 
 LEVEL_CANVAS: tuple[tuple[str, str], ...] = (
-    ("Pan the view", "Hold Space + drag"),
+    ("Pan the view", "Middle-drag, or hold Space + drag"),
     ("Zoom, anchored on the pointer", "Ctrl + Scroll"),
     ("Select what is under the pointer", "Click"),
     ("Add to or take from the selection", "Shift + click"),
@@ -112,9 +132,11 @@ LEVEL_CANVAS: tuple[tuple[str, str], ...] = (
     ("Place it and keep the tool armed", "Shift + click"),
     ("Open the level a held screen exit leads to", "Double-click"),
     # Not the canvas's own gesture in the sense the rest are: it names where a
-    # test run starts rather than editing anything, and the same click on the
-    # marked block takes the override away again.
-    ("Set or clear where a test run starts", "Middle-click"),
+    # test run starts rather than editing anything, and the same key over the
+    # marked block takes the override away again. Taken from any widget but
+    # a text box while the pointer is over the level -- see
+    # `MainWindow._start_key`.
+    ("Set or clear where a test run starts, at the pointer", "R"),
     # The window's, not the canvas's -- the picture declines the two side
     # buttons so they reach the window from wherever they were pressed. Listed
     # here because Qt cannot bind a button to an action, so the Go menu's rows
@@ -143,8 +165,8 @@ WORLD_CANVAS: tuple[tuple[str, str], ...] = (
     ("Pick up what is under the pointer", "Right-click or Alt + click"),
     ("Put the tool down", "Esc, or right-click over nothing"),
     ("Open the level a held tile loads", "Double-click"),
-    ("Set or clear where a test run starts", "Middle-click"),
-    ("Cycle a level's completion for the test run", "Ctrl + middle-click"),
+    ("Set or clear where a test run starts, at the pointer", "R"),
+    ("Cycle a level's completion for the test run, at the pointer", "Shift + R"),
 )
 
 # The Tilemap editor's canvas: its gestures over the sheet's two grids,
@@ -172,10 +194,21 @@ PANEL_KEYS: tuple[tuple[str, str], ...] = (
     ("Step the level picker's list", "Up / Down, PgUp / PgDn"),
     ("Give the picture back the keyboard", "Esc"),
     ("Close a table editor", "Esc"),
-    # The one bare key the canvas shares: a tool in hand is on the picture
-    # whoever has the keyboard, so the key that puts it down works from any
-    # widget in the window -- see `KeyRouting.eventFilter`.
+    # The Create panel's rows: a click takes one in hand, and Shift fills the
+    # find bar with it instead -- see `Finding.find_uses_of_entry`.
+    ("Find the uses of a Create panel row", "Shift + click it"),
+    # A tool in hand is on the picture whoever has the keyboard, so the key
+    # that puts it down works from any widget in the window -- see
+    # `KeyRouting.eventFilter`.
     ("Put down what is in hand, wherever the keyboard is", "Esc"),
+    # Keys that act where the pointer is, the picture's while the pointer is
+    # over it from any widget in the window: Space even from a box being
+    # typed into, R from anything else -- see `PanningArea`.
+    ("Pan, with the pointer over the picture, wherever the keyboard is", "Space"),
+    (
+        "Set up a test run at the pointer, unless typing in a box",
+        "R, Shift + R on the map",
+    ),
 )
 
 # The test window's own keys. It is a second top-level window with a toolbar
@@ -189,6 +222,20 @@ TEST_WINDOW: tuple[tuple[str, str], ...] = (
     ("Restart the run", "Ctrl+R"),
     ("Pause", "F6"),
     ("Complete the level / take the secret exit", "F7 / Shift+F7"),
+)
+
+# The Project menu's windows that bind keys of their own. Each is a window or
+# dialog without a menu bar, so nothing above can list what it answers to, and
+# each binds only the keys its buttons already name: save, close, undo and redo
+# over a table, copy and paste over a sheet of tiles.
+PROJECT_WINDOWS: tuple[tuple[str, str], ...] = (
+    ("Save the table (Strings, Secondary Entrances)", "Ctrl+S"),
+    ("Close the window (Strings, Secondary Entrances)", "Ctrl+W"),
+    ("Undo, redo an edit (Secondary Entrances)", "Ctrl+Z, Ctrl+Y"),
+    (
+        "Copy, paste the selected tiles (Graphics Files, Level Graphics)",
+        "Ctrl+C, Ctrl+V",
+    ),
 )
 
 
@@ -229,16 +276,24 @@ def _key_text(action: QAction) -> str:
     where one was added on purpose -- Ctrl+= beside Ctrl++ because the shifted
     spelling is the same physical key, Ctrl+Shift+Z beside the platform's own
     redo -- and the point of adding it was that a hand might reach for it.
+
+    Then whatever the label writes after a tab, which is how a row advertises a
+    key it must not register -- a bare ``=`` would fire while a level number is
+    being typed -- and which Qt draws in the menu's shortcut column exactly as
+    this reads it.
     """
-    return " / ".join(
+    registered = [
         sequence.toString(QKeySequence.SequenceFormat.NativeText)
         for sequence in action.shortcuts()
-    )
+    ]
+    label = action.text()
+    written = label.split("\t", 1)[1].strip() if "\t" in label else ""
+    return " / ".join(part for part in (*registered, written) if part)
 
 
 def _label_text(action: QAction) -> str:
     pinned = action.property("guideLabel")
-    text = str(pinned) if pinned else action.text()
+    text = str(pinned) if pinned else action.text().split("\t", 1)[0]
     # "&" marks the mnemonic and "&&" is an escaped one, so a single pass that
     # drops the marker and keeps what follows it settles both: "&Save" is Save,
     # and "Layer 1 && Sprites" is Layer 1 & Sprites.
@@ -259,11 +314,12 @@ def _menu_entries(menu: QMenu, prefix: str = "") -> list[tuple[str, str]]:
     of the group they are in rather than anything on the row.
     """
     entries: list[tuple[str, str]] = []
+    submenus = _submenus(menu)
     for action in menu.actions():
         if action.isSeparator():
             continue
         label = prefix + _label_text(action)
-        submenu = action.menu()
+        submenu = submenus.get(action)
         if submenu is not None:
             keys = _key_text(action)
             if keys:
@@ -276,15 +332,33 @@ def _menu_entries(menu: QMenu, prefix: str = "") -> list[tuple[str, str]]:
     return entries
 
 
-def shortcut_sections(window) -> list[tuple[str, list[tuple[str, str]]]]:  # noqa: ANN001 - QMainWindow
+def _submenus(owner: QWidget) -> dict[QAction, QMenu]:
+    """``owner``'s menus by the action that opens each, found as widgets.
+
+    Never through ``QAction.menu()``: PySide6 hands that menu back with
+    ownership attached, and once the window also holds the action -- the
+    Editing submenus' actions are kept for showing and hiding by mode -- the
+    garbage collector deletes the real menu out of the bar. The same rule the
+    shortcut islands follow (``window/keys.py``).
+    """
+    return {
+        menu.menuAction(): menu
+        for menu in owner.findChildren(
+            QMenu, options=Qt.FindChildOption.FindDirectChildrenOnly
+        )
+    }
+
+
+def shortcut_sections(window) -> list[Section]:  # noqa: ANN001 - QMainWindow
     """The guide's contents: one section per menu, then the canvases and panels.
 
     Separated from the dialog so the mapping can be tested without opening a
     modal, which the offscreen platform can never answer.
     """
-    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    sections: list[Section] = []
+    submenus = _submenus(window.menuBar())
     for action in window.menuBar().actions():
-        menu = action.menu()
+        menu = submenus.get(action)
         if menu is None:
             continue
         entries = _menu_entries(menu)
@@ -295,8 +369,34 @@ def shortcut_sections(window) -> list[tuple[str, list[tuple[str, str]]]]:  # noq
     sections.append(("Tilemap Canvas", list(MAP16_CANVAS)))
     sections.append(("Panels (while focused)", list(PANEL_KEYS)))
     sections.append(("Mushroom Paint", list(PIXEL_EDITOR)))
+    sections.append(("Project Windows", list(PROJECT_WINDOWS)))
     sections.append(("Test Window", [*TEST_WINDOW, *_pad_keys()]))
     return sections
+
+
+def filtered_sections(sections: list[Section], query: str) -> list[Section]:
+    """The rows of ``sections`` that carry every word of ``query``, in any order.
+
+    A row is read together with its section's title and its keys, so "palette"
+    keeps the Palettes rows and "ctrl shift" every Ctrl+Shift key -- the guide
+    is opened as often to ask what a key does as which key does a thing. The
+    same matching as every other filter box
+    (:func:`~shiny_mushroom.words.matches_search`); a section left with no
+    rows is dropped, heading and all.
+    """
+    needles = search_needles(query)
+    if not needles:
+        return sections
+    kept: list[Section] = []
+    for title, entries in sections:
+        rows = [
+            (name, keys)
+            for name, keys in entries
+            if matches_search(f"{title} {name} {keys}", needles)
+        ]
+        if rows:
+            kept.append((title, rows))
+    return kept
 
 
 def _section_widget(title: str, entries: list[tuple[str, str]]) -> QWidget:
@@ -305,15 +405,7 @@ def _section_widget(title: str, entries: list[tuple[str, str]]) -> QWidget:
     layout = QVBoxLayout(box)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(2)
-    heading = QLabel(title)
-    font = heading.font()
-    font.setBold(True)
-    heading.setFont(font)
-    layout.addWidget(heading)
-    rule = QFrame()
-    rule.setFrameShape(QFrame.Shape.HLine)
-    rule.setFrameShadow(QFrame.Shadow.Sunken)
-    layout.addWidget(rule)
+    layout.addWidget(section_heading(title, rule_first=False))
     grid = QGridLayout()
     grid.setContentsMargins(0, 0, 0, 0)
     grid.setHorizontalSpacing(18)
@@ -331,16 +423,14 @@ def _section_widget(title: str, entries: list[tuple[str, str]]) -> QWidget:
     return box
 
 
-def _balanced_columns(
-    sections: list[tuple[str, list[tuple[str, str]]]], count: int = 2
-) -> list[list[tuple[str, list[tuple[str, str]]]]]:
+def _balanced_columns(sections: list[Section], count: int = 2) -> list[list[Section]]:
     """Split sections across ``count`` columns, keeping each column's height even.
 
     Sections stay whole and in order; each goes to whichever column is shortest
     so far. View alone is longer than most of the others together, so a naive
     halfway split would leave one column nearly empty.
     """
-    columns: list[list[tuple[str, list[tuple[str, str]]]]] = [[] for _ in range(count)]
+    columns: list[list[Section]] = [[] for _ in range(count)]
     heights = [0] * count
     for section in sections:
         target = heights.index(min(heights))
@@ -354,37 +444,37 @@ class ShortcutGuide(QDialog):
 
     def __init__(
         self,
-        sections: list[tuple[str, list[tuple[str, str]]]],
+        sections: list[Section],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} - Shortcuts")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._sections = sections
 
-        body = QWidget()
-        columns = QHBoxLayout(body)
-        columns.setContentsMargins(12, 12, 12, 12)
-        columns.setSpacing(28)
-        for column in _balanced_columns(sections):
-            lane = QVBoxLayout()
-            lane.setSpacing(14)
-            for title, entries in column:
-                lane.addWidget(_section_widget(title, entries))
-            lane.addStretch(1)
-            columns.addLayout(lane)
+        # Typed into the moment the guide opens: it is a long page, and the
+        # question it is opened for is usually one key or one action.
+        self._filter = QLineEdit()
+        self._filter.setPlaceholderText("Filter")
+        self._filter.setClearButtonEnabled(True)
+        self._filter.setToolTip(
+            "Show the shortcuts whose name, keys or section\n"
+            "carry every word typed, in any order"
+        )
+        self._filter.textChanged.connect(self._apply_filter)
 
         # Scrolled rather than sized to fit: the list grows with the app, and a
         # short screen must still be able to reach the buttons.
         scroll = QScrollArea()
-        scroll.setWidget(body)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = scroll
+        body = self._build_body(sections)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self.accept)
+        buttons = close_box(self)
 
         layout = QVBoxLayout(self)
+        layout.addWidget(self._filter)
         layout.addWidget(scroll)
         layout.addWidget(buttons)
         # **Sized from what it holds**, rather than to a number that was wide
@@ -393,6 +483,8 @@ class ShortcutGuide(QDialog):
         # scrollbar to read a key is not a reference. Capped at the screen it
         # opens on, which is the only thing that can make it too wide; the
         # height is a starting size, and the scroll area is what makes it one.
+        # Measured from the whole page, before any filtering, so the dialog
+        # does not jump about as rows come and go.
         room = self.screen().availableSize()
         wanted = (
             body.sizeHint().width()
@@ -400,6 +492,35 @@ class ShortcutGuide(QDialog):
             + 2 * layout.contentsMargins().left()
         )
         self.resize(min(wanted, room.width() - 80), min(700, room.height() - 80))
+        self._filter.setFocus()
+
+    def _build_body(self, sections: list[Section]) -> QWidget:
+        """Lay ``sections`` out in balanced columns as the scroll area's page.
+
+        Rebuilt whole on every filter change rather than hiding rows in place,
+        so what is left is re-balanced across the columns instead of standing
+        in the gaps the hidden rows leave.
+        """
+        body = QWidget()
+        columns = QHBoxLayout(body)
+        columns.setContentsMargins(12, 12, 12, 12)
+        columns.setSpacing(28)
+        if not sections:
+            columns.addWidget(
+                QLabel("No shortcut matches."), 0, Qt.AlignmentFlag.AlignTop
+            )
+        for column in _balanced_columns(sections):
+            lane = QVBoxLayout()
+            lane.setSpacing(14)
+            for title, entries in column:
+                lane.addWidget(_section_widget(title, entries))
+            lane.addStretch(1)
+            columns.addLayout(lane)
+        self._scroll.setWidget(body)  # takes ownership; the old page is deleted
+        return body
+
+    def _apply_filter(self, text: str) -> None:
+        self._build_body(filtered_sections(self._sections, text))
 
 
 class AboutDialog(QDialog):
@@ -455,9 +576,7 @@ class AboutDialog(QDialog):
         top.addWidget(icon)
         top.addWidget(text, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self.accept)
+        buttons = close_box(self)
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)

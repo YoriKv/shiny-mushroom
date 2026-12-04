@@ -65,13 +65,12 @@ refuses a declaration that would not render -- an unusable id, a missing
 name, a summary punctuated as though it were a sentence -- at the moment it
 is written rather than the moment it is shown.
 
-**Three features share one reserved run**, and that is what makes the room in
-it fungible: :data:`TRANSLEVEL_REMAP`, :data:`OVERWORLD_TABLES_RELOCATED` and
-:data:`STRING_TABLES_RELOCATED` pack into the bank ``Config/ReservedBank.asm``
-sets aside, in that order (:data:`RESERVED_RUN`), so text that shrank pays for
-an overworld table that grew. Each is switched on by itself, so each declares
-its tables **as though it were the only occupant** and says how big a block it
-occupies unedited (:attr:`Feature.block_bytes`, declared once in
+**The occupants of :data:`RESERVED_RUN` share one reserved run**, and that is
+what makes the room in it fungible: they pack into the bank
+``Config/ReservedBank.asm`` sets aside, in that tuple's order, so text that
+shrank pays for an overworld table that grew. Each is switched on by itself, so
+each declares its tables **as though it were the only occupant** and says how
+big a block it occupies unedited (:attr:`Feature.block_bytes`, declared once in
 ``SMW/Config/PackedRuns.asm`` and read from it); :func:`applied` moves a
 feature's tables past whichever occupants ahead of it the cartridge also has.
 That is the whole of what sharing one run costs the reading side, and it is
@@ -87,19 +86,16 @@ which the Features dialog prices a switch by. Both come out of the one
 declaration, so a block declared as a zero because nothing is read past it
 would be a run priced as though it were free.
 
-**The features that occupy packed runs are declared here** -- the three
-above; :data:`LEVEL_GRAPHICS`, :data:`UBERASM_SUPPORT`,
-:data:`LEVEL_CUSTOM_PALETTES` and :data:`MANAGED_LEVEL_MEMORY`, which share
-the *level bank* beside the reserved run (:data:`LEVEL_BANK`,
-``Config/LevelBank.asm``): the level graphics' fixed-size rows at its head,
-the per-level code's tables behind them, the palettes behind those and
-shifted by both exactly as the reserved run's occupants shift one another,
-the level streams that outgrew the stock level banks behind all of it --
-with the level number stash the head's occupants read laid down by the bank
-in front of all of them, so no occupant's block depends on
-which others the cartridge has; and :data:`MANAGED_GRAPHICS_MEMORY`, which packs the
-graphics files into the *graphics banks* above both, the last reservation and
-the one that grows
+**The features that occupy packed runs are declared here** -- the reserved
+run's; the occupants of the *level bank* beside it (:data:`LEVEL_BANK`,
+``Config/LevelBank.asm``), whose per-level tables pack from its head in that
+tuple's order (:data:`LEVEL_BANK_HEAD`), each shifted by the blocks ahead of
+it exactly as the reserved run's occupants shift one another, with the level
+streams that outgrew the stock level banks behind all of them and the level
+number stash the head's occupants read laid down by the bank in front of
+all of them, so no occupant's block depends on which others the cartridge
+has; and :data:`MANAGED_GRAPHICS_MEMORY`, which packs the graphics files into
+the *graphics banks* above both, the last reservation and the one that grows
 upward -- and everything below is the contract they and the next one answer
 to: what a feature may claim, what it is checked against, and what happens
 when two of them disagree. Every default here is what the code does for a base
@@ -112,9 +108,21 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
-from .asm_defines import block
+from . import (
+    extended_header,
+    graphics_memory,
+    layer3_settings,
+    level_dimensions,
+    level_graphics,
+    lunar_magic_levels,
+)
+from .asm_defines import block, define
+from .asm_regions import EventStamps
 from .bases import RESERVATION_BANK, DrivenPaths, RomBase, TablePool, TracedCode
+from .errors import SmwToolsError
+from .levels import LEVEL_BANK_OFFSET, LEVEL_COUNT, PACKED_HEAD
 from .ram_map import RamMap
+from .rom_image import BANK_RUN
 from .rom_sizes import ROM_SIZES, RomSize
 from .rom_tables import VANILLA_TABLES, RomTable
 
@@ -134,7 +142,7 @@ ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LISTED_CHANGES = 3
 
 
-class FeatureError(Exception):
+class FeatureError(SmwToolsError):
     """A feature that cannot be applied to the base it was asked for."""
 
 
@@ -339,6 +347,14 @@ class Feature:
     #: as the reservation's do -- see :func:`_in_bank`, whose shift is the
     #: same for every bank.
     bank_offset: int = 0
+
+    #: Further bank defines a feature needs filled in from the base, as
+    #: ``(name, offset)`` pairs read the way :attr:`bank_define` and
+    #: :attr:`bank_offset` are: for a feature that occupies one reservation
+    #: and reads another's -- the level animations sit in the reserved run
+    #: and read the level number stash at the level bank's head, which on
+    #: ``sa1`` is not where the config's own default would put it.
+    more_bank_defines: tuple[tuple[str, int], ...] = ()
 
     #: The smallest cartridge this can be built into, as a
     #: :mod:`smw_tools.rom_sizes` id -- ``None`` where the stock 512 KB image
@@ -574,6 +590,42 @@ def _counted(many: int, noun: str) -> str:
     return "" if not many else f"{many} {noun}{'' if many == 1 else 's'}"
 
 
+#: The reserved run's head on a plain build: past the RATS tag at the first
+#: byte of :data:`~smw_tools.bases.RESERVATION_BANK`. Every occupant of
+#: :data:`RESERVED_RUN` declares its addresses from here, as though it led
+#: the run.
+RESERVED_HEAD = (RESERVATION_BANK << 16) | BANK_RUN
+
+#: The level bank's packed head on a plain build
+#: (:data:`smw_tools.levels.PACKED_HEAD`), where every occupant of
+#: :data:`LEVEL_BANK` declares its tables, as though it led the bank.
+LEVEL_HEAD = ((RESERVATION_BANK + LEVEL_BANK_OFFSET) << 16) | PACKED_HEAD
+
+
+def _level_tables(
+    namespace: str, roles: Iterable[str], labels: Iterable[str], head: int = LEVEL_HEAD
+) -> dict[str, RomTable]:
+    """A run of per-level tables, one row a level, back to back from ``head``.
+
+    The roles, the labels and the namespace are the owning module's own, so
+    the names a table is declared under are stated once, beside its grammar.
+    """
+    return {
+        role: RomTable(
+            role=role,
+            label=f"{namespace}_{label}",
+            address=head + index * LEVEL_COUNT,
+        )
+        for index, (role, label) in enumerate(zip(roles, labels, strict=True))
+    }
+
+
+#: What the Layer 3 half of the extended level header comes to, its four
+#: tables and the stubs behind them, which is how far into the block the
+#: music and time limit's three tables start.
+_LAYER3_BYTES = layer3_settings.TABLES_BYTES + 0x1E4
+
+
 def _moved(role: str, address: int) -> RomTable:
     """One stock table, at the address a relocated cartridge keeps it.
 
@@ -660,8 +712,9 @@ OVERWORLD_TABLES_RELOCATED = Feature(
             start_label="SMW_ReservedBankStart",
             end_label="SMW_ReservedBankEnd",
             # The Layer 2 divider table is placed in this run and is nobody's
-            # fragment: two bytes an entry, including the shared end marker.
-            reserved=2 * 0x79,
+            # fragment: one word per event pointer, the shared end marker
+            # included -- `asm_regions.EventStamps.POINTERS` is the count.
+            reserved=2 * EventStamps.POINTERS,
             regions=(
                 "overworld.star_pipe_warps",
                 "overworld.path_exits",
@@ -677,7 +730,7 @@ OVERWORLD_TABLES_RELOCATED = Feature(
     tables={
         table.role: table
         for table in (
-            _moved("overworld_warp_trigger_columns", 0x108008),
+            _moved("overworld_warp_trigger_columns", RESERVED_HEAD),
             _moved("overworld_warp_trigger_rows", 0x10803E),
             _moved("overworld_warp_landings_x", 0x108074),
             _moved("overworld_warp_landings_y", 0x1080AA),
@@ -763,43 +816,53 @@ TRANSLEVEL_REMAP = Feature(
         TablePool(
             start_label="SMW_ReservedBankStart",
             end_label="SMW_ReservedBankEnd",
-            # The 26-byte lookup stub emitted beside the table -- code,
-            # nobody's rows, declared the way the relocation declares the
-            # divider table.
-            reserved=26,
+            # The lookup stub emitted beside the table -- code, nobody's
+            # rows, declared the way the relocation declares the divider
+            # table: the block less the $60 two-byte rows the region holds
+            # (`asm_regions` `overworld.translevel_levels`).
+            reserved=block("TranslevelRemap") - 2 * 0x60,
             regions=("overworld.translevel_levels",),
         ),
     ),
 )
 
 
-#: A level's own graphics files, one row of eight per level number in the
-#: level bank, laid over what its tilesets would load.
+#: A level's own graphics files, one row of sixteen words per level number
+#: at the head of the second graphics bank, laid over what its tilesets
+#: would load.
 #:
 #: A stock build decides a level's eight graphics files from two header
 #: fields, each a tileset number indexing a 26-row list in
 #: ``SMW_UploadGraphicsFiles`` -- so a level loads one of sixteen fixed
 #: combinations per list, all of stock files. Under this feature a level may
-#: carry a row of eight file numbers of its own, one per VRAM slot in the
-#: order FG1, FG2, BG1, FG3, SP1, SP2, SP3, SP4, ``$FF`` keeping the tileset's
-#: file for that slot; two same-size hooks where the uploader reads the two
-#: lists lay the loading level's row over the four files each list gave
-#: (``Config/LevelGraphics.asm``). The level number is the word the feature
-#: stashes at every sublevel load, shared with the custom level palettes
-#: (``Config/LevelNumberStash.asm``). The header's tilesets keep deciding
-#: everything else -- Map16 pages, object set, behaviour -- and an added file
-#: (:data:`MANAGED_GRAPHICS_MEMORY`) becomes loadable by being named here,
-#: though the feature needs nothing else: a level may remix stock files on a
-#: cartridge without it.
+#: carry a row of its own, one twelve-bit file number per slot in the order
+#: FG1, FG2, BG1, FG3, BG2, BG3, SP1, SP2, SP3, SP4, AN2, LG1-LG4, LT3, ``$FFFF``
+#: keeping the tileset's file for that slot; two same-size hooks where the
+#: uploader reads the two lists lay the loading level's row over the four
+#: files each list gave, and AN2 names the file the animated tiles come out
+#: of (``Config/LevelGraphics.asm``). The Layer 3 graphics slots LG1-LG4
+#: are squared at every load that clears Layer 3 (a hook at the tail of
+#: ``SMW_ClearLayer3Tilemap``), and the Layer 3 tilemap LT3 takes the image
+#: hook in ``SMW_InitializeLevelLayer3`` -- the one the extended level header
+#: hooks too, whose settings this feature's stub applies when both are on.
+#: A level whose BG2 or BG3 names a 4bpp file is a **compact level**: the two
+#: slots load at tiles ``$200``-``$2FF``, both layer tilemaps move to
+#: ``$3000``-``$3FFF`` at 64x32, and the frame streams their rows and columns
+#: through hooks of its own -- every other level is drawn exactly as the
+#: stock cartridge draws it (``docs/smw/compact-levels.md``). The level
+#: number is the shared stash at the level bank's head
+#: (``Config/LevelNumberStash.asm``), which is the one thing this feature
+#: wants that bank for. The header's tilesets keep
+#: deciding everything else -- Map16 pages, object set, behaviour.
 #:
-#: The rows are the **first packed occupant of the level bank**
-#: (:data:`LEVEL_BANK`, ``Config/LevelBank.asm``): ``$200`` rows of eight
-#: bytes at the packed head, then the stubs, one block of
-#: :attr:`Feature.block_bytes` whatever else the cartridge has -- which is
-#: what the custom level palettes behind it are shifted by when both are on,
-#: and what :func:`applied` works out. The level number stash the rows are
-#: indexed by is not in that block: the bank lays it down in front of every
-#: occupant (``Config/LevelNumberStash.asm``). The rows are the
+#: **Built on the growable graphics** (:data:`MANAGED_GRAPHICS_MEMORY`):
+#: every file a slot names is read through its ``$1000``-row files table,
+#: and the rows -- ``$4000`` bytes, more than the level bank's packed head
+#: has to spare and as much as that table -- are a fixed-size block at the
+#: head of the second graphics bank, so that bank's packed streams start
+#: behind them (:func:`smw_tools.graphics_memory.streams_offset`) and the
+#: graphics banks are two at least
+#: (:func:`smw_tools.graphics_memory.minimum_bank_count`). The rows are the
 #: fragment ``graphics/levels/level-graphics.asm`` the editor regenerates
 #: (:mod:`smw_tools.level_graphics` is its grammar), shipped naming no level,
 #: so the feature with an unedited table loads exactly what the stock
@@ -808,134 +871,211 @@ LEVEL_GRAPHICS = Feature(
     id="level-graphics",
     name="Per-level graphics",
     summary="A level names its own graphics files, slot by slot, over its "
-    "tilesets' -- and its own animated tiles",
+    "tilesets' -- and its own animated tiles, Layer 3 tiles and Layer 3 tilemap",
     detail="Without it a level's eight graphics files come from its two "
-    "tilesets and nothing else, and its animated tiles are the one set every "
-    "level shares. A level set here takes the file it names in each slot and "
-    "the tileset's in the rest -- the only way an added graphics file is "
-    "loaded -- and the animated tiles it names, which needs the growable "
-    "graphics for a file of that shape. Tilesets still decide Map16 pages, "
-    "objects and behaviour.",
+    "tilesets and nothing else, its animated tiles and Layer 3 tiles are the "
+    "sets every level shares, and its Layer 3 picture is its tileset's. A "
+    "level set here takes the file it names in each slot and the tileset's in "
+    "the rest -- the only way an added graphics file is loaded -- the animated "
+    "tiles and the four Layer 3 graphics files it names, a Layer 3 tilemap "
+    "of its own in place of the tileset's picture, and Lunar Magic's BG2 and "
+    "BG3 slots -- 256 more Layer 1 and 2 tiles, for which the level's tilemaps "
+    "are rearranged. Tilesets still decide Map16 pages, objects and behaviour.",
     defines=(("Define_SMW_LevelGraphics", "1"),),
     bank_define="Define_SMW_LevelBank",
     bank_offset=1,
     min_rom_size="1mb",
-    block_bytes=block("LevelGraphics"),
+    requires=("managed-graphics-memory",),
     tables={
-        "level_graphics_rows": RomTable(
-            role="level_graphics_rows",
+        level_graphics.ROLE: RomTable(
+            role=level_graphics.ROLE,
             label="SMW_LevelGraphics_Rows",
-            address=0x118011,
+            address=(
+                (
+                    RESERVATION_BANK
+                    + graphics_memory.BANK_OFFSET
+                    + graphics_memory.LEVEL_GRAPHICS_BANK
+                )
+                << 16
+            )
+            | level_graphics.ROWS_OFFSET,
         )
     },
 )
 
 
-#: The four bytes Lunar Magic adds to a level's secondary header, and the
-#: Layer 2 scroll settings they carry.
+#: Every arrival placed from one table, and a level's own Lunar Magic
+#: settings.
 #:
-#: Lunar Magic keeps four ``$200``-byte tables beyond the stock secondary
-#: header and carries a copy in every container's level-information slot.
-#: Under this feature the cartridge holds the same four -- one fragment per
-#: byte under ``levels/properties/``, the editor's regions
-#: :data:`smw_tools.lunar_magic_levels.REGION_IDS` -- and reads the scroll
-#: byte: a level with its ``S`` bit set scrolls Layer 2 by a horizontal and
-#: a vertical setting of its own, each one of Lunar Magic's thirty-two,
-#: where the stock game knows eight fixed pairs of four
-#: (``Config/LunarMagicLevels.asm``). Four same-size hooks give the settings
-#: their meaning, at the seams Lunar Magic hooks for its own; the other
-#: three bytes are carried, read by nothing yet.
+#: Lunar Magic describes where the player enters a level three times over
+#: -- a main entrance, a secondary entrance, a separate midway entrance --
+#: in three packings. Under this feature the cartridge holds one **arrival
+#: table** of six-byte rows in the secondary entrance's layout, which has a
+#: place for everything the other two say (:mod:`smw_tools.arrivals`), and
+#: places the player by one row of it at every load; the stock tables'
+#: entrance bits are still read by the stock load and then overwritten, so
+#: nothing they say survives it. Three ``$200``-byte tables beside it hold
+#: what is the level's own -- the scroll byte, the background byte and the
+#: sprite spawn byte, the editor's regions
+#: :data:`smw_tools.lunar_magic_levels.REGION_IDS` -- and a level whose
+#: scroll byte has its ``S`` bit set scrolls Layer 2 by a horizontal and a
+#: vertical setting of its own, each one of Lunar Magic's thirty-two, where
+#: the stock game knows eight fixed pairs of four
+#: (``Config/LunarMagicLevels.asm``). Nine same-size hooks give them their
+#: meaning, at the seams Lunar Magic hooks for its own.
 #:
-#: The tables are the level bank's **third packed occupant**
-#: (:data:`LEVEL_BANK`, ``Config/LevelBank.asm``): the four tables, ``$800``
-#: bytes, then the stubs, one block of :attr:`Feature.block_bytes` behind
-#: the level graphics' and the per-level code's blocks when those are on and
-#: ahead of the custom palettes, which :func:`applied` works out. The level
-#: number the tables are indexed by is the shared stash
+#: The tables are the level bank's **second packed occupant**
+#: (:data:`LEVEL_BANK`, ``Config/LevelBank.asm``): the three tables, the
+#: arrival table, then the stubs, one block of :attr:`Feature.block_bytes`
+#: behind the per-level code's block when that is on and ahead of the
+#: custom palettes, which :func:`applied` works out. The level number the
+#: tables are indexed by is the shared stash
 #: (``Config/LevelNumberStash.asm``). The shipped fragments hold every
-#: level as Lunar Magic writes an untouched one, so the feature with nothing
-#: edited places and scrolls every stock level exactly as the stock cartridge
-#: does -- the load-time offset included, which Lunar Magic leaves the stock
-#: routine to compute.
+#: level as Lunar Magic writes an untouched one and every arrival where the
+#: stock tables put it, so the feature with nothing edited places and
+#: scrolls every stock level exactly as the stock cartridge does -- the
+#: load-time offset included, which Lunar Magic leaves the stock routine to
+#: compute.
 LUNAR_MAGIC_LEVELS = Feature(
     id="lunar-magic-levels",
     name="Lunar Magic level compatibility",
-    summary="A level keeps the four header bytes Lunar Magic adds, and its "
+    summary="Every entrance is placed Lunar Magic's way from one table, and "
     "Layer 2 scrolls by Lunar Magic's settings",
-    detail="Without it a level's Layer 2 scrolls by one of the stock game's "
-    "eight fixed pairs of settings. A level set here picks a horizontal and "
-    "a vertical setting apart, from Lunar Magic's thirty-two -- six more "
-    "ratios, a faster-than-camera one, and twelve that scroll by "
-    "themselves -- and the four bytes a Lunar Magic container carries for a "
-    "level are kept in the cartridge's own tables.",
+    detail="Without it an entrance is one of the stock game's shared "
+    "positions and a level's Layer 2 scrolls by one of eight fixed pairs of "
+    "settings. With it a main, secondary or midway entrance can sit at any "
+    "tile, face left, start the camera relative to the player and make the "
+    "level slippery or water, and a level picks a horizontal and a vertical "
+    "scroll setting apart, from Lunar Magic's thirty-two -- six more "
+    "ratios, a faster-than-camera one, and twelve that scroll by themselves.",
     defines=(("Define_SMW_LunarMagicLevels", "1"),),
     bank_define="Define_SMW_LevelBank",
     bank_offset=1,
     min_rom_size="1mb",
     block_bytes=block("LunarMagicLevels"),
+    tables=_level_tables(
+        lunar_magic_levels.NAMESPACE,
+        (*lunar_magic_levels.ROLES, lunar_magic_levels.ARRIVALS_ROLE),
+        (*lunar_magic_levels.LABELS, lunar_magic_levels.ARRIVALS_LABEL),
+    ),
+)
+
+
+#: What a level says about itself that its five header bytes have no room
+#: for: how Layer 3 behaves, and the music and time limit the header can only
+#: pick out of a table of eight and a table of four.
+#:
+#: Every bit of the primary header is read, so the room for another setting
+#: is not in it. The game's own answer to that is the secondary header --
+#: ``$200``-byte tables indexed by the level number, read at the load rather
+#: than carried beside the level data -- and this feature is seven more of
+#: that shape (``Config/ExtendedLevelHeader.asm``, which places the Layer 3
+#: half in ``Config/Layer3Settings.asm``):
+#:
+#: - **Layer 3**: four bytes saying how the level scrolls Layer 3 on each
+#:   axis out of the same thirty-two settings the Layer 2 scroll byte names
+#:   (:data:`LUNAR_MAGIC_LEVELS`), a signed offset per axis in 16x16 tiles,
+#:   whether Layer 3 is drawn through the colour maths and whether it is on
+#:   the subscreen (:mod:`smw_tools.layer3_settings`). Without them a level's
+#:   Layer 3 behaves however the image its tileset loads behaves, so two
+#:   levels sharing a tileset share all of it. **A tide level is left
+#:   alone**: the rising and falling tides are Layer 3 with interaction
+#:   underneath, driven by their own frame code and their own state, and a
+#:   level whose Layer 3 is one ignores these tables outright.
+#: - **The music and the time limit**: three bytes, the music register's
+#:   value and the clock's three digits with a flag deciding whether it is
+#:   set on every entry (:mod:`smw_tools.extended_header`). Written at the
+#:   end of the level load, behind the header parse that set both and ahead
+#:   of game mode ``$11`` handing the music register to the sound chip, so
+#:   what the level says is what is played and counted.
+#:
+#: Seven ``$200``-byte tables in the **level bank**, behind the Lunar Magic
+#: tables and ahead of the custom palettes (:data:`LEVEL_BANK`), declared as
+#: though they led the bank -- :func:`applied` moves them past whichever
+#: occupants ahead the cartridge has. The shipped rows are all zero, so the
+#: feature with an unedited table places, plays and counts exactly what the
+#: stock cartridge does.
+EXTENDED_LEVEL_HEADER = Feature(
+    id="extended-level-header",
+    name="Extended level header",
+    summary="A level says how its Layer 3 behaves and what it plays and "
+    "counts down from, past what its five header bytes can name",
+    detail="Without it a level's music is one of eight tracks and its time "
+    "limit one of four values, both fixed the moment the header is parsed, "
+    "and its Layer 3 behaves however the image its tileset loads behaves -- "
+    "two levels sharing a tileset share all of it. Here a level names any "
+    "track the sound driver has and any time limit up to 999, with a switch "
+    "that starts the clock again on every entry rather than only from the "
+    "map, and scrolls Layer 3 by settings of its own on each axis from an "
+    "offset of its own. A level that says nothing plays, counts and draws "
+    "exactly what the stock cartridge does, and a level whose Layer 3 is a "
+    "tide keeps the tide.",
+    defines=(("Define_SMW_ExtendedLevelHeader", "1"),),
+    bank_define="Define_SMW_LevelBank",
+    bank_offset=1,
+    min_rom_size="1mb",
+    block_bytes=block("ExtendedLevelHeader"),
+    # The Layer 3 tables, their stubs, then the music and the time limit's.
     tables={
-        role: RomTable(role=role, label=f"SMW_LunarMagicLevels_{label}", address=at)
-        for role, label, at in (
-            ("lunar_magic_entrance", "Entrance", 0x118011),
-            ("lunar_magic_scroll", "Scroll", 0x118211),
-            ("lunar_magic_entrance_y", "EntranceY", 0x118411),
-            ("lunar_magic_background", "Background", 0x118611),
-        )
+        **_level_tables(
+            layer3_settings.NAMESPACE, layer3_settings.ROLES, layer3_settings.LABELS
+        ),
+        **_level_tables(
+            extended_header.NAMESPACE,
+            extended_header.ROLES,
+            extended_header.LABELS,
+            head=LEVEL_HEAD + _LAYER3_BYTES,
+        ),
     },
 )
 
 
-#: How a level's Layer 3 scrolls, where it starts, and which screen it is
-#: drawn on.
+#: A horizontal level's height, past the stock twenty-seven rows.
 #:
-#: The stock game gives a level no say in any of it: which Layer 3 image
-#: loads is its tileset's and its secondary header's between them, and how
-#: the image behaves comes with the image -- a tide rises and falls, a
-#: tileset-specific background auto-scrolls at one fixed speed or tracks
-#: half of Layer 1, and everything else is nailed down with the scroll
-#: routine switched off. Under this feature every level carries four bytes
-#: of its own (``Config/Layer3Settings.asm``): a horizontal and a vertical
-#: scroll setting out of the same thirty-two the Layer 2 scroll byte names
-#: (:data:`LUNAR_MAGIC_LEVELS`), a signed offset per axis in 16x16 tiles,
-#: whether Layer 3 is drawn through the colour maths, and whether it is on
-#: the subscreen.
+#: The stock horizontal level is thirty-two screens of sixteen columns by
+#: twenty-seven rows, and the figure is wired through the game: the
+#: per-screen pointer tables, the object loader's screen crossings, every
+#: collision routine's bottom, the camera's floor and the tile buffering,
+#: which uploads a whole column because the whole height fits the tilemap.
+#: Under this feature each level has a byte, ``TB0MMMMM``, in a
+#: ``$200``-byte table of its own (``Config/LevelDimensions.asm``): which of
+#: Lunar Magic's thirty-two heights it is, from fourteen rows to the tile
+#: buffer as one column, and whether the camera may show its bottom row
+#: (:mod:`smw_tools.level_dimensions`). The load works the level's
+#: geometry out of it and every reader of the stock figure reads the
+#: result; a level taller than the tilemap's thirty-two rows is drawn as a
+#: window of rows and columns around the camera, the way a vertical level
+#: draws rows and a horizontal one columns. A vertical level, a boss room
+#: and an entrance room keep the stock layout whatever the byte says.
 #:
-#: **A tide level is left alone.** The rising and falling tides are Layer 3
-#: with interaction underneath, driven by their own frame code and their own
-#: state; a level whose Layer 3 is one ignores these tables outright.
-#:
-#: Four ``$200``-byte tables in the **level bank**, behind the Lunar Magic
-#: tables and ahead of the custom palettes (:data:`LEVEL_BANK`), declared as
-#: though they led the bank -- :func:`applied` moves them past whichever
-#: occupants ahead the cartridge has. The shipped rows are all zero, so the
-#: feature with an unedited table places exactly what the stock cartridge
-#: places.
-LAYER3_SETTINGS = Feature(
-    id="layer3-settings",
-    name="Per-level Layer 3",
-    summary="A level says how its Layer 3 scrolls, where it starts and which "
-    "screen it is drawn on",
-    detail="Without it a level's Layer 3 behaves however the image its "
-    "tileset loads behaves: fixed, auto-scrolling at one speed, or tracking "
-    "half of Layer 1 -- and two levels sharing a tileset share all of it. "
-    "Here a level scrolls Layer 3 by a setting of its own on each axis, out "
-    "of the same thirty-two Layer 2 has, from an offset of its own, and can "
-    "put it on the subscreen or draw it translucent. A level whose Layer 3 "
-    "is a tide keeps the tide.",
-    defines=(("Define_SMW_Layer3Settings", "1"),),
+#: One table in the **level bank**, behind the extended level header and
+#: ahead of the custom palettes (:data:`LEVEL_BANK`), declared as though it
+#: led the bank -- :func:`applied` moves it past whichever occupants ahead
+#: the cartridge has. The shipped rows are all zero, so the feature with an
+#: unedited table lays out, scrolls and collides exactly what the stock
+#: cartridge does.
+LEVEL_DIMENSIONS = Feature(
+    id="level-dimensions",
+    name="Custom level dimensions",
+    summary="A horizontal level picks its height, from fourteen rows to the "
+    "whole tile buffer as one column",
+    detail="Without it every horizontal level is twenty-seven rows tall and "
+    "the camera stops a row short of the bottom. Here a level picks one of "
+    "Lunar Magic's thirty-two heights -- the same tile budget as a shape, "
+    "fewer screens across for more rows down -- and whether its bottom row "
+    "is shown, and a level taller than the screen's tilemap scrolls both "
+    "ways. Objects reach the rows past thirty-two through vertical screen "
+    "jumps; sprites stay in the first thirty-two until the sprite list "
+    "format grows. A level that says nothing is laid out exactly as the "
+    "stock cartridge lays it out.",
+    defines=(("Define_SMW_LevelDimensions", "1"),),
     bank_define="Define_SMW_LevelBank",
     bank_offset=1,
     min_rom_size="1mb",
-    block_bytes=block("Layer3Settings"),
-    tables={
-        role: RomTable(role=role, label=f"SMW_Layer3Settings_{label}", address=at)
-        for role, label, at in (
-            ("layer3_horizontal", "Horizontal", 0x118011),
-            ("layer3_vertical", "Vertical", 0x118211),
-            ("layer3_offset_x", "OffsetX", 0x118411),
-            ("layer3_offset_y", "OffsetY", 0x118611),
-        )
-    },
+    block_bytes=block("LevelDimensions"),
+    tables=_level_tables(
+        level_dimensions.NAMESPACE, (level_dimensions.ROLE,), (level_dimensions.LABEL,)
+    ),
 )
 
 
@@ -956,15 +1096,14 @@ LAYER3_SETTINGS = Feature(
 #: is what :attr:`Feature.bank_offset` says. Fixed and distinct from the
 #: relocation's bank on every base, so any combination of the features is
 #: collision-free, and independent of the relocation: neither requires the
-#: other. The bank's other occupants are :data:`LEVEL_GRAPHICS`, whose
-#: fixed-size block goes in front of the table when that feature is on,
-#: :data:`UBERASM_SUPPORT`, whose level code block sits behind that, and
-#: :data:`MANAGED_LEVEL_MEMORY`, which packs level streams behind the blobs;
-#: :data:`LEVEL_BANK` is the order.
+#: other. The bank's other occupants are the rest of :data:`LEVEL_BANK`: the
+#: packed head's, whose blocks go in front of this table when they are on,
+#: and :data:`MANAGED_LEVEL_MEMORY`, which packs level streams behind the
+#: blobs.
 #:
 #: The pointer table sits at the run's head -- or behind whichever of the
-#: level graphics' and level code's blocks are on, which :func:`applied`
-#: works out -- so its address is declared
+#: head's occupants ahead of it are on, which :func:`applied` works out --
+#: so its address is declared
 #: the way every relocated table's is: as though nothing were in front of it.
 #: The blobs after the stubs are named by its rows and read through the
 #: build's own symbol file, like any grown fragment. The editor regenerates
@@ -984,7 +1123,7 @@ LEVEL_CUSTOM_PALETTES = Feature(
     detail="Without it every level's colours come from shared tables, so "
     "recolouring one setting recolours every level that uses it. A level "
     "dressed here changes alone. Room for 60 palettes, fewer where the "
-    "per-level graphics lead the same bank or growable levels have "
+    "other per-level tables share the same bank or growable levels have "
     "overflowed into it.",
     defines=(("Define_SMW_LevelCustomPalettes", "1"),),
     bank_define="Define_SMW_LevelBank",
@@ -997,7 +1136,7 @@ LEVEL_CUSTOM_PALETTES = Feature(
         "level_palette_pointers": RomTable(
             role="level_palette_pointers",
             label="SMW_LevelCustomPalettes_Pointers",
-            address=0x118011,
+            address=LEVEL_HEAD,
         )
     },
 )
@@ -1020,62 +1159,58 @@ def _moved_text(role: str, address: int) -> RomTable:
 #:
 #: The stock game defines 512 Map16 tiles, resolved per tileset at level
 #: load, and every object routine writes one of them. Under this feature the
-#: cartridge holds four more pages, ``$02``-``$05``, as one flat table -- a
-#: tile there is the same block in every level -- with a two-byte acts-like
-#: word per tile naming the vanilla tile it borrows its interaction from,
-#: and the four standard objects Lunar Magic places such tiles with: ``22``
-#: and ``23`` one page-0 or page-1 tile over a rectangle, ``27`` and ``29``
-#: a tile or a rectangle of consecutive tiles off any page
-#: (``Config/CustomTiles.asm``; :mod:`smw_tools.custom_tiles` is the shared
-#: vocabulary).
+#: cartridge holds Lunar Magic's foreground pages by Lunar Magic's own
+#: numbers -- any of ``$02``-``$7F``, each one flat table, a tile there the
+#: same block in every level -- with a two-byte acts-like word per tile
+#: naming the tile it borrows its interaction from, acts-like words for
+#: pages ``$00``-``$01`` where the project sets them, and the four standard
+#: objects Lunar Magic places such tiles with: ``22`` and ``23`` one page-0
+#: or page-1 tile over a rectangle, ``27`` and ``29`` a tile or a rectangle
+#: of consecutive tiles off any page (``Config/CustomTiles.asm``;
+#: :mod:`smw_tools.custom_tiles` is the shared vocabulary).
 #:
-#: **The tables are one Lunar Magic container, sliced.** The definitions and
-#: the acts-like words are ``incbin``'d by offset out of
-#: ``GFX/Map16/CustomTiles.map16``, so a project overlays one file and
-#: Lunar Magic's own Map16 editor can read and write it. The tree's copy
-#: holds the custom pages empty and every acts-like word Lunar Magic's
-#: default, so the feature with nothing edited draws nothing a stock level
-#: did not.
+#: **One container, sliced by page.** Every page is ``incbin``'d by offset
+#: out of ``GFX/Map16/CustomTiles.map16``, and ``GFX/Map16/held-pages.asm``
+#: names the pages held -- ``$02``-``$05`` always, every other one the
+#: editor derives from the container.
 #:
-#: The block -- the two tables, the undefined tile, the stubs -- is the
-#: reserved run's third occupant, behind the relocated overworld tables and
-#: ahead of the text; the two addresses are declared as though it led the
-#: run, and :func:`applied` reads them past whichever of the two ahead the
-#: cartridge has. It is nobody's editable fragment, so the whole block is
-#: the pool's reservation.
+#: The block -- the page directory and the stubs -- is the reserved run's
+#: third occupant, behind the relocated overworld tables and ahead of the
+#: text; the directory is declared as though it led the run, and
+#: :func:`applied` reads it past whichever of the two ahead the cartridge
+#: has. The pages themselves are in the custom tiles' own banks
+#: (``Config/CustomTilesBank.asm``), above the music banks, found only
+#: through the directory -- so they declare no address, and the run may
+#: start wherever the music ends. It is nobody's editable fragment, so the
+#: whole block is the pool's reservation.
 CUSTOM_TILES = Feature(
     id="custom-tiles",
     name="Custom tiles",
-    summary="Four Map16 pages of the project's own tiles, placed by Lunar "
-    "Magic's direct-tile objects",
+    summary="Map16 pages of the project's own tiles, placed by Lunar Magic's "
+    "direct-tile objects",
     detail="Without it a level is built from the 512 tiles the game "
-    "defines, and every block in it is one of those. Here a project draws "
-    "1024 tiles of its own in the Tilemap editor, each acting like a stock "
-    "tile of its choosing, and places them on Layer 1 one at a time or as "
-    "a rectangle -- the objects a Lunar Magic level places them with.",
+    "defines, and every block in it is one of those. Here a project holds "
+    "Lunar Magic's foreground pages, each tile acting like a tile of its "
+    "choosing, and places them on Layer 1 one at a time or as a rectangle "
+    "-- the objects a Lunar Magic level places them with.",
     defines=(("Define_SMW_CustomTiles", "1"),),
     bank_define="Define_SMW_ReservedBank",
     min_rom_size="1mb",
-    # The four pages, the acts-like words, the undefined tile and the stubs.
+    # The page directory and the stubs.
     block_bytes=block("CustomTiles"),
     tables={
-        "custom_tiles_definitions": RomTable(
-            role="custom_tiles_definitions",
-            label="SMW_CustomTiles_Definitions",
-            address=0x108008,
-        ),
-        "custom_tiles_acts_like": RomTable(
-            role="custom_tiles_acts_like",
-            label="SMW_CustomTiles_ActsLike",
-            address=0x10A008,
+        "custom_tiles_pages": RomTable(
+            role="custom_tiles_pages",
+            label="SMW_CustomTiles_Pages",
+            address=RESERVED_HEAD,
         ),
     },
     pools=(
         TablePool(
             start_label="SMW_ReservedBankStart",
             end_label="SMW_ReservedBankEnd",
-            # Every byte of the block: the container is incbin'd, not a
-            # fragment the editor emits rows into.
+            # Every byte of the block: the directory is assembled from the
+            # pages' labels, not a fragment the editor emits rows into.
             reserved=block("CustomTiles"),
             regions=(),
         ),
@@ -1083,54 +1218,47 @@ CUSTOM_TILES = Feature(
 )
 
 
-
-#: The music and time limit a level's own object stream can name, past the
-#: eight tracks and four times its header offers.
-#:
-#: The header's music field is three bits into a table of eight tracks and
-#: its time field two bits into a table of four, both read once at the top
-#: of the level load. Lunar Magic adds two standard objects that say the
-#: same things without the tables -- ``26`` names any track the music
-#: register takes and ``28`` any three-digit time limit, with a flag that
-#: resets the timer on every entry rather than only on the way in from the
-#: map -- and this feature is those two objects
-#: (``Config/HeaderBypasses.asm``; :mod:`smw_tools.header_bypasses` is the
-#: shared record grammar).
-#:
-#: **They win because of where they run.** The object pass is behind the
-#: header parse and ahead of the music register reaching the sound chip, so
-#: an object that writes either one overwrites what the header put there
-#: and nothing is played or counted twice.
-#:
-#: It declares no table: everything the feature reads is in the level's own
-#: stream. The block is the two routines and their return stub, the
-#: reserved run's fourth occupant, behind the custom tiles and ahead of the
-#: text; nothing of it is an editable fragment, so the whole block is the
-#: pool's reservation.
-HEADER_BYPASSES = Feature(
-    id="header-bypasses",
-    name="Music and time bypasses",
-    summary="A level names any music track and any time limit, out of its "
-    "own object stream",
-    detail="Without it a level plays one of the eight tracks its header's "
-    "three bits can name and counts down from one of four times. Here two "
-    "objects in the level's own data say either outright -- any track the "
-    "sound driver has, any time limit up to 999, and a switch that starts "
-    "the clock again every time the level is entered rather than only from "
-    "the map. A level carrying neither object plays and counts exactly "
-    "what its header says.",
-    defines=(("Define_SMW_HeaderBypasses", "1"),),
+#: **Level animations**: a level's own animated tiles and colours, and one
+#: global table every level runs (``Config/LevelAnimations.asm``) -- Lunar
+#: Magic's engine, slot for slot, over tables the editor compiles from the
+#: level containers and the project's ``animations/global.bin``
+#: (:mod:`smw_tools.level_animations`). The index -- three bytes a level,
+#: the global row, a settings byte a level -- and the engine are one block of
+#: the reserved run, behind the custom tiles and ahead of the text; the
+#: compiled tables and the bytes their frames upload are the feature's own
+#: growable banks, above the custom tiles'
+#: (``Config/LevelAnimationsBank.asm``, :mod:`smw_tools.growable_banks`).
+#: The load reads the level number stash, so the feature wants the level
+#: bank too, whose number the base fills in beside the reserved bank's.
+LEVEL_ANIMATIONS = Feature(
+    id="level-animations",
+    name="Level animations",
+    summary="A level animates tiles and colours of its own, and every level "
+    "a global set",
+    detail="Without it a level animates the game's own coins, question "
+    "blocks and lava and flashes one colour, the same in every level. Here a "
+    "level carries up to 32 animations of its own -- tiles uploaded from any "
+    "graphics file, colours cycled or rotated, each running always or on a "
+    "switch, a timer or a trigger a level's code sets -- and the project one "
+    "set every level runs, as a Lunar Magic hack's ExAnimation does; the "
+    "game's own animations keep running unless a level turns them off.",
+    defines=(("Define_SMW_LevelAnimations", "1"),),
     bank_define="Define_SMW_ReservedBank",
+    more_bank_defines=(("Define_SMW_LevelBank", 1),),
     min_rom_size="1mb",
-    # The two object routines and the return stub they share.
-    block_bytes=block("HeaderBypasses"),
+    block_bytes=block("LevelAnimations"),
+    tables={
+        "level_animations_index": RomTable(
+            role="level_animations_index",
+            label="SMW_LevelAnimations_Levels",
+            address=RESERVED_HEAD,
+        ),
+    },
     pools=(
         TablePool(
             start_label="SMW_ReservedBankStart",
             end_label="SMW_ReservedBankEnd",
-            # Every byte of the block: it is code, not a fragment the editor
-            # emits rows into.
-            reserved=block("HeaderBypasses"),
+            reserved=block("LevelAnimations"),
             regions=(),
         ),
     ),
@@ -1138,17 +1266,18 @@ HEADER_BYPASSES = Feature(
 
 
 #: Where the relocated text lands with nothing in front of it: the stubs at
-#: the head of the shared reserved run, then the level-name tables out of
-#: bank $04 and the message tables out of bank $05, packed --
-#: ``Config/StringTableRelocation.asm``.
+#: the head of the shared reserved run -- their length the assembler's own
+#: declaration, which the placement asserts against -- then the level-name
+#: tables out of bank $04 and the message tables out of bank $05, packed
+#: (``Config/StringTableRelocation.asm``).
 #:
 #: The text is the run's **last** occupant, so on a cartridge that also has
-#: the translevel remap, the relocated overworld tables or the custom tiles
-#: every address below is that much further on, which :func:`applied` works out from
-#: :data:`RESERVED_RUN`. Last is the place for it: the block's length is the
-#: one in that run a release decides, and behind it there is nothing for that
-#: to move.
-_STRINGS_RUN = 0x108008 + 0x144
+#: any occupant ahead of it in :data:`RESERVED_RUN` every address below is
+#: that much further on, which :func:`applied` works out. Last is the place
+#: for it: the block's length is the one in that run a release decides, and
+#: behind it there is nothing for that to move.
+_STRINGS_STUBS = define("Define_SMW_RelocatedStringsStubBytes")
+_STRINGS_RUN = RESERVED_HEAD + _STRINGS_STUBS
 
 STRING_TABLES_RELOCATED = Feature(
     id="string-tables-relocated",
@@ -1171,14 +1300,14 @@ STRING_TABLES_RELOCATED = Feature(
     label_bound_scans=("strings.level_messages",),
     # The shared run, named by the same labels as its other occupants, which
     # applied() merges into one. Three things this feature puts in it are
-    # nobody's fragment: the three stubs (324 bytes), the message lines' VRAM
-    # positions (16) and the three name offset tables (118), the last two
-    # derived by the assembler from the strings' labels.
+    # nobody's fragment: the three stubs, the message lines' VRAM positions
+    # (16) and the three name offset tables (118), the last two derived by
+    # the assembler from the strings' labels.
     pools=(
         TablePool(
             start_label="SMW_ReservedBankStart",
             end_label="SMW_ReservedBankEnd",
-            reserved=0x144 + 16 + 2 * (31 + 15 + 13),
+            reserved=_STRINGS_STUBS + 16 + 2 * (31 + 15 + 13),
             regions=("strings.level_names", "strings.level_messages"),
         ),
     ),
@@ -1197,9 +1326,9 @@ STRING_TABLES_RELOCATED = Feature(
 )
 
 
-#: The level banks packed end to end and overflowing into the level bank, so
-#: a level grows into whatever the others leave -- and the room the project's
-#: own level files take.
+#: The level banks packed end to end and overflowing into the level bank and
+#: on into banks of their own, so a level grows into whatever the others
+#: leave -- and the room the project's own level files take.
 #:
 #: A stock build inserts the level streams through seven bank macros in banks
 #: ``$06`` and ``$07``, each placed at a literal address and packed to the
@@ -1212,8 +1341,14 @@ STRING_TABLES_RELOCATED = Feature(
 #: stream that reaches the end of a run placed at the start of the next, and
 #: every pointer-table row recomputed from the labels
 #: (``Config/ManagedLevelMemory.asm``). Nothing reaches the level bank until
-#: the two stock banks are full. A bank the feature reserves is why it needs
-#: a 1 MB cartridge, like the bank's other occupants.
+#: the two stock banks are full. Past the level bank the packing goes on into
+#: the **level streams' banks** (``Config/LevelStreamsBank.asm``), the
+#: topmost of :mod:`smw_tools.growable_banks`' runs: as many as the build
+#: asks for with ``Define_SMW_LevelStreamsBankCount`` -- none by default --
+#: which the editor works out as the smallest count the streams fit
+#: (:attr:`smw_tools.levels.Packing.opened`). A bank the feature reserves is
+#: why it needs a 1 MB cartridge, like the bank's other occupants; the
+#: level streams' banks size the cartridge as the other growable runs do.
 #:
 #: Two same-size hooks in the loader supply what the packing takes away: each
 #: sprite list's bank, read off a table of one byte per level in place of the
@@ -1246,9 +1381,9 @@ MANAGED_LEVEL_MEMORY = Feature(
     summary="Room for levels to grow, and for levels the project adds",
     detail="Without it the levels are packed to the byte in fixed groups, so "
     "an object added to one is paid for by another in the same group. Here "
-    "the levels are one sequence that overflows into an expansion bank, and "
-    "added levels pack after the game's own. Nothing moves until a level "
-    "grows.",
+    "the levels are one sequence that overflows into expansion banks, as "
+    "many as the levels need, and added levels pack after the game's own. "
+    "Nothing moves until a level grows.",
     defines=(("Define_SMW_ManagedLevelMemory", "1"),),
     bank_define="Define_SMW_LevelBank",
     bank_offset=1,
@@ -1265,7 +1400,7 @@ MANAGED_LEVEL_MEMORY = Feature(
 
 #: The graphics files packed end to end and overflowing into the graphics
 #: banks, so a redrawn file grows into whatever the others leave, files can
-#: be added up to ``$FE``, and an added file can be 4bpp.
+#: be added up to ``$FFE``, and an added file can be 4bpp.
 #:
 #: A stock build inserts the 52 compressed graphics files through one bank
 #: macro in banks ``$08``-``$0B``, packed to the byte against the fitted
@@ -1283,26 +1418,29 @@ MANAGED_LEVEL_MEMORY = Feature(
 #:
 #: Two same-size hooks in bank ``$00``, both inside the stretch SA-1 Pack
 #: leaves alone, read the fixed head of the first graphics bank: the
-#: decompressor takes every file's pointer off a 256-row table there in
-#: place of the stock tables, and the uploader reads a format byte per file
-#: and copies a 4bpp file to VRAM whole in place of the 3bpp expansion.
-#: The upload cache's "no file" sentinel becomes ``$FF`` so that ``$80`` is a
+#: decompressor takes every file's pointer off a ``$1000``-row files table
+#: there in place of the stock tables -- a long pointer and a format byte
+#: per twelve-bit file number -- and the uploader reads the format byte and
+#: copies a 4bpp file to VRAM whole in place of the 3bpp expansion. The
+#: upload cache's "no file" sentinel becomes ``$FF`` so that ``$80`` is a
 #: file. **No stream has an address to declare**: they are read where the
-#: assembler put them, through the pointer table and the build's own symbol
+#: assembler put them, through the files table and the build's own symbol
 #: file, and :func:`smw_tools.graphics_memory.pack` is the packer's own
-#: arithmetic for pricing a save. The two tables declared are the head's.
+#: arithmetic for pricing a save. The one table declared is the head's.
 #:
 #: The graphics banks are **three past the base's reservation bank** -- one
 #: past the sprite bank; ``$13`` on a plain build, ``$14`` on ``sa1`` -- which
 #: is what :attr:`Feature.bank_offset` says, and how many the run takes is a
 #: build define beside the bank's (``Define_SMW_GraphicsBankCount``,
 #: :func:`smw_tools.graphics_memory.bank_count_define`), not a fact declared
-#: here: the count is the project's, and :func:`smw_tools.graphics_memory.rom_size_for`
-#: is the cartridge it needs. Graphics is the **last** reservation, because
-#: it is the one with an unbounded appetite: nothing may ever reserve above
-#: it, and a future fixed-appetite feature reserves below and bumps its
-#: bank. One bank needs the 1 MB cartridge the feature declares; a count
-#: that runs past bank ``$1F`` needs more, which the size function says.
+#: here: the count is the project's, and
+#: :func:`smw_tools.growable_banks.rom_size_for` is the cartridge it and the
+#: growable runs above it need. Graphics is the last reservation that
+#: declares an address: the music and the custom tiles grow above it, found
+#: by symbol and through the page directory, and a future fixed-appetite
+#: feature reserves below and bumps its bank. One bank needs the 1 MB
+#: cartridge the feature declares; a count that puts any run past bank
+#: ``$1F`` needs more, which the size function says.
 MANAGED_GRAPHICS_MEMORY = Feature(
     id="managed-graphics-memory",
     name="Growable graphics",
@@ -1310,22 +1448,18 @@ MANAGED_GRAPHICS_MEMORY = Feature(
     "adds, 4bpp included",
     detail="Without it the 52 graphics files fill four banks to the byte and "
     "none can be added. Here they are one sequence that overflows into as "
-    "many expansion banks as the project asks for, and files up to $FE can "
+    "many expansion banks as the project asks for, and files up to $FFE can "
     "be added, each 3bpp or 4bpp. Nothing moves until a file grows.",
     defines=(("Define_SMW_ManagedGraphicsMemory", "1"),),
     bank_define="Define_SMW_GraphicsBank",
     bank_offset=3,
     min_rom_size="1mb",
     tables={
-        "graphics_pointers": RomTable(
-            role="graphics_pointers",
-            label="SMW_ManagedGraphics_Pointers",
-            address=0x138008,
-        ),
-        "graphics_formats": RomTable(
-            role="graphics_formats",
-            label="SMW_ManagedGraphics_Formats",
-            address=0x138308,
+        graphics_memory.FILES_ROLE: RomTable(
+            role=graphics_memory.FILES_ROLE,
+            label="SMW_ManagedGraphics_Files",
+            address=((RESERVATION_BANK + graphics_memory.BANK_OFFSET) << 16)
+            | graphics_memory.FILES_OFFSET,
         ),
     },
 )
@@ -1346,8 +1480,8 @@ MANAGED_GRAPHICS_MEMORY = Feature(
 #: two bytes per entry point, so a level may have any of the four and pay
 #: for none of the others; a zero row is a level that runs nothing at that
 #: moment, which is every row as shipped. The tables are the level bank's
-#: **second packed occupant** (:data:`LEVEL_BANK`), behind the per-level
-#: graphics' block and in front of the custom level palettes -- the
+#: **first packed occupant** (:data:`LEVEL_BANK`), at its packed head and
+#: in front of the custom level palettes -- the
 #: palettes' blobs are the packed head's growing end, so nothing may
 #: declare an address past them, which is what fixes this occupant's
 #: place. The level number the dispatch reads is the word the load
@@ -1412,7 +1546,7 @@ UBERASM_SUPPORT = Feature(
         f"level_code_{when}_rows": RomTable(
             role=f"level_code_{when}_rows",
             label=f"SMW_LevelCode_{when.capitalize()}Rows",
-            address=0x118011 + index * 0x400,
+            address=LEVEL_HEAD + index * 0x400,
         )
         for index, when in enumerate(("load", "init", "main", "nmi"))
     },
@@ -1514,39 +1648,38 @@ CUSTOM_SPRITES = Feature(
 )
 
 
-
-#: The occupants of the level bank, in the order it holds them: the level
-#: graphics' fixed-size block at its head, the level code's tables behind
-#: it, the palettes behind those, and the packed level streams last, up to
-#: the managed level banks' fixed tail. All four share one bank define and
-#: one offset from the reservation bank.
+#: The occupants of the level bank, in the order it holds them: the
+#: per-level tables packed from its head, the palettes' pointer table and
+#: blobs last among those, and the packed level streams behind everything,
+#: up to the managed level banks' fixed tail. All of them share one bank
+#: define and one offset from the reservation bank.
 #:
-#: The first four pack from the head and are :data:`LEVEL_BANK_HEAD`: each
-#: declares its length and the next is read that much further on when both
-#: are on, exactly as :data:`RESERVED_RUN`'s occupants shift one another.
-#: The streams are the bank's last occupant and declare nothing but the
-#: tail's table, which is fixed to the bank's end and shifts for nothing --
-#: so they are in the order and not in the packed head.
+#: Every occupant but the streams packs from the head and is in
+#: :data:`LEVEL_BANK_HEAD`: each declares its length and the next is read
+#: that much further on when both are on, exactly as :data:`RESERVED_RUN`'s
+#: occupants shift one another. The streams are the bank's last occupant and
+#: declare nothing but the tail's table, which is fixed to the bank's end and
+#: shifts for nothing -- so they are in the order and not in the packed head.
 LEVEL_BANK: tuple[str, ...] = (
-    LEVEL_GRAPHICS.id,
     UBERASM_SUPPORT.id,
     LUNAR_MAGIC_LEVELS.id,
-    LAYER3_SETTINGS.id,
+    EXTENDED_LEVEL_HEADER.id,
+    LEVEL_DIMENSIONS.id,
     LEVEL_CUSTOM_PALETTES.id,
     MANAGED_LEVEL_MEMORY.id,
 )
 
 #: The level bank's occupants whose declared addresses shift by what is in
-#: front of them -- see :data:`LEVEL_BANK`.
-LEVEL_BANK_HEAD: tuple[str, ...] = LEVEL_BANK[:5]
+#: front of them -- every occupant but the streams; see :data:`LEVEL_BANK`.
+LEVEL_BANK_HEAD: tuple[str, ...] = LEVEL_BANK[:-1]
 
 
 #: The occupants of the shared reserved run, in the order the ROM map emits
 #: them -- ``Config/ReservedBank.asm``'s list, restated here because the
 #: reading side needs it too.
 #:
-#: **The order is a fact, not a convenience.** Each of the three is switched
-#: on by itself, so each declares its tables as though the run were empty in
+#: **The order is a fact, not a convenience.** Each occupant is switched on
+#: by itself, so each declares its tables as though the run were empty in
 #: front of it, and what an occupant is actually read at is that plus the
 #: :meth:`Feature.shifts_by` of whichever occupants ahead of it the cartridge
 #: also has -- which is what :func:`applied` works out. The assembler is told
@@ -1561,7 +1694,7 @@ RESERVED_RUN: tuple[str, ...] = (
     TRANSLEVEL_REMAP.id,
     OVERWORLD_TABLES_RELOCATED.id,
     CUSTOM_TILES.id,
-    HEADER_BYPASSES.id,
+    LEVEL_ANIMATIONS.id,
     STRING_TABLES_RELOCATED.id,
 )
 
@@ -1572,17 +1705,41 @@ RESERVED_RUN: tuple[str, ...] = (
 #: :func:`_check_packed_runs` refuses a declaration over.
 PACKED_RUNS: tuple[tuple[str, ...], ...] = (RESERVED_RUN, LEVEL_BANK_HEAD)
 
+#: The features that read the level number stash the level bank lays down
+#: at its head (``Config/LevelNumberStash.asm``): every occupant of its
+#: packed head, and the per-level graphics, whose rows are at the head of
+#: the second graphics bank and which want the level bank for the stash
+#: alone.
+STASH_READERS: tuple[str, ...] = (
+    *LEVEL_BANK_HEAD,
+    LEVEL_GRAPHICS.id,
+    LEVEL_ANIMATIONS.id,
+)
 
-#: Every feature this build knows, by id. An id a project names and this
-#: registry does not have is refused rather than ignored -- see :func:`applied`
-#: -- because reading a cartridge through the wrong facts is the failure this
-#: module exists to prevent.
-#:
-#: **The order is the order a reader is shown them**, and nothing else -- where
-#: a feature's data lands is :data:`RESERVED_RUN` and :data:`LEVEL_BANK`, which
-#: say so themselves. The four that buy room to grow lead, because that is the
-#: question someone opening the Features dialog is usually asking; the ones
-#: that add a per-level or per-tile choice follow.
+
+#: The features whose cartridge draws a stock background's five rows past
+#: its twenty-seven -- rows the stock column builder never writes -- as the
+#: blank tile, :data:`BACKGROUND_ROWS_BLANK_TILE` (``Config/BackgroundRows.asm``):
+#: the two that can scroll Layer 2 down to them, and the custom tiles,
+#: whose stub takes the column over. A compact level's window draws them
+#: blank on its own, whichever of these the cartridge has. Without any, the
+#: rows are whatever the console left in VRAM.
+BACKGROUND_ROWS_FILLERS: tuple[str, ...] = (
+    CUSTOM_TILES.id,
+    LEVEL_DIMENSIONS.id,
+    LUNAR_MAGIC_LEVELS.id,
+)
+
+#: The Map16 tile those rows show.
+BACKGROUND_ROWS_BLANK_TILE = define("Define_SMW_BackgroundRows_BlankTile")
+
+
+def fills_background_rows(features: Iterable[str]) -> bool:
+    """Whether a cartridge with ``features`` draws a stock background's
+    rows past its twenty-seven as :data:`BACKGROUND_ROWS_BLANK_TILE`."""
+    return bool(set(features) & set(BACKGROUND_ROWS_FILLERS))
+
+
 #: **Custom music**: songs a project imported, with samples of their own
 #: (``Config/CustomMusic.asm``). The stock game's three music banks share one
 #: window of the SPC700's memory and one fixed set of samples, so a song
@@ -1605,11 +1762,17 @@ PACKED_RUNS: tuple[tuple[str, ...], ...] = (RESERVED_RUN, LEVEL_BANK_HEAD)
 #: declared address on every cartridge -- two growable runs cannot both be
 #: last, and the one that declares nothing is the one that yields.
 #:
-#: So no ``bank_define`` either: which bank the run starts in follows
-#: ``Define_SMW_GraphicsBank`` plus its count, decided by the ROM map rather
-#: than filled in from the base. A feature whose bank depends on another
-#: feature's *count* is one :attr:`Feature.bank_offset` cannot express, and
-#: needing no address is what makes not expressing it free.
+#: So the music banks take no ``bank_define``: which bank the run starts in
+#: follows ``Define_SMW_GraphicsBank`` plus its count, decided by the ROM map
+#: rather than filled in from the base. A feature whose bank depends on
+#: another feature's *count* is one :attr:`Feature.bank_offset` cannot
+#: express, and needing no address is what makes not expressing it free.
+#:
+#: **The level bank is another matter.** The driver's frame hook is the
+#: global code's (``Config/GlobalCode.asm``), which the level bank holds, so
+#: the feature reserves that bank and is told which one by the base, as every
+#: level-bank occupant is -- on ``sa1`` the config's own default would be the
+#: growable features' bank.
 CUSTOM_MUSIC = Feature(
     id="custom-music",
     name="Custom music",
@@ -1622,10 +1785,22 @@ CUSTOM_MUSIC = Feature(
     "which the editor runs and does not bundle; a project that has imported "
     "none plays exactly what the stock cartridge plays.",
     defines=(("Define_SMW_CustomMusic", "1"),),
+    bank_define="Define_SMW_LevelBank",
+    bank_offset=1,
     min_rom_size="1mb",
 )
 
 
+#: Every feature this build knows, by id. An id a project names and this
+#: registry does not have is refused rather than ignored -- see :func:`applied`
+#: -- because reading a cartridge through the wrong facts is the failure this
+#: module exists to prevent.
+#:
+#: **The order is the order a reader is shown them**, and nothing else -- where
+#: a feature's data lands is :data:`RESERVED_RUN` and :data:`LEVEL_BANK`, which
+#: say so themselves. The four that buy room to grow lead, because that is the
+#: question someone opening the Features dialog is usually asking; the ones
+#: that add a per-level or per-tile choice follow.
 FEATURES: dict[str, Feature] = {
     MANAGED_LEVEL_MEMORY.id: MANAGED_LEVEL_MEMORY,
     OVERWORLD_TABLES_RELOCATED.id: OVERWORLD_TABLES_RELOCATED,
@@ -1635,9 +1810,10 @@ FEATURES: dict[str, Feature] = {
     LEVEL_GRAPHICS.id: LEVEL_GRAPHICS,
     LEVEL_CUSTOM_PALETTES.id: LEVEL_CUSTOM_PALETTES,
     LUNAR_MAGIC_LEVELS.id: LUNAR_MAGIC_LEVELS,
-    LAYER3_SETTINGS.id: LAYER3_SETTINGS,
+    EXTENDED_LEVEL_HEADER.id: EXTENDED_LEVEL_HEADER,
+    LEVEL_DIMENSIONS.id: LEVEL_DIMENSIONS,
     CUSTOM_TILES.id: CUSTOM_TILES,
-    HEADER_BYPASSES.id: HEADER_BYPASSES,
+    LEVEL_ANIMATIONS.id: LEVEL_ANIMATIONS,
     UBERASM_SUPPORT.id: UBERASM_SUPPORT,
     CUSTOM_SPRITES.id: CUSTOM_SPRITES,
     CUSTOM_MUSIC.id: CUSTOM_MUSIC,
@@ -1682,6 +1858,9 @@ def build_defines(
         declared = found.defines
         if found.bank_define is not None:
             declared += ((found.bank_define, f"${bank + found.bank_offset:02X}"),)
+        declared += tuple(
+            (name, f"${bank + offset:02X}") for name, offset in found.more_bank_defines
+        )
         for name, value in declared:
             first = owner.setdefault(name, found.id)
             if first != found.id and out[name] != (name, value):
@@ -1814,9 +1993,9 @@ def applied(
             # merge rather than stand side by side: a Run prices its members
             # against the run's total, and two declarations over one run would
             # each be blind to the other's rows. It is what makes the shared
-            # reserved run one pool: each of its three occupants declares a
-            # pool over the same pair of labels, and every fragment any of them
-            # puts there is priced against what all three leave.
+            # reserved run one pool: each of its occupants that has fragments
+            # declares a pool over the same pair of labels, and every fragment
+            # any of them puts there is priced against what all of them leave.
             shared = next(
                 (
                     index
@@ -1846,6 +2025,38 @@ def applied(
         driven=_declared(fresh, "driven", base.driven),
         features=tuple(dict.fromkeys(base.features + wanted)),
     )
+
+
+def packed_bytes(run: tuple[str, ...], held: Iterable[str]) -> int:
+    """How many bytes the occupants of ``run`` that ``held`` has take, from the
+    run's head to the first byte behind the last of them.
+
+    The sum of their declared blocks and nothing else: a block is one size on
+    every cartridge (:func:`_check_packed_runs`), so what a run's occupants
+    take is a question about which of them are there. The assembler works the
+    same sum out by emitting them in that order, and a build test holds the
+    two equal.
+    """
+    wanted = set(held)
+    return sum(feature(one).block_bytes for one in run if one in wanted)
+
+
+def head_bytes(base: RomBase, *, excluding: Iterable[str] = ()) -> int:
+    """What the level bank's packed head takes on ``base``, from the bank's
+    first byte to where its level streams may begin.
+
+    The level number stash the bank lays down in front of every occupant, for
+    a cartridge with any of the head's occupants -- they are its readers
+    (``Config/LevelNumberStash.asm``) -- and then the blocks of whichever of
+    :data:`LEVEL_BANK_HEAD` ``base`` carries, less those named in
+    ``excluding`` (an occupant whose block the caller prices by itself). The
+    one place the head is summed: the packer opens its fourth run here
+    (:func:`smw_tools.levels.level_bank_run`), and :func:`applied` reads each
+    occupant past the same blocks.
+    """
+    held = set(base.features)
+    stash = block("LevelNumberStash") if held & set(STASH_READERS) else 0
+    return stash + packed_bytes(LEVEL_BANK_HEAD, held - set(excluding))
 
 
 def _run_of(feature_id: str) -> tuple[str, ...]:
@@ -1880,11 +2091,10 @@ def _in_bank(found: Feature, base: RomBase, held: set[str]) -> dict[str, RomTabl
     by the difference and by nothing else.
 
     **The run.** An occupant of one of :data:`PACKED_RUNS` declares its
-    tables as though it were the only one, so what it is read at is that plus the
-    :meth:`Feature.shifts_by` of the occupants ahead of it that ``held`` has --
-    one figure each, whatever else the cartridge holds.
-    The assembler works the same sum out by emitting them in that order, and
-    a build test holds the two equal.
+    tables as though it were the only one, so what it is read at is that plus
+    the blocks of the occupants ahead of it that ``held`` has
+    (:func:`packed_bytes`) -- one figure each, whatever else the cartridge
+    holds.
 
     **Neither shift touches a table below** :data:`RESERVATION_BANK`. A
     table declared in one of the game's own banks -- the managed level
@@ -1893,7 +2103,7 @@ def _in_bank(found: Feature, base: RomBase, held: set[str]) -> dict[str, RomTabl
     can never be.
     """
     tables = dict(found.tables)
-    shift = sum(feature(one).shifts_by() for one in _run_ahead(found.id) if one in held)
+    shift = packed_bytes(_run_ahead(found.id), held)
     if found.bank_define is not None and base.reservation_bank != RESERVATION_BANK:
         shift += (base.reservation_bank - RESERVATION_BANK) << 16
     if not shift:

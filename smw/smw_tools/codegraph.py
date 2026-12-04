@@ -3,8 +3,8 @@
 Grep is a poor tool for this source. "Who calls SubHorzPos" and "what writes
 SpriteStatus" are the questions that actually come up, and a text search answers
 them with every comment, every table entry, and every label whose name merely
-contains the one you asked about. This builds the graph once (about a second
-over 100k lines) and answers them exactly.
+contains the one you asked about. This builds the graph once per process, over
+100k lines, and answers them exactly.
 
 The unit of analysis is a *routine*. In ``Banks/`` and ``Routines/`` that is a
 macro block -- the routines are written as macros the ROM map invokes at fixed
@@ -46,6 +46,22 @@ if TYPE_CHECKING:
 RAM_MAP = "RAM_Map_SMW.asm"
 SRAM_MAP = "SRAM_Map_SMW.asm"
 GAME_DEFINES = "Misc_Defines_SMW.asm"
+#: The sound side's memory maps, under the game folder and beside it: the
+#: SPC700 engine's own RAM, and the register file it and the DSP are reached
+#: through. Neither is on the 65816 bus, so nothing in ``Banks/`` names an
+#: entry of either -- they are indexed so that an ARAM address from a trace
+#: or a debugger has a name, not for the graph's edges.
+ARAM_MAP = "SPC700/ARAM_Map_SMW.asm"
+SPC700_REGISTERS = "Global/HardwareRegisters/SPC700.asm"
+#: The memory files kept apart from ``Memory/``, ``src/``-relative for the
+#: register file and game-folder-relative for the ARAM map, with the prefix an
+#: entry in each carries. A define there without it is a plain define: the
+#: register file also states the ``!DSPChannelN`` indices, which are offsets
+#: into the DSP's register set and not addresses in it.
+MEMORY_FILES_APART: dict[str, str] = {
+    ARAM_MAP: "!ARAM_",
+    SPC700_REGISTERS: "!REGISTER_",
+}
 
 CALL_OPS = {"JSR", "JSL", "JMP", "JML"}
 READ_OPS = {
@@ -126,7 +142,18 @@ MNEMONICS = (
 )  # fmt: skip
 
 LABEL_DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
-DEFINE_DEF = re.compile(r"^\s*(![A-Za-z_][A-Za-z0-9_]*)\s*#?=")
+#: `!RAM_SMW_Flag_Lagging #= $000010`, or `#= !Other+$01`: a define, with its
+#: right-hand side. Matched against a line :func:`strip_comment` has already
+#: cleaned, so a trailing comment is never part of the expression -- an entry
+#: with one is still an entry, or `smw symbol` answers for its neighbour. The
+#: RAM map defines with asar's `#=`, which evaluates at the point of definition
+#: -- a plain `=` would be substituted as text and flip the sign of a relative
+#: entry's offset inside a subtraction -- but a handful of entries that cannot
+#: be evaluated there still use `=`, so both spellings parse. A quoted
+#: right-hand side is an *access spelling* (:data:`TEXT_DEFINE`), which names
+#: a table and a mode rather than an address; the one reader that evaluates
+#: the right-hand side, :mod:`smw_tools.address_index`, skips those.
+DEFINE_DEF = re.compile(r"^\s*(![A-Za-z_][A-Za-z0-9_]*)\s*#?=\s*(.*?)\s*$")
 #: A routine is a macro definition. It emits nothing where it is written -- the
 #: ROM map invokes it at a fixed address -- so the macro block *is* the unit.
 MACRO_DEF = re.compile(r"^macro\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -344,12 +371,22 @@ def build_graph(base: RomBase | None = None) -> CodeGraph:
     # under `Memory/`, and it names storage exactly as the RAM map does -- so it
     # is read here and not with the defines, or nothing that walks `memory` (the
     # address index, and the layout built on it) would ever see save RAM.
-    sram_map = root / game / SRAM_MAP
-    memory_files = [*_list_asm(root, f"{game}/Memory")]
-    if sram_map.is_file():
-        memory_files.append(sram_map)
+    #
+    # The sound side's two maps are memory files as well (:data:`ARAM_MAP`,
+    # :data:`SPC700_REGISTERS`), each holding entries of one prefix -- and,
+    # in the register file, defines that are not entries at all, which stay
+    # with the defines.
+    apart = {
+        root / game / ARAM_MAP: MEMORY_FILES_APART[ARAM_MAP],
+        root / SPC700_REGISTERS: MEMORY_FILES_APART[SPC700_REGISTERS],
+    }
+    memory_files = [
+        *_list_asm(root, f"{game}/Memory"),
+        *(f for f in (root / game / SRAM_MAP, *apart) if f.is_file()),
+    ]
     for f in memory_files:
         rel = f.relative_to(root).as_posix()
+        prefix = apart.get(f, "!")
         for raw in _read_lines(f):
             line = strip_comment(raw)
             t = TEXT_DEFINE.match(line)
@@ -362,13 +399,14 @@ def build_graph(base: RomBase | None = None) -> CodeGraph:
                 continue
             d = DEFINE_DEF.match(line)
             if d:
-                g.memory.setdefault(d.group(1), rel)
+                kind = g.memory if d.group(1).startswith(prefix) else g.defines
+                kind.setdefault(d.group(1), rel)
     for f in [
         *_list_asm(root, game),
         *_list_asm(root, f"{game}/Config"),
         *_list_asm(root, "Global"),
     ]:
-        if f == sram_map:
+        if f in memory_files:
             continue
         rel = f.relative_to(root).as_posix()
         for raw in _read_lines(f):

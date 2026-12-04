@@ -20,33 +20,44 @@ job.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from shiny_mushroom.addresses import (
-    LAYER2_REGION_HORIZONTAL,
-    LAYER2_REGION_VERTICAL,
+    LAYER2_BG_PAGED_SIZE,
     LAYOUT_LAYER1_VERTICAL,
     MAP16_DEF_SIZE,
     MAP16_TILE_COUNT,
+    PIPE_TABLES,
 )
+from shiny_mushroom.cart_image import LAYER2_PALETTE_BIT, LAYER2_PALETTE_TILESET
 from shiny_mushroom.header import field_value
-from shiny_mushroom.rom_patches import (
-    LAYER2_PALETTE_BIT,
-    LAYER2_PALETTE_TILESET,
+from shiny_mushroom.level_geometry import (
+    BACKGROUND_ROWS,
+    BLOCK,
+    HORIZONTAL_ROWS,
+    PAGED_BACKGROUND_ROWS,
     PlayerPosition,
+    layer2_start,
 )
-from shiny_mushroom.sprite_art import SpriteTile
-from smw_tools.custom_tiles import END_TILE as END_CUSTOM_TILE
-from smw_tools.custom_tiles import FIRST_TILE as FIRST_CUSTOM_TILE
+from shiny_mushroom.sprite_art import SpriteTile, decode_tiles, encode_tiles
+from shiny_mushroom.worker_protocol import flat_blobs, split_blob
+from smw_tools.custom_tiles import (
+    ABSENT_BACKGROUND_TILE,
+    BACKGROUND_PAGE,
+    PAGE_DEFINITION_BYTES,
+)
+from smw_tools.custom_tiles import ABSENT_TILE as CUSTOM_ABSENT_TILE
+from smw_tools.features import BACKGROUND_ROWS_BLANK_TILE
 
 
 def _definition(table: bytes, tile: int) -> bytes:
     """One Map16 tile's eight bytes, out of ``table``.
 
     Zero-padded past the end of the table rather than raising or coming back
-    short: a hacked tilemap can name a tile the tileset does not define, and a
-    blank block beats an exception -- or four bytes a caller unpacks as two
+    short: a hacked tilemap can name a Map16 tile the tileset does not define, and
+    a blank one beats an exception -- or four bytes a caller unpacks as two
     entries -- out of the middle of a draw. Zeros point every quarter at VRAM
     tile 0, which is what the console would show for an undefined tile too.
     The same rule
@@ -57,13 +68,16 @@ def _definition(table: bytes, tile: int) -> bytes:
     return table[start : start + MAP16_DEF_SIZE].ljust(MAP16_DEF_SIZE, b"\x00")
 
 
-def _custom_definition(table: bytes, tile: int) -> bytes:
-    """A custom tile's eight bytes out of the cartridge's table, or the zero
-    definition for one past the pages it holds -- what the cartridge itself
-    draws there (``SMW_CustomTiles_Undefined``)."""
-    if not FIRST_CUSTOM_TILE <= tile < END_CUSTOM_TILE:
-        return bytes(MAP16_DEF_SIZE)
-    return _definition(table, tile - FIRST_CUSTOM_TILE)
+#: What the cartridge draws a tile of a page it does not hold as: the
+#: stock empty tile, through the stock pointer.
+ABSENT_TILE = CUSTOM_ABSENT_TILE
+
+#: The background tile :meth:`LevelSnapshot.layer2_tile` answers for a row of
+#: the tilemap a stock background has not got -- past every number a
+#: background names, so it is never mistaken for one: on a cartridge that
+#: fills those rows it is drawn as the blank Map16 tile, and on one that does
+#: not, as nothing (:meth:`LevelSnapshot.background_definition`).
+BACKGROUND_TAIL = 0x10000
 
 
 @dataclass(frozen=True)
@@ -88,7 +102,7 @@ class LevelSnapshot:
     map16_low: bytes
     map16_high: bytes
 
-    #: 512 x 8 bytes, indexed by Map16 tile number -- the definitions the game's
+    #: 512 x 8 bytes, indexed by Map16 number -- the definitions the game's
     #: own pointer table resolved to, flattened. Flattened rather than left as
     #: pointers because the pointers are only meaningful next to the cartridge
     #: they index, and this type is meant to outlive the core that produced it.
@@ -115,6 +129,13 @@ class LevelSnapshot:
     #: The PPU fixed colour, 15-bit BGR. The backdrop a transparent pixel shows.
     back_area_color: int
 
+    #: ``$7E00FE`` as the load left it: the level's height in pixels under the
+    #: ``level-dimensions`` feature, and zero on a cartridge without it. The
+    #: cartridge's own answer, so it already knows whether the level's mode
+    #: takes a height and whether an entrance room stood in for the level;
+    #: :attr:`rows` is what the picture and the records are shaped by.
+    height: int = 0
+
     #: The four pipe tables, each :data:`~shiny_mushroom.addresses.PIPE_TILES`
     #: definitions long and in the order ``PipeMap16Ptrs`` holds them. Carried
     #: beside :attr:`map16_defs` rather than folded into it because the pipe
@@ -127,17 +148,19 @@ class LevelSnapshot:
     #: which is what makes the renderer fall back to :attr:`map16_defs`.
     pipe_definitions: tuple[bytes, ...] = ()
 
-    #: The custom tiles' definitions -- eight bytes a tile from
-    #: :data:`~shiny_mushroom.custom_tiles.FIRST_TILE` -- read off the
-    #: cartridge where it carries the feature, and empty otherwise. A tile
-    #: number past the stock two pages resolves here; past what this holds
-    #: it is the zero definition the console shows for one too.
+    #: The custom pages the cartridge holds, ascending, and their
+    #: definitions end to end -- 256 tiles of eight bytes a page, in the
+    #: same order -- read off the cartridge's page directory where it
+    #: carries the feature, and empty otherwise. A tile of a page listed
+    #: resolves here; one of a custom page not listed is drawn as the
+    #: cartridge draws it, as tile :data:`ABSENT_TILE`.
+    custom_pages: tuple[int, ...] = ()
     custom_defs: bytes = b""
 
     #: Where the player starts, as the game itself worked it out during this
     #: load -- see :data:`~shiny_mushroom.addresses.PLAYER_X`. The editor draws
     #: him there, and a test run begins there unless the run overrides it. A
-    #: :class:`~shiny_mushroom.rom_patches.PlayerPosition`, so
+    #: :class:`~shiny_mushroom.level_geometry.PlayerPosition`, so
     #: it cannot be read as the floor he stands on; ``spawn.feet`` is that.
     spawn: PlayerPosition = PlayerPosition(0, 0)
 
@@ -174,16 +197,20 @@ class LevelSnapshot:
     footprints: tuple[frozenset[int], ...] = ()
 
     #: The Layer 2 background's tilemap as the loader decompressed it: two 16x27
-    #: screens of Map16 numbers, low bytes and high, which repeat across and
+    #: screens of Map16 numbers, low bytes and high -- two halves of 16x32 for
+    #: a paged background (:attr:`background_rows`) -- which repeat across and
     #: down the level. Empty when the level's Layer 2 is a *level* -- then Layer
     #: 2 is in :attr:`map16_low` with Layer 1, above
-    #: :data:`LAYER2_REGION_HORIZONTAL`.
+    #: :func:`~shiny_mushroom.level_geometry.layer2_start`.
     layer2_low: bytes = b""
     layer2_high: bytes = b""
 
-    #: The definitions a background's tile numbers index, from the cartridge's
+    #: The definitions a background's Map16 numbers index, from the cartridge's
     #: fixed background table. Separate from :attr:`map16_defs` because they are
-    #: a different 512 tiles, not a different view of the same ones.
+    #: a different 512 Map16 tiles, not a different view of the same ones. A
+    #: paged background's tiles past them -- a high byte of 2 or more, the
+    #: page less ``$80`` -- are the held background pages' among
+    #: :attr:`custom_pages`.
     layer2_defs: bytes = b""
 
     #: Whether this level's Layer 2 is a background rather than an object
@@ -198,9 +225,9 @@ class LevelSnapshot:
     #: Empty for a level whose Layer 2 is a background.
     layer2_objects: bytes = b""
 
-    #: The five bytes in front of that stream: the Layer 2 region's own copy of
+    #: The five bytes in front of that stream: the Layer 2 stream's own copy of
     #: a level header, which the loader steps over without reading. Carried so
-    #: an edit can put the region back byte for byte.
+    #: an edit can put the stream back byte for byte.
     layer2_header: bytes = b""
 
     #: ``$7E1BE3`` as the loader left it -- whether the level asked for a Layer
@@ -209,7 +236,7 @@ class LevelSnapshot:
 
     #: Where the loader left Layer 3's scroll -- a *screen* offset into the
     #: 64x64 tilemap, not a level one. Lining it up against the level needs
-    #: :attr:`camera_y` as well; see :func:`shiny_mushroom.level.layer3_origin`.
+    #: :attr:`camera_y` as well; see :func:`shiny_mushroom.layer3_render.layer3_origin`.
     layer3_x: int = 0
     layer3_y: int = 0
 
@@ -220,25 +247,91 @@ class LevelSnapshot:
     camera_x: int = 0
     camera_y: int = 0
 
+    #: Whether the level was laid out compactly when it was captured
+    #: (``docs/smw/compact-levels.md``): VRAM words ``$2000``-``$2FFF`` hold
+    #: BG2's and BG3's tiles -- chars ``$200``-``$2FF`` -- and the two layer
+    #: tilemaps share ``$3000``-``$3FFF``. The cartridge's own decision, read
+    #: out of the capture's RAM (:data:`smw_tools.level_graphics.COMPACT_RAM`,
+    #: the word and its complement); false on a cartridge without the
+    #: per-level graphics. The window keeps it describing the VRAM this
+    #: snapshot holds, so a preview that lays BG2 and BG3 into a capture taken
+    #: the stock way sets it too.
+    compact: bool = False
+
+    #: Whether the cartridge draws a stock background's five rows past its
+    #: twenty-seven as the blank Map16 tile
+    #: (:func:`smw_tools.features.fills_background_rows`, from the features
+    #: the capture's cartridge was built with). False leaves them as the
+    #: stock game does: VRAM nobody writes, which the editor draws as
+    #: nothing. A paged background has all thirty-two rows either way.
+    background_fill: bool = False
+
+    #: What a preview of the level's animations carries on from
+    #: (:mod:`shiny_mushroom.animation_preview`): the frame counter ``$14``
+    #: the capture stopped on, the level animations' engine RAM
+    #: (``$7FC000``-``$7FC0FF``, empty on a cartridge without the feature),
+    #: the palette mirror CGRAM is copied from (``$0905``, 256 colours), and
+    #: the work RAM the game's own tile animation uploads from
+    #: (``$7E2000``-``$7EACFF``: ``GFX32`` and the animated tiles), and the
+    #: engine's queue with each entry's bytes read out of the cartridge --
+    #: what the next VBlank uploads
+    #: (:func:`~shiny_mushroom.animation_preview.encode_queue`). Empty
+    #: where a capture did not read them, which animates nothing of theirs.
+    frame_counter: int = 0
+    animation_ram: bytes = b""
+    animation_queue: bytes = b""
+    palette_mirror: bytes = b""
+    animated_buffers: bytes = b""
+
     #: Wall-clock seconds the load took, for the status bar and for regression
     #: tests that would otherwise not notice a tenfold slowdown.
     duration: float = 0.0
 
     def tile(self, index: int) -> int:
-        """The 16-bit Map16 tile number at ``index``."""
+        """The 16-bit Map16 number at ``index``."""
         return self.map16_low[index] | (self.map16_high[index] << 8)
 
-    def layer2_tile(self, index: int) -> int:
-        """The 16-bit Map16 tile number Layer 2 holds at ``index``.
+    @property
+    def background_rows(self) -> int:
+        """How many rows each half of a Layer 2 background has: thirty-two
+        for a paged background, whose two buffers are captured whole, and
+        the stock background's twenty-seven otherwise."""
+        if len(self.layer2_low) >= LAYER2_BG_PAGED_SIZE:
+            return PAGED_BACKGROUND_ROWS
+        return BACKGROUND_ROWS
+
+    @property
+    def background_tail_filled(self) -> bool:
+        """Whether a stock background's five rows past its twenty-seven are
+        drawn as the blank Map16 tile: on a cartridge that fills them
+        (:attr:`background_fill`), and in a compact level, whose window
+        draws them so on any cartridge (``docs/smw/compact-levels.md``)."""
+        return self.background_fill or self.compact
+
+    @property
+    def background_shown_rows(self) -> int:
+        """How many rows of the tilemap's thirty-two the background draws
+        something in: all of them for a paged background or where a stock
+        one's last five are filled (:attr:`background_tail_filled`), the
+        stock twenty-seven otherwise."""
+        if self.background_tail_filled:
+            return PAGED_BACKGROUND_ROWS
+        return self.background_rows
+
+    def layer2_tile(self, index: int | None) -> int:
+        """The 16-bit Map16 number Layer 2 holds at ``index``.
 
         Indexed into whichever buffer this level's Layer 2 lives in, so a caller
         works in tilemap offsets and does not have to know which kind it got.
+        ``None`` -- a row a stock background has not got
+        (:func:`~shiny_mushroom.level_geometry.layer2_index`) -- is
+        :data:`BACKGROUND_TAIL`.
         """
+        if index is None:
+            return BACKGROUND_TAIL
         if self.layer2_background:
             return self.layer2_low[index] | (self.layer2_high[index] << 8)
-        start = (
-            LAYER2_REGION_VERTICAL if self.vertical else LAYER2_REGION_HORIZONTAL
-        ) + index
+        start = layer2_start(self.rows, self.vertical) + index
         return self.map16_low[start] | (self.map16_high[start] << 8)
 
     def layer2_definition(self, tile: int) -> bytes:
@@ -250,17 +343,17 @@ class LevelSnapshot:
 
         **A Layer 2 level under tileset $03 is drawn a palette bit higher**,
         which is not in the definitions and is why it is applied here. The
-        routine that turns Map16 blocks into BG2's tilemap words
+        routine that turns Map16 tiles into BG2's tilemap words
         (``SMW_BufferScrollingTiles_Layer2``, both the initial build and every
         scroll after it) ``ORA``s ``$1000`` into all four words of every
-        block when the level's FG/BG tileset is ``$03``, and does it for a
+        Map16 tile when the level's FG/BG tileset is ``$03``, and does it for a
         Layer 2 *level* only -- the background arm of the same routine has no
         such step. So the cave's grey-green rock is drawn on Layer 1 and the
-        same block comes out yellow on Layer 2, which is what Donut Plains 2's
+        same Map16 tile comes out yellow on Layer 2, which is what Donut Plains 2's
         moving platform is.
         """
         if self.layer2_background:
-            return _definition(self.layer2_defs, tile)
+            return self.background_definition(tile)
         definition = self.definition(tile)
         if self.fg_bg_tileset != LAYER2_PALETTE_TILESET:
             return definition
@@ -273,10 +366,59 @@ class LevelSnapshot:
 
     def definition(self, tile: int) -> bytes:
         """The eight bytes defining Map16 tile ``tile``: the loader's own for
-        the stock two pages, the custom tiles' table past them."""
-        if tile >= MAP16_TILE_COUNT:
-            return _custom_definition(self.custom_defs, tile)
-        return _definition(self.map16_defs, tile)
+        the stock two pages, the held page's past them -- and on a cartridge
+        with the custom tiles, tile :data:`ABSENT_TILE`'s for a page it does
+        not hold, which is what it draws there. With no custom pages at all
+        a tile past the stock two is the zero definition, as
+        :func:`_definition` answers past a table's end."""
+        if tile < MAP16_TILE_COUNT:
+            return _definition(self.map16_defs, tile)
+        if not self.custom_pages:
+            return bytes(MAP16_DEF_SIZE)
+        index = self._custom_index.get(tile >> 8)
+        if index is None:
+            return _definition(self.map16_defs, ABSENT_TILE)
+        return _definition(self.custom_defs, index * 256 + (tile & 0xFF))
+
+    def background_definition(self, tile: int) -> bytes:
+        """The eight bytes defining background tile ``tile`` -- its page less
+        ``$80`` in the high byte: the stock background table's for pages
+        ``$80``-``$81``, a held background page's past them, and tile
+        :data:`~smw_tools.custom_tiles.ABSENT_BACKGROUND_TILE`'s for a page
+        the cartridge does not hold, which is what it draws there.
+        :data:`BACKGROUND_TAIL` is the blank Map16 tile's where a stock
+        background's last five rows are filled
+        (:attr:`background_tail_filled`), and the zero definition where they
+        are left, which :class:`~shiny_mushroom.level.Blocks` draws as
+        nothing."""
+        if tile == BACKGROUND_TAIL:
+            if self.background_tail_filled:
+                return self.definition(BACKGROUND_ROWS_BLANK_TILE)
+            return bytes(MAP16_DEF_SIZE)
+        if tile < MAP16_TILE_COUNT:
+            return _definition(self.layer2_defs, tile)
+        index = self._custom_index.get(BACKGROUND_PAGE + (tile >> 8))
+        if index is None:
+            return _definition(self.layer2_defs, ABSENT_BACKGROUND_TILE)
+        return _definition(self.custom_defs, index * 256 + (tile & 0xFF))
+
+    @property
+    def _custom_index(self) -> dict[int, int]:
+        """Each held page's place in :attr:`custom_defs`, asked once."""
+        found = self.__dict__.get("_custom_index_held")
+        if found is None:
+            found = {page: n for n, page in enumerate(self.custom_pages)}
+            object.__setattr__(self, "_custom_index_held", found)
+        return found
+
+    def custom_page(self, page: int) -> bytes:
+        """Held custom ``page``'s 256 definitions, or ``b""`` for a page the
+        cartridge does not hold."""
+        index = self._custom_index.get(page)
+        if index is None:
+            return b""
+        start = index * PAGE_DEFINITION_BYTES
+        return self.custom_defs[start : start + PAGE_DEFINITION_BYTES]
 
     @property
     def screen_count(self) -> int:
@@ -319,6 +461,13 @@ class LevelSnapshot:
         return field_value(self.header, "sprite_tileset")
 
     @property
+    def rows(self) -> int:
+        """How many rows tall a horizontal level is: the height the
+        cartridge worked out, or the stock twenty-seven where it worked out
+        none. A vertical level's rows are its screens', not this."""
+        return self.height // BLOCK if self.height else HORIZONTAL_ROWS
+
+    @property
     def vertical(self) -> bool:
         """Whether Layer 1 is a vertical level.
 
@@ -327,3 +476,116 @@ class LevelSnapshot:
         that lookup produced on the machine that ran the load.
         """
         return bool(self.screen_mode & LAYOUT_LAYER1_VERTICAL)
+
+
+#: The fields a level snapshot's bytes cross the worker's pipe as, in the order
+#: they travel. The framing carries a flat list of blobs, so this tuple is the
+#: one place their order is written down: :func:`to_wire` reads it to build the
+#: list and :func:`from_wire` to name what arrives. ``pipe_definitions`` is a
+#: tuple of equal-length tables and travels concatenated, undone by the count
+#: of them; everything else is a plain ``bytes``. One blob per name is the
+#: reply: a list of any other length is refused whole.
+BLOB_FIELDS = (
+    "header",
+    "map16_low",
+    "map16_high",
+    "map16_defs",
+    "vram",
+    "cgram",
+    "sprites",
+    "objects",
+    "layer2_low",
+    "layer2_high",
+    "layer2_defs",
+    "layer2_header",
+    "layer2_objects",
+    "pipe_definitions",
+    "custom_defs",
+    "animation_ram",
+    "animation_queue",
+    "palette_mirror",
+    "animated_buffers",
+)
+
+
+def to_wire(snapshot: LevelSnapshot) -> tuple[dict[str, Any], list[bytes]]:
+    """``snapshot`` as the worker's reply: a JSON-shaped header and the blobs
+    :data:`BLOB_FIELDS` names. :func:`from_wire` is the other half, and the
+    two are the whole of how a level crosses the pipe.
+    """
+    header = {
+        "level": snapshot.level,
+        "duration": snapshot.duration,
+        "screen_mode": snapshot.screen_mode,
+        "back_area_color": snapshot.back_area_color,
+        # Small enough for the JSON header: a level has a handful of
+        # distinct sprite numbers and each draws a few tiles. The bulk
+        # blobs below are the memories, which are not.
+        "sprite_art": {
+            str(number): encode_tiles(tiles)
+            for number, tiles in snapshot.sprite_art.items()
+        },
+        "extra_counts": {
+            str(number): count for number, count in snapshot.extra_counts.items()
+        },
+        # One list of tilemap offsets per object. A couple of thousand small
+        # integers for a whole level, so the header carries it rather than
+        # earning another blob.
+        "footprints": [sorted(cells) for cells in snapshot.footprints],
+        # The layer fields are not derivable on the far side -- the kind of
+        # Layer 2 comes from the cartridge's pointer table and the scroll from
+        # work RAM -- and a snapshot that arrives without them renders every
+        # level as though its Layer 2 were a level and it had no Layer 3.
+        "layer2_background": snapshot.layer2_background,
+        "height": snapshot.height,
+        "layer3_setting": snapshot.layer3_setting,
+        "layer3_x": snapshot.layer3_x,
+        "layer3_y": snapshot.layer3_y,
+        "camera": [snapshot.camera_x, snapshot.camera_y],
+        "spawn": [snapshot.spawn.x, snapshot.spawn.y],
+        "compact": snapshot.compact,
+        "background_fill": snapshot.background_fill,
+        "custom_pages": list(snapshot.custom_pages),
+        "frame_counter": snapshot.frame_counter,
+    }
+    return header, flat_blobs(snapshot, BLOB_FIELDS)
+
+
+def from_wire(header: Mapping[str, Any], blobs: Sequence[bytes]) -> LevelSnapshot:
+    """The snapshot :func:`to_wire` wrote.
+
+    ``level``, ``screen_mode``, ``back_area_color``, ``layer2_background`` and
+    the three Layer 3 keys are required; a header without any other key reads
+    as that field's default.
+    """
+    named: dict[str, Any] = dict(zip(BLOB_FIELDS, blobs, strict=True))
+    named["pipe_definitions"] = split_blob(named["pipe_definitions"], PIPE_TABLES)
+    camera_x, camera_y = header.get("camera", (0, 0))
+    return LevelSnapshot(
+        level=header["level"],
+        **named,
+        sprite_art={
+            int(number): decode_tiles(tiles)
+            for number, tiles in header.get("sprite_art", {}).items()
+        },
+        extra_counts={
+            int(number): int(count)
+            for number, count in header.get("extra_counts", {}).items()
+        },
+        screen_mode=header["screen_mode"],
+        back_area_color=header["back_area_color"],
+        footprints=tuple(frozenset(cells) for cells in header.get("footprints", ())),
+        layer2_background=bool(header["layer2_background"]),
+        height=int(header.get("height", 0)),
+        layer3_setting=header["layer3_setting"],
+        layer3_x=header["layer3_x"],
+        layer3_y=header["layer3_y"],
+        camera_x=camera_x,
+        camera_y=camera_y,
+        spawn=PlayerPosition(*header.get("spawn", (0, 0))),
+        compact=bool(header.get("compact", False)),
+        background_fill=bool(header.get("background_fill", False)),
+        custom_pages=tuple(int(page) for page in header.get("custom_pages", ())),
+        frame_counter=int(header.get("frame_counter", 0)),
+        duration=header.get("duration", 0.0),
+    )

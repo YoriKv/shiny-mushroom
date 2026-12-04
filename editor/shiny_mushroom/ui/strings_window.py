@@ -43,7 +43,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
-    QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
@@ -65,8 +64,9 @@ from shiny_mushroom.strings import (
 )
 from shiny_mushroom.ui.dialogs import Choice, ask_to_save, mark_unsaved
 from shiny_mushroom.ui.memory_map_dialog import BudgetBar
-from shiny_mushroom.ui.tables import style_note, style_table
+from shiny_mushroom.ui.tables import plain_table, style_note
 from shiny_mushroom.ui.tips import wrap_tip
+from shiny_mushroom.words import matches_search, search_needles
 from smw_tools.asm_strings import (
     MESSAGE_LINES,
     MESSAGE_WIDTH,
@@ -292,11 +292,7 @@ class StringsWindow(QDialog):
         hint = QLabel(SLOT_HINT, page)
         style_note(hint)
         layout.addWidget(hint)
-        table = QTableWidget(0, len(SLOT_COLUMNS), page)
-        table.setHorizontalHeaderLabels(SLOT_COLUMNS)
-        table.verticalHeader().setVisible(False)
-        table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        style_table(table)
+        table = plain_table(SLOT_COLUMNS, select_rows=False, parent=page)
         self._slot_table = table
         self._slot_levels: list[QComboBox | None] = []
         self._slot_seconds: list[QCheckBox | None] = []
@@ -334,7 +330,9 @@ class StringsWindow(QDialog):
         index = 0
         for heading, count in NAME_GROUPS:
             head = QLabel(heading, inner)
-            head.setStyleSheet("font-weight: bold")
+            bold = head.font()
+            bold.setBold(True)
+            head.setFont(bold)
             self._name_form.addRow(head)
             self._name_headings.append(head)
             for _ in range(count):
@@ -431,21 +429,27 @@ class StringsWindow(QDialog):
     def restore(self, document: StringsDocument) -> None:
         """Put ``document`` back as the held one over whatever baseline the
         window has -- an edit carried across a reopen of the cartridge."""
-        self._document = document
-        self._relabel()
-        self._fill_message_list()
-        self._fill_slots()
-        self._fill_names()
-        self._show_message()
-        self._sync()
+        self._show_held(document)
 
     def discard(self) -> None:
         """Put the held document back to the last-saved one."""
-        self._document = self._baseline
+        self._show_held(self._baseline)
+
+    def _show_held(self, document: StringsDocument, message: int | None = None) -> None:
+        """Take ``document`` as the held one and put the whole window up
+        from it -- every list rebuilt, since a document swapped whole may
+        differ in every shape -- on ``message``, or the one on show where
+        the document still has it."""
+        self._document = document
+        if message is not None:
+            self._message = message
         self._relabel()
         self._fill_message_list()
         self._fill_slots()
         self._fill_names()
+        if self._message >= len(document.messages):
+            self._message = max(len(document.messages) - 1, 0)
+        self._message_list.setCurrentRow(self._list_row(self._message))
         self._show_message()
         self._sync()
 
@@ -506,7 +510,7 @@ class StringsWindow(QDialog):
         return f"{head}\n    {first}" if first else head
 
     def _filter_messages(self, needle: str) -> None:
-        needle = needle.strip().lower()
+        needles = search_needles(needle)
         for row in range(self._message_list.count()):
             item = self._message_list.item(row)
             index = item.data(Qt.ItemDataRole.UserRole)
@@ -517,8 +521,8 @@ class StringsWindow(QDialog):
                     self._labels.get(index, ""),
                     *self._document.messages[index],
                 )
-            ).lower()
-            item.setHidden(bool(needle) and needle not in haystack)
+            )
+            item.setHidden(not matches_search(haystack, needles))
 
     def _pick_message(self, row: int) -> None:
         if self._filling or row < 0:
@@ -711,19 +715,9 @@ class StringsWindow(QDialog):
     # -- growing ---------------------------------------------------------------
 
     def _regrow(self, document: StringsDocument, message: int | None = None) -> None:
-        """Take a document whose table shapes changed: every list is rebuilt,
-        since the rows and the pickers' choices are the shapes."""
-        self._document = document
-        if message is not None:
-            self._message = message
-        self._relabel()
-        self._fill_message_list()
-        self._fill_slots()
-        if self._message >= len(document.messages):
-            self._message = max(len(document.messages) - 1, 0)
-        self._message_list.setCurrentRow(self._list_row(self._message))
-        self._show_message()
-        self._sync()
+        """Take a document whose table shapes changed: the rows and the
+        pickers' choices are the shapes, so the window is put up whole."""
+        self._show_held(document, message)
 
     def _message_added(self) -> None:
         if not self._grows:
@@ -781,10 +775,10 @@ class StringsWindow(QDialog):
             )
 
     def _filter_names(self, needle: str) -> None:
-        needle = needle.strip().lower()
+        needles = search_needles(needle)
         for index, (label, edit) in enumerate(self._name_rows):
-            haystack = " ".join((label.text(), NAME_LABELS[index], edit.text())).lower()
-            hidden = bool(needle) and needle not in haystack
+            haystack = " ".join((label.text(), NAME_LABELS[index], edit.text()))
+            hidden = not matches_search(haystack, needles)
             label.setVisible(not hidden)
             edit.setVisible(not hidden)
 

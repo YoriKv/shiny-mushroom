@@ -17,7 +17,7 @@ loop in Python over every sheet redraw.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import (
     QBitmap,
     QColor,
@@ -111,12 +111,15 @@ class TileSheet(ZoomedGrid):
         exactly as tall as it was drawn."""
         if self._image.isNull():
             return QSize(0, 0)
-        return self._image.size() * self._zoom
+        return QSize(
+            self.logical_span(self._image.width()),
+            self.logical_span(self._image.height()),
+        )
 
     # -- events --------------------------------------------------------------
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        index = self.index_at(event.position().toPoint())
+        index = self.index_at(event.position())
         if index != self._hover:
             self._hover = index
             self.hovered.emit(index)
@@ -132,27 +135,28 @@ class TileSheet(ZoomedGrid):
         if self._image.isNull():
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        target = QRect(QPoint(0, 0), self.sizeHint())
-        painter.drawImage(target, self._image)
+        self.draw_picture(painter, self._image)
         if self._hatched and self._zero is not None:
-            painter.save()
-            # The region was cut in sheet pixels; the zoom is a transform on
-            # the painter rather than a second region per zoom -- and the
-            # brush follows it, so a square of the hatch is the same fraction
-            # of a tile however large the tile is drawn.
-            painter.scale(self._zoom, self._zoom)
-            painter.setClipRegion(self._zero)
-            painter.fillRect(self._image.rect(), transparent_brush())
-            painter.restore()
+            with self.physical_painting(painter):
+                # The region was cut in sheet pixels; the zoom is a transform
+                # on the painter rather than a second region per zoom -- and
+                # the brush follows it, so a square of the hatch is the same
+                # fraction of a tile however large the tile is drawn.
+                scale = self._magnification.physical
+                painter.scale(scale, scale)
+                painter.setClipRegion(self._zero)
+                painter.fillRect(self._image.rect(), transparent_brush())
         if self._changed:
-            pen = QPen(CHANGED_PEN)
-            pen.setWidth(1)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            for index in self._changed:
-                if index < self._count:
-                    painter.drawRect(self.rect_of(index).adjusted(0, 0, -1, -1))
+            with self.physical_painting(painter):
+                pen = QPen(CHANGED_PEN)
+                pen.setWidth(1)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                for index in self._changed:
+                    if index < self._count:
+                        painter.drawRect(
+                            self.device_rect_of(index).adjusted(0, 0, -1, -1)
+                        )
         painter.end()
 
 

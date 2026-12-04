@@ -2,7 +2,7 @@
 """Rebuild the bundled icon font from the upstream face, keeping only our marks.
 
 The editor ships Material Symbols Outlined cut down to the codepoints in
-:class:`shiny_mushroom.ui.icons.Icon` -- around 20 KB where the upstream
+:class:`shiny_mushroom.ui.icons.Icon` -- under 30 KB where the upstream
 variable font is 10.6 MB. That subset is a build artifact checked into the
 tree, so **a new ``Icon`` member is not in the shipped font until this is
 re-run**; it draws as nothing until then, and ``editor/tests/test_icon_font.py``

@@ -36,7 +36,8 @@ from shiny_mushroom.ui.tables import style_note
 #: banks are packed -- the one fact that decides what a level growing costs.
 PACKED_NOTE = (
     "The level banks are packed end to end (Growable levels), so a stream "
-    "that grows takes room from the others."
+    "that grows takes room from the others, and what the last run cannot "
+    "hold opens another bank at the next build."
 )
 STOCK_NOTE = (
     "Each run is packed on its own, so a level that grows takes room from "

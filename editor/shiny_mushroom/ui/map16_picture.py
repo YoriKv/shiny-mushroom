@@ -1,24 +1,27 @@
 """The Map16 environment's canvas picture, and its VRAM picker's cache.
 
-The sheet of 512 blocks held as one image and patched a block at a time
+The sheet of 512 Map16 tiles held as one image and repainted one at a time
 (:func:`shiny_mushroom.ui.map16_render.blit_block` -- rendering all 512 is a
 keystroke's worth of lag), with the all-``$FF`` unused definitions hatched
 into the picture itself: the hatch is a fact about the bytes, so it travels
 with them. The tint over the tileset-specific runs is *not* baked in -- it is
-scenery the canvas draws as overlays, and :data:`TILESET_RUN_RECTS` is their
+scenery the canvas draws as marks, and :data:`TILESET_RUN_RECTS` is their
 geometry.
 
-The picker cache keeps one rendered VRAM sheet per palette row, dropped
-whole whenever the VRAM or the tables behind it move.
+The picker cache keeps one rendered VRAM sheet per palette row and pair of
+flips (:data:`PICKER_ATTRIBUTES`), dropped whole whenever the VRAM or the
+tables behind it move.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QRect
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, Qt
+from PySide6.QtGui import QImage, QPainter
 
-from shiny_mushroom.level import BLOCK
+from shiny_mushroom.level_geometry import BLOCK
 from shiny_mushroom.map16 import DEF_SIZE, TILE_COUNT, TILESET_RUNS
+from shiny_mushroom.tilemap_word import PALETTE_MASK, X_FLIP_MASK, Y_FLIP_MASK
+from shiny_mushroom.ui.hatching import hatch_unused
 from shiny_mushroom.ui.map16_render import (
     SHEET_COLUMNS,
     Viewed,
@@ -26,15 +29,10 @@ from shiny_mushroom.ui.map16_render import (
     picker_image,
     sheet_image,
 )
-from shiny_mushroom.ui.map16_words import PALETTE_MASK, X_FLIP_MASK, Y_FLIP_MASK
 
-#: The all-$FF definition, which the sheet hatches as *there is nothing here*.
+#: The all-$FF definition, which the sheet hatches as *there is nothing here*
+#: (:func:`~shiny_mushroom.ui.hatching.hatch_unused`).
 UNUSED = b"\xff" * DEF_SIZE
-
-#: The hatch's inks: fixed, not the widget palette's, because the sheet is an
-#: image on the canvas rather than a widget with a palette of its own.
-_UNUSED_FILL = QColor(0x60, 0x60, 0x60)
-_UNUSED_LINES = QColor(0x80, 0x80, 0x80)
 
 
 def _block_rect(tile: int) -> QRect:
@@ -61,16 +59,11 @@ def _run_rects() -> tuple[QRect, ...]:
 TILESET_RUN_RECTS: tuple[QRect, ...] = _run_rects()
 
 
-def hatch_unused(painter: QPainter, rect: QRect) -> None:
-    painter.fillRect(rect, _UNUSED_FILL)
-    painter.fillRect(rect, QBrush(_UNUSED_LINES, Qt.BrushStyle.BDiagPattern))
-
-
 class Map16Picture:
-    """The sheet, held and patched rather than re-rendered.
+    """The sheet, held and repainted rather than re-rendered.
 
-    ``render`` draws the whole picture; ``patch`` repaints only the named
-    blocks. Both take the unused set from the caller, who holds the tables
+    ``render`` draws the whole picture; ``repaint`` redraws only the named
+    Map16 tiles. Both take the unused set from the caller, who holds the tables
     -- the picture knows pixels, not bytes.
     """
 
@@ -96,7 +89,7 @@ class Map16Picture:
         painter.end()
         return self._image
 
-    def patch(
+    def repaint(
         self, viewed: Viewed, tiles: frozenset[int], unused: frozenset[int]
     ) -> QImage:
         """Repaint ``tiles`` in place -- or the whole sheet if it was never

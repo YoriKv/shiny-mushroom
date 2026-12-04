@@ -272,7 +272,10 @@ class _MatchFinder:
         return (best_len, best_at) if best_len >= _MIN_MATCH else (0, 0)
 
 
-def _emit_header(out: bytearray, op: int, length: int) -> None:
+def emit_header(out: bytearray, op: int, length: int) -> None:
+    """Append one command's header: the short form where ``length`` fits its
+    five bits, the two-byte long form otherwise. Shared with
+    :mod:`smw_tools.cart_parse`, whose parse differs and whose bytes do not."""
     if length <= _MAX_SHORT:
         out.append(op | (length - 1))
     else:
@@ -285,9 +288,13 @@ def _header_cost(length: int) -> int:
     return 1 if length <= _MAX_SHORT else 2
 
 
-def _payload(
+def emit_payload(
     out: bytearray, data: bytes, op: int, at: int, off: int, big: bool
 ) -> None:
+    """Append what follows a command's header: the byte a fill or increasing
+    run starts from, the word a word fill repeats, or a back-reference's
+    offset in the family's byte order. A literal's bytes are the caller's,
+    which knows the run's length."""
     if op == _OP_LITERAL:
         pass  # written by the caller, which knows the run's length
     elif op in (_OP_FILL, _OP_INCREASING):
@@ -348,7 +355,7 @@ def _compress_greedy(data: bytes, big: bool, chain: int) -> bytes:
         at = literal_start
         while at < end:
             chunk = min(end - at, _MAX_LONG)
-            _emit_header(out, _OP_LITERAL, chunk)
+            emit_header(out, _OP_LITERAL, chunk)
             out.extend(data[at : at + chunk])
             at += chunk
         literal_start = -1
@@ -389,8 +396,8 @@ def _compress_greedy(data: bytes, big: bool, chain: int) -> bytes:
             continue
         op, length, _cost, off = chosen
         flush(pos)
-        _emit_header(out, op, length)
-        _payload(out, data, op, pos, off, big)
+        emit_header(out, op, length)
+        emit_payload(out, data, op, pos, off, big)
         finder.add_run(pos, pos + length)
         pos += length
 

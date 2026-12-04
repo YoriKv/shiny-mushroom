@@ -7,8 +7,8 @@ handful of blocks instead of re-rendering a level -- and what stops a sprite tha
 has moved leaving its old pixels behind forever.
 
 That invariant is the whole reason this is an object rather than four fields on
-the window. Every write goes into the clean copy and every repaint starts from
-it, and there is now one place where that can be got wrong instead of three.
+the window. Every write goes into the clean copy and every composition starts
+from it, and there is now one place where that can be got wrong instead of three.
 
 **It decides nothing.** Which layers are on, whether the sprites are shown,
 where the player is standing -- all of that arrives as an argument, because they
@@ -22,11 +22,21 @@ from __future__ import annotations
 from PySide6.QtGui import QImage
 
 from shiny_mushroom.level import render_layers
+from shiny_mushroom.level_geometry import PlayerPosition
 from shiny_mushroom.level_snapshot import LevelSnapshot
-from shiny_mushroom.rom_patches import PlayerPosition
 from shiny_mushroom.sprite_art import PlayerArt
-from shiny_mushroom.sprites import Sprite, SpritePlane, paint_into, plane, player_plane
+from shiny_mushroom.sprite_plane import (
+    OBJ_VRAM_BASE,
+    SpritePlane,
+    paint_into,
+    plane,
+    player_plane,
+)
+from shiny_mushroom.sprites import Sprite
 from shiny_mushroom.ui.render import pixels_to_image
+
+#: Where the sprites' palettes start, in bytes of CGRAM.
+SPRITE_CGRAM_BYTES = 0x100
 
 
 class Picture:
@@ -34,7 +44,7 @@ class Picture:
 
     def __init__(self) -> None:
         # The level as the renderer drew it, and that with the sprites and the
-        # player over it. Two, so a patch always lands on pixels nothing has
+        # player over it. Two, so a repaint always lands on pixels nothing has
         # been painted over -- see :meth:`compose`.
         self._clean: bytearray | None = None
         self._composed: bytearray | None = None
@@ -46,7 +56,7 @@ class Picture:
 
     @property
     def drawn(self) -> bool:
-        """Whether there is a level in here to patch or repaint."""
+        """Whether there is a level in here to repaint or compose."""
         return self._clean is not None and self._size is not None
 
     @property
@@ -54,7 +64,7 @@ class Picture:
         """The level's own pixels, with nothing painted over them.
 
         Read-only to callers by convention -- it is handed out for comparison
-        and for tests, and writing into it behind :meth:`patch` would put the
+        and for tests, and writing into it behind :meth:`repaint` would put the
         picture out of step with the snapshot it was drawn from.
         """
         return None if self._clean is None else bytes(self._clean)
@@ -79,7 +89,7 @@ class Picture:
 
         The expensive way -- 11 to 37 ms, Layer 1 alone against Layer 1
         composited over the other two -- and an edit does not use it: see
-        :meth:`patch`. It is still the cheap half of a reload,
+        :meth:`repaint`. It is still the cheap half of a reload,
         which costs the emulator ~260 ms, so there is no reason to cache a
         second picture of the same level.
         """
@@ -88,7 +98,7 @@ class Picture:
         self._composed = bytearray(raster.pixels)
         self._size = (raster.width, raster.height)
 
-    def patch(self, runs: tuple[tuple[int, bytes], ...]) -> None:
+    def repaint(self, runs: tuple[tuple[int, bytes], ...]) -> None:
         """Redraw only the blocks an edit changes.
 
         Four of level ``$105``'s 8,640 for a single-object move, so a refresh is
@@ -115,12 +125,12 @@ class Picture:
         """Lay the sprites and the player over the level, as a ``QImage``.
 
         **The second buffer is not an optimisation.** Painting into one buffer
-        and patching it later works only as long as nothing painted *over* the
-        patch ever moves -- and a dragged sprite would leave its old pixels
+        and repainting it later works only as long as nothing painted *over* the
+        repaint ever moves -- and a dragged sprite would leave its old pixels
         behind forever, because no block underneath it changed. Starting
-        each repaint from the clean copy costs 0.5 ms for six megabytes and
+        each composition from the clean copy costs 0.5 ms for six megabytes and
         removes the whole class of ghost. It is also what lets the player marker
-        move for a repaint rather than a re-render.
+        move for a composition rather than a re-render.
 
         The sprites go on in full every time, because a block that moved can sit
         under one -- writing the block over it would leave a hole where the
@@ -146,7 +156,7 @@ class Picture:
             )
         # The player goes on last, over everything, because he is where the
         # level *starts* -- something standing in front of it rather than part
-        # of it. Decoded on every repaint rather than cached: he is two tiles,
+        # of it. Decoded on every composition rather than cached: he is two tiles,
         # he moves whenever the marker does, and a plane keyed on his position
         # would be rebuilt as often as it was used.
         if marker is not None and player_art:
@@ -189,11 +199,19 @@ class Picture:
 
         **The comparison is cheap against what it saves.** A few dozen frozen
         records, a dozen captures and a memcmp of 64 KB, against the ~9 ms of
-        decoding -- and it is only reached on a repaint, which already copies
+        decoding -- and it is only reached on a composition, which already copies
         megabytes. What it buys is that the plane survives every reload that
         changed none of it, which is every object edit.
         """
-        from_ = (sprites, snapshot.sprite_art, snapshot.vram, snapshot.cgram)
+        # Of the memories, the sprites' halves alone -- VRAM words $6000 on
+        # and the eight sprite palettes -- so a level animation moving a
+        # layer's tiles or colours keeps the plane.
+        from_ = (
+            sprites,
+            snapshot.sprite_art,
+            snapshot.vram[OBJ_VRAM_BASE:],
+            snapshot.cgram[SPRITE_CGRAM_BYTES:],
+        )
         if (
             self._plane is None
             or self._plane_from != from_

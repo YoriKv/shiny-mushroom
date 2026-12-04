@@ -40,7 +40,8 @@ STEPS = {
     "zoom=Z": "set the canvas zoom",
     "center=CX,CY": "scroll the view to centre on a map cell",
     "click=CX,CY[,MOD]": "left-click a cell's centre (MOD: shift|ctrl|alt)",
-    "middleclick=CX,CY[,MOD]": "middle-click a cell's centre",
+    "startkey=CX,CY[,shift]": "press R over a cell's centre: the test start,"
+    " or on the map the spawn (shift: cycle a level's completion)",
     "rightclick=[CX,CY[,MOD]]": "right-click a cell (the eyedropper); bare"
     " `rightclick` lands off the picture and puts down what is in hand",
     "tab=N": "raise tab N of the tile palette dock",
@@ -111,13 +112,23 @@ class Driver:
     # -- waiting ---------------------------------------------------------
 
     def _dismiss_alert(self) -> None:
-        from PySide6.QtWidgets import QApplication, QMessageBox
+        from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+        from shiny_mushroom.ui.loading import LevelLoadingDialog
 
         box = QApplication.activeModalWidget()
         if isinstance(box, QMessageBox):
             self.alert = " ".join(
                 part for part in (box.text(), box.informativeText()) if part
             )
+            box.reject()
+        elif isinstance(box, QDialog) and not isinstance(box, LevelLoadingDialog):
+            # An action that opens a dialog rather than an alert -- Settings,
+            # Patches -- would hold the step loop open for good the same way;
+            # named by its title, so the next wait says which step did it. The
+            # loader's own progress dialog is the one modal that closes by
+            # itself, and rejecting it would abort the very load being waited on.
+            self.alert = f"a dialog opened: {box.windowTitle() or type(box).__name__}"
             box.reject()
 
     def _check_alert(self, what: str) -> None:
@@ -177,7 +188,7 @@ class Driver:
     # -- the steps -------------------------------------------------------
 
     def run(self, name: str, value: str | None) -> None:
-        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtCore import QPoint, QRect, Qt
 
         w = self.window
         if name == "theme":
@@ -207,7 +218,7 @@ class Driver:
         elif name == "center":
             cx, cy = ints(value, (2,))
             w.view.center_on(QPoint(cx * CELL + CELL // 2, cy * CELL + CELL // 2))
-        elif name in ("click", "middleclick", "rightclick"):
+        elif name in ("click", "startkey", "rightclick"):
             parts = value.split(",") if value else []
             modifier = {
                 None: Qt.KeyboardModifier.NoModifier,
@@ -223,12 +234,16 @@ class Driver:
             else:
                 cx, cy = int(parts[0]), int(parts[1])
                 point = QPoint(cx * CELL + CELL // 2, cy * CELL + CELL // 2)
-                signal = {
-                    "click": w.canvas.clicked,
-                    "middleclick": w.canvas.middle_clicked,
-                    "rightclick": w.canvas.right_clicked,
-                }[name]
-                signal.emit(point, modifier)
+                if name == "startkey":
+                    # The pointer is the key's aim, and a headless run has
+                    # none: the cell stands in for it.
+                    w._test_setup_at(point, modifier)
+                else:
+                    signal = {
+                        "click": w.canvas.clicked,
+                        "rightclick": w.canvas.right_clicked,
+                    }[name]
+                    signal.emit(point, modifier)
         elif name == "tab":
             w.tile_palette._tabs.setCurrentIndex(int(value))
         elif name == "dock":
@@ -260,9 +275,12 @@ class Driver:
         elif name == "cropcell":
             parts = ints(value, (2, 3))
             radius = parts[2] if len(parts) > 2 else 150
-            zoom = w.canvas.zoom
-            centre_x = round((parts[0] * CELL + CELL // 2) * zoom)
-            centre_y = round((parts[1] * CELL + CELL // 2) * zoom)
+            # Where the canvas draws the cell, by its own mapping rather than
+            # the zoom times the cell: the two differ on a scaled screen.
+            drawn = w.canvas.widget_rect(
+                QRect(parts[0] * CELL, parts[1] * CELL, CELL, CELL)
+            )
+            centre_x, centre_y = round(drawn.center().x()), round(drawn.center().y())
             self.crop = (centre_x - radius, centre_y - radius, 2 * radius, 2 * radius)
         elif name == "scale":
             self.scale = int(value)
@@ -347,9 +365,16 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtGui import QAction
     from PySide6.QtWidgets import QApplication
 
+    from shiny_mushroom import APP_ID
     from shiny_mushroom.ui.main_window import MainWindow
+    from shiny_mushroom.ui.settings import settings, use_store
 
     app = QApplication([])
+    # A store of its own, emptied first: a `theme=` or `action=` step must
+    # not land in the developer's real preferences, and a shot must come out
+    # the same whatever was set last time -- the steps say everything.
+    use_store(APP_ID, f"{APP_ID}-shots")
+    settings().clear()
     window = MainWindow()
     width, _, height = args.size.partition("x")
     window.resize(int(width), int(height))
@@ -385,6 +410,11 @@ def main(argv: list[str] | None = None) -> int:
         # releases them, so it must happen on every exit path.
         window.close()
         driver.pump(0.5)
+        # A QMimeData left on the clipboard -- an action= that copied -- makes
+        # Qt's offscreen shutdown segfault after every shot has been written.
+        from PySide6.QtGui import QGuiApplication
+
+        QGuiApplication.clipboard().clear()
         app.quit()
     return 0
 

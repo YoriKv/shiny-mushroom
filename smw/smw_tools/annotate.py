@@ -36,12 +36,18 @@ from functools import cache
 from pathlib import Path
 
 from .address_index import (
-    _memory_label_locations,
+    memory_label_locations,
     normalize_wram,
     parse_address,
     ram_map_order,
 )
-from .annotations import _lines, newline_of, reset_source_cache, wrap
+from .annotations import (
+    _lines,
+    comment_block_start,
+    newline_of,
+    reset_source_cache,
+    wrap,
+)
 from .paths import BUILD_DIR, REFERENCE_DIR, SRC_DIR
 from .symbols import stale_sources
 
@@ -251,7 +257,7 @@ def _ram_targets() -> dict[tuple[str, int], list[Target]]:
     """
     order = ram_map_order()
     out: dict[tuple[str, int], list[Target]] = defaultdict(list)
-    for name, (rel, line, space, addr) in _memory_label_locations().items():
+    for name, (rel, line, space, addr) in memory_label_locations().items():
         if space not in ("wram", "sram", "mmio"):
             continue
         if not name.startswith(_ADDRESS_PREFIXES):
@@ -506,17 +512,6 @@ def _leading_indent(line: str) -> str:
     return line[: len(line) - len(line.lstrip("\t "))]
 
 
-_IS_COMMENT = re.compile(r"^\s*;")
-
-
-def _comment_block_start(lines: list[str], line: int) -> int:
-    """0-indexed start of the run of comment lines directly above ``line``."""
-    i = line - 1
-    while i > 0 and _IS_COMMENT.match(lines[i - 1] or ""):
-        i -= 1
-    return i
-
-
 def _normalize(text: str) -> str:
     """Fold to case and spacing only, for the already-present comparison."""
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -626,7 +621,7 @@ def run(
             stats.unresolved += 1
             stats.unresolved_addrs.append(f"${addr:06X} {space} (line past EOF)")
             continue
-        start = _comment_block_start(lines, target.line)
+        start = comment_block_start(lines, target.line)
         existing = _normalize(" ".join(lines[start : target.line - 1]))
 
         paragraphs: list[str] = []

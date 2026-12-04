@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 
-from shiny_mushroom.level import BLOCK
+from shiny_mushroom.level_geometry import BLOCK
 from shiny_mushroom.navigation import Place
 from shiny_mushroom.ui.gestures import block_center
 from shiny_mushroom.ui.window.modes import EditorMode
@@ -97,10 +97,13 @@ class Trailing:
 
         What makes Back restore a *view* rather than only a level. Read at the
         moment of leaving rather than followed continuously, because the answer
-        only matters when somewhere else is about to be asked for.
+        only matters when somewhere else is about to be asked for -- which is
+        also when the level's own view is kept for next session
+        (`LevelViews._remember_view`).
         """
         looking = self.view.looking_at
         self._trail.look_at(looking.x() // BLOCK, looking.y() // BLOCK)
+        self._remember_view()
 
     def _arrive(self, level: int) -> None:
         """Record that a level has been arrived at, and serve a pending travel.

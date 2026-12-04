@@ -9,10 +9,10 @@ the whole 512 KB with no gaps and no overlaps, which is what makes it a memory
 map rather than a table of contents -- a placement's run of ROM is the distance
 to the next line, and there is no third thing it could be.
 
-Two consumers read it and used to spell it twice:
-:mod:`smw_tools.levels`, which needs the run each level-data macro gets, and
-the editor's memory map, which needs every run there is. So the grammar lives
-here once, and both ask.
+Two consumers read it: :mod:`smw_tools.levels`, which needs the run each
+level-data macro gets, and the editor's memory map, which needs every run there
+is. The grammar lives here once, and both ask -- as does
+:mod:`smw_tools.verify_static`, for the fill sizes the padding macros declare.
 
 **Free space is a placement like any other.** Each run of cartridge padding is
 an ``%INLINEDATATABLE_RT<NN>_SMW_EmptySpace`` macro with a place in the map, so
@@ -49,23 +49,24 @@ from .rom_image import pc_to_snes, snes_to_pc
 #: and the settings macros take other arguments and are not one.
 PLACEMENT = re.compile(r"^\s*%(\w+)\(\s*\$([0-9A-Fa-f]+)\s*\)")
 
-#: ``macro INLINEDATATABLE_RT00_SMW_EmptySpace(Address)`` -- the definition
-#: whose byte count says how much of its run is padding.
-_DEFINITION = re.compile(r"^macro\s+(\w+)\(")
+#: ``macro INLINEDATATABLE_RT00_SMW_EmptySpace(Address)`` -- a macro's
+#: definition, by name. For a padding macro that is the block whose byte count
+#: says how much of its run is padding.
+MACRO_DEFINITION = re.compile(r"^macro\s+(\w+)\(")
 
-#: ``!SMW_UBytes = $0F : !SMW_JBytes = $11 : ...``, all on one line. The same
-#: line :mod:`smw_tools.verify_static` checks the fill files against, read here
-#: for the release being asked about rather than for all of them.
-_SIZES = re.compile(r"!([A-Za-z0-9_]+)Bytes\s*=\s*\$([0-9A-Fa-f]+)")
+#: ``!SMW_UBytes = $0F : !SMW_JBytes = $11 : ...``, all on one line: how many
+#: bytes a padding macro fills, per ROMID suffix. Read here for the release
+#: being asked about; :mod:`smw_tools.verify_static` reads every release's and
+#: holds the fill files to them.
+SIZE_DEFS = re.compile(r"!([A-Za-z0-9_]+)Bytes\s*=\s*\$([0-9A-Fa-f]+)")
 
 #: What names a macro as cartridge padding. Every one of them is an
 #: ``INLINEDATATABLE``, but it is the suffix that carries the meaning.
 EMPTY_SPACE = "_EmptySpace"
 
-#: Where the macros the map places are defined. ``Routines/`` is included for
-#: the same reason :mod:`smw_tools.verify_static` includes it: a bank is free
-#: to keep a macro's body in a file of its own.
-_MACRO_DIRS = ("Banks", "Routines")
+#: Where the macros the map places are defined. ``Routines/`` because a bank
+#: is free to keep a macro's body in a file of its own.
+MACRO_DIRS = ("Banks", "Routines")
 
 #: One LoROM bank's worth of cartridge.
 BANK_SIZE = 0x8000
@@ -246,13 +247,20 @@ def _padding_sizes(root: Path, romid: str) -> dict[str, int]:
     pattern.
     """
     sizes: dict[str, int] = {}
-    for name in _MACRO_DIRS:
-        directory = root / name
-        if not directory.is_dir():
-            continue
-        for path in sorted(directory.glob("*.asm")):
-            _read_padding(path, romid, sizes)
+    for path in macro_sources(root):
+        _read_padding(path, romid, sizes)
     return sizes
+
+
+def macro_sources(root: Path) -> list[Path]:
+    """Every file under ``root`` a macro the map places may be defined in, in
+    a fixed order -- :data:`MACRO_DIRS`, each sorted."""
+    return [
+        path
+        for name in MACRO_DIRS
+        if (root / name).is_dir()
+        for path in sorted((root / name).glob("*.asm"))
+    ]
 
 
 def _read_padding(path: Path, romid: str, into: dict[str, int]) -> None:
@@ -262,11 +270,11 @@ def _read_padding(path: Path, romid: str, into: dict[str, int]) -> None:
     # sources carry the framework's own comments, and a stray byte in one is
     # not a reason to be unable to say how big a fill is.
     for line in path.read_text(encoding="latin-1").split("\n"):
-        if (found := _DEFINITION.match(line)) is not None:
+        if (found := MACRO_DEFINITION.match(line)) is not None:
             current = found.group(1)
         elif line.startswith("endmacro"):
             current = None
-        elif current is not None and (declared := dict(_SIZES.findall(line))):
+        elif current is not None and (declared := dict(SIZE_DEFS.findall(line))):
             if romid in declared:
                 into[current] = int(declared[romid], 16)
             current = None

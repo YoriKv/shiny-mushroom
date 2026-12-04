@@ -26,7 +26,7 @@ the 52 files are identical across all three sets.
 from __future__ import annotations
 
 import enum
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from . import compression
@@ -79,10 +79,11 @@ class GraphicsError(ValueError):
 
 
 def name_for(number: int) -> str:
-    """`GFX1E` for `0x1E`. The cartridge's own naming, uppercase hex.
+    """`GFX1E` for `0x1E`, `GFX1A3` for `0x1A3`. The cartridge's own naming,
+    uppercase hex, two digits below `$100` and three from there.
 
     Every number a file can wear: the game's own `$00`-`$33` and the
-    `$34`-`$FE` a project adds. This is the one place the spelling lives, so
+    `$034`-`$FFE` a project adds. This is the one place the spelling lives, so
     anything naming a file that may not be the game's asks here --
     :func:`file_name` is the same spelling for a caller that means one of the
     game's and wants the number checked.
@@ -223,6 +224,33 @@ def tile_format(number: int) -> TileFormat:
     return _ODD_FORMATS.get(number, TileFormat.PLANAR_3BPP)
 
 
+def wide_size(number: int) -> int | None:
+    """What ``number`` decompresses to at 4bpp -- a third longer than its
+    3bpp length, the same tiles at four bits -- or ``None`` for a file that
+    is not 3bpp planar, which has no 4bpp spelling. Which files a project
+    may hold that way is the managed graphics' rule
+    (:func:`smw_tools.graphics_memory.stock_wide_format`)."""
+    if tile_format(number) is not TileFormat.PLANAR_3BPP:
+        return None
+    return decompressed_size(number) * 4 // 3
+
+
+def layout(number: int, size: int) -> TileFormat:
+    """The layout stock file ``number`` is in when its raw form is ``size``
+    bytes: :func:`tile_format` at the length the game ships it, 4bpp planar
+    at :func:`wide_size`, and a :class:`GraphicsError` for any other."""
+    if size == decompressed_size(number):
+        return tile_format(number)
+    if size == wide_size(number):
+        return TileFormat.PLANAR_4BPP
+    wide = wide_size(number)
+    also = f" or {wide:#x} at 4bpp" if wide else ""
+    raise GraphicsError(
+        f"{file_name(number)} holds {decompressed_size(number):#x} bytes{also}, "
+        f"got {size:#x}"
+    )
+
+
 def tile_count(number: int) -> int:
     """How many tiles ``number`` holds: its size over its format's tile size,
     which divides exactly for every file there is."""
@@ -237,13 +265,9 @@ def tile_count(number: int) -> int:
 
 def decode(number: int, raw: bytes) -> list[bytes]:
     """The tiles of a decompressed file: one 64-byte entry per tile, row-major
-    colour indices. Refuses a ``raw`` that is not the file's length."""
-    expected = decompressed_size(number)
-    if len(raw) != expected:
-        raise GraphicsError(
-            f"{file_name(number)} holds {expected:#x} bytes, got {len(raw):#x}"
-        )
-    return decode_tiles(tile_format(number), raw)
+    colour indices, in the layout its length is (:func:`layout`). Refuses a
+    ``raw`` that is neither of the file's lengths."""
+    return decode_tiles(layout(number, len(raw)), raw)
 
 
 def encode(number: int, tiles: Sequence[bytes]) -> bytes:
@@ -423,9 +447,9 @@ def slot_format(number: int, raw: bytes) -> TileFormat:
     """The layout ``raw`` is in as a slot's file, or :class:`GraphicsError`
     for a file that never goes into one.
 
-    By length, not by number: an added file's format is its raw form's length
-    and nothing else says it (:func:`smw_tools.packed.format_for_size`), and
-    every stock file that fills a slot is the length its own format implies.
+    By length, not by number: of the shapes an added file may be, the two a
+    slot loads are the two lengths here (:data:`smw_tools.packed.ADDED_SHAPES`),
+    and every stock file that fills a slot is the length its own format implies.
     What is refused is everything uploaded some other way -- the 2bpp Layer 3
     files, `GFX27`, which the PPU reads as Mode 7 character data, and `GFX32`,
     the player, which has a place of its own and is not 128 tiles.
@@ -472,17 +496,106 @@ def vram_bytes(number: int, raw: bytes, tileset: int = 0) -> bytes:
     :func:`slot_format` is what ``raw`` has to be, and what a file that never
     reaches a slot is refused by.
     """
-    tiles = decode_tiles(slot_format(number, raw), raw)
+    fmt = slot_format(number, raw)
+    if fmt is TileFormat.PLANAR_4BPP:
+        return raw  # Copied whole: whatever mask the file wants is in it
+    tiles = decode_tiles(fmt, raw)
     masked = masked_tiles(number, tileset)
     if masked is None or masked:
         wanted = range(SLOT_TILES) if masked is None else masked
-        tiles = [
-            bytes((pixel | 0x08) if pixel else 0 for pixel in tile)
-            if index in wanted
-            else tile
-            for index, tile in enumerate(tiles)
-        ]
+        tiles = _lifted(tiles, wanted)
     return encode_tiles(TileFormat.PLANAR_4BPP, tiles)
+
+
+def _lifted(tiles: Sequence[bytes], which: Iterable[int]) -> list[bytes]:
+    """``tiles`` with bit 3 set on every non-transparent pixel of the tiles
+    ``which`` names -- what the uploader's mask does to them."""
+    wanted = set(which)
+    return [
+        bytes((pixel | 0x08) if pixel else 0 for pixel in tile)
+        if index in wanted
+        else tile
+        for index, tile in enumerate(tiles)
+    ]
+
+
+# -- a stock file at 4bpp ---------------------------------------------------------
+#
+# Under the managed graphics a project may hold one of the game's 3bpp files
+# at 4bpp, and the upload copies such a file whole: the mask the 3bpp
+# expansion applies to four files is not applied, so a 4bpp file carries the
+# colours it shows. Converting one is therefore the expansion with the mask
+# baked in, and converting back takes the baked mask off again.
+
+#: The tiles of each stock file whose colours the 3bpp upload moves into the
+#: upper half of the palette, as a 4bpp copy of the file holds them baked
+#: in. ``GFX1E`` whole and the four-tile window of ``GFX01`` and ``GFX17``
+#: are the uploader's own rule (:func:`masked_tiles`), and ``GFX31``, which
+#: replaces ``GFX01``'s first 64 tiles, takes the same window. ``GFX08`` is
+#: masked whole only where the tileset is ``$11`` or over -- the overworld --
+#: and plain in the switch palaces, which one 4bpp file cannot both be; its
+#: set is the 24 tiles a Lunar Magic hack's own ``GFX08`` holds masked, the
+#: same in every hack measured, so a converted file and an imported one
+#: agree.
+BAKED_TILES: dict[int, frozenset[int]] = {
+    _ALWAYS_MASKED: frozenset(range(SLOT_TILES)),
+    **dict.fromkeys((*_WINDOW_MASKED, 0x31), _MASKED_TILES),
+    _MASKED_OVER_TILESET[0]: frozenset(
+        (
+            *range(0x37, 0x3C),
+            *range(0x47, 0x4C),
+            *range(0x56, 0x5C),
+            0x60,
+            0x6E,
+            0x6F,
+            0x70,
+            0x7A,
+            0x7B,
+            0x7E,
+            0x7F,
+        )
+    ),
+}
+
+
+def widen(number: int, raw: bytes) -> bytes:
+    """Stock file ``number``'s 3bpp ``raw`` at 4bpp, as it shows in VRAM:
+    each tile the same pixels, with the mask :data:`BAKED_TILES` names for
+    the file set in them."""
+    if layout(number, len(raw)) is not TileFormat.PLANAR_3BPP:
+        raise GraphicsError(f"{file_name(number)} is not 3bpp, so cannot widen")
+    tiles = decode_tiles(TileFormat.PLANAR_3BPP, raw)
+    return encode_tiles(
+        TileFormat.PLANAR_4BPP, _lifted(tiles, BAKED_TILES.get(number, ()))
+    )
+
+
+def _lifted_pixel(pixel: int) -> bool:
+    """Whether ``pixel`` is one the mask can have made: colour 0, or bit 3
+    over a colour 1-7."""
+    return pixel == 0 or bool(pixel & 7 and pixel & 8)
+
+
+def narrow(number: int, raw: bytes) -> bytes:
+    """Stock file ``number``'s 4bpp ``raw`` at 3bpp: :func:`widen`'s exact
+    inverse, or a :class:`GraphicsError` naming the first tile that uses the
+    fourth plane beyond what the baked mask accounts for. A baked tile is
+    unmasked only where every pixel is colour 0 or has bit 3 set over a
+    colour 1-7, which is all the mask can make."""
+    if layout(number, len(raw)) is not TileFormat.PLANAR_4BPP:
+        raise GraphicsError(f"{file_name(number)} is not 4bpp, so cannot narrow")
+    baked = BAKED_TILES.get(number, frozenset())
+    out = []
+    for index, tile in enumerate(decode_tiles(TileFormat.PLANAR_4BPP, raw)):
+        if index in baked and all(_lifted_pixel(pixel) for pixel in tile):
+            tile = bytes(pixel & 7 for pixel in tile)
+        if any(pixel & 8 for pixel in tile):
+            raise GraphicsError(
+                f"{file_name(number)} uses colours 8-15 in tile {index:#04x}, "
+                f"which 3bpp cannot hold"
+            )
+        out.append(tile)
+    return encode_tiles(TileFormat.PLANAR_3BPP, out)
 
 
 # -- the Mode 7 codec ---------------------------------------------------------

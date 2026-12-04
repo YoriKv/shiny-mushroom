@@ -14,7 +14,8 @@ second failure is reported. A worker that stops answering is treated as dead:
 blocking the caller indefinitely.
 
 Restarting is affordable precisely because the boot cost is small next to the
-alternative: ~0.3 s to reopen the ROM and reach the title screen, against losing
+alternative: about two seconds to start a worker, reopen the ROM and reach the
+title screen -- less where the boot cache has the cartridge -- against losing
 the user's session.
 """
 
@@ -26,21 +27,29 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import TypeVar
 
+from shiny_mushroom import level_snapshot, overworld_snapshot
 from shiny_mushroom import worker_protocol as protocol
-from shiny_mushroom.addresses import PIPE_TABLES
 from shiny_mushroom.brk import BrkReport
 from shiny_mushroom.emu import player_cache
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.level_snapshot import LevelSnapshot
 from shiny_mushroom.overworld_snapshot import OverworldSnapshot
-from shiny_mushroom.rom_patches import PlayerPosition
 from shiny_mushroom.sprite_art import PlayerArt, SpriteTile, decode_tiles
-from shiny_mushroom.worker_protocol import MODE_PLAY, MODE_RENDER, WORKER_FLAG
+from shiny_mushroom.worker_protocol import (
+    MODE_AUDITION,
+    MODE_PLAY,
+    MODE_RENDER,
+    WORKER_FLAG,
+    encode_patches,
+)
 
 _log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 #: How long a worker asked to shut down gets to do it before it is stopped the
 #: hard way. It has one message to finish and a core to release, which is
@@ -183,17 +192,21 @@ class EmulatorSupervisor:
         target_id: str | None = None,
         role_addresses: Mapping[str, int] | None = None,
         features: Iterable[str] = (),
-        art_cache: Path | None = None,
+        cache: Path | None = None,
         role_counts: Mapping[str, int] | None = None,
     ) -> None:
         self.rom = Path(rom)
         self.timeout = timeout
-        #: Where :meth:`player_art` files what it captured, or ``None`` to
-        #: capture it afresh every session. Passed in rather than defaulted to a
-        #: directory, so that nothing acquires an on-disk cache by merely
-        #: constructing a supervisor -- a test, a script and the editor should
-        #: not have to opt *out* of writing to somebody's data directory.
-        self.art_cache = art_cache
+        #: Where this cartridge's caches are kept between sessions, or ``None``
+        #: to boot and capture afresh every time: the player capture
+        #: :meth:`player_art` files here, and the worker the booted cartridge
+        #: and the sprite captures (:mod:`~shiny_mushroom.emu.boot_cache`,
+        #: :mod:`~shiny_mushroom.emu.art_cache`), for which it rides the
+        #: ``open`` request. Passed in rather than defaulted to a directory, so
+        #: that nothing acquires an on-disk cache by merely constructing a
+        #: supervisor -- a test, a script and the editor should not have to opt
+        #: *out* of writing to somebody's data directory.
+        self.cache = cache
         #: Which ROM base ``rom`` was assembled from, or ``None`` for the
         #: default. It travels with the ``open`` request because the worker's
         #: loader resolves every cartridge address through it -- a project
@@ -208,11 +221,11 @@ class EmulatorSupervisor:
         #: file, or ``None`` for a cartridge that has none. Rides the ``open``
         #: request so the worker reads a cartridge whose patches moved a table
         #: at the addresses that build actually used -- see
-        #: :func:`shiny_mushroom.build.role_addresses`.
+        #: :func:`shiny_mushroom.build_output.role_addresses`.
         self.role_addresses = dict(role_addresses) if role_addresses else None
         #: And that build's answer for how many entries its growable tables
         #: hold, measured off the same symbol file -- see
-        #: :func:`shiny_mushroom.build.role_counts`. Rides the ``open``
+        #: :func:`shiny_mushroom.build_output.role_counts`. Rides the ``open``
         #: request for the same reason, so the capture reads every row.
         self.role_counts = dict(role_counts) if role_counts else None
         #: Which capabilities beyond the stock game this cartridge has, as
@@ -223,7 +236,21 @@ class EmulatorSupervisor:
         self.features = tuple(features)
         self._process: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        #: Guards the pipe's writing end alone. A request holds :attr:`_lock`
+        #: from its write to its reply, and a play session's buttons are
+        #: written *while* a pump holds it -- see
+        #: :meth:`PlaySupervisor.hold_buttons` -- so the two writes serialise
+        #: here, where neither waits for a reply.
+        self._write_lock = threading.Lock()
+        #: Set by :meth:`abort`, read by the request it cut short: a death that
+        #: was asked for is reported, not retried.
+        self._aborted = False
         self._version: tuple[int, int, int] | None = None
+        #: The worker's core library, as ``disk_cache.library_digest``.
+        self._core = ""
+        #: How the last worker reached its title screen: ``"booted"``, or
+        #: ``"restored"`` from the boot cache.
+        self.boot = ""
         #: How the last worker ended, kept because :meth:`_terminate` drops the
         #: process handle and the exit status is the whole diagnosis.
         self._last_exit: int | None = None
@@ -250,12 +277,34 @@ class EmulatorSupervisor:
 
     @property
     def core_version(self) -> tuple[int, int, int] | None:
-        """The vendored core's version, once a worker has been started."""
+        """The core's version, once a worker has been started."""
         return self._version
 
     def start(self) -> None:
+        """Start the worker and open the cartridge, ahead of any request.
+
+        What a request does for itself on the way in, and under the same
+        terms: a worker that dies while opening is restarted and the open
+        tried once more, and a second death is an :class:`EmulatorError`
+        rather than the pipe's own exception.
+        """
         with self._lock:
-            self._ensure_worker()
+            self._surviving(self._ensure_worker, {"op": "open"})
+
+    def abort(self) -> None:
+        """Kill the worker under whatever call is in flight, without the lock.
+
+        The last resort of a caller that cannot wait for :meth:`close`, which
+        takes the lock a blocked request is holding -- a window closing over a
+        request the worker will never answer. Killing the process ends the
+        read that request is blocked in with an end of file, and the request
+        then raises rather than restarting: the death was asked for, and a
+        fresh worker would be one nothing is left to close. :meth:`close`
+        afterwards is what a closing caller owes it anyway, and finds nothing
+        to wait for.
+        """
+        self._aborted = True
+        self._terminate()
 
     def close(self) -> None:
         """Shut the worker down, waiting briefly before insisting.
@@ -297,69 +346,12 @@ class EmulatorSupervisor:
         request = {
             "op": "load",
             "level": int(level),
-            "patches": _encode(patches),
+            "patches": encode_patches(patches),
             "footprints": bool(footprints),
         }
         header, blobs = self._request(request)
-        (
-            head,
-            low,
-            high,
-            defs,
-            vram,
-            cgram,
-            sprites,
-            objects,
-            layer2_low,
-            layer2_high,
-            layer2_defs,
-            layer2_header,
-            layer2_objects,
-            pipes,
-        ) = blobs[:14]
-        # The custom tiles' definitions, a blob the worker added last: a
-        # reply without one -- an older worker, a stub -- reads as a
-        # cartridge without the feature rather than as a broken frame.
-        custom_defs = blobs[14] if len(blobs) > 14 else b""
-        return LevelSnapshot(
-            level=header["level"],
-            header=head,
-            map16_low=low,
-            map16_high=high,
-            map16_defs=defs,
-            pipe_definitions=_split(pipes, PIPE_TABLES),
-            custom_defs=custom_defs,
-            vram=vram,
-            cgram=cgram,
-            sprites=sprites,
-            objects=objects,
-            sprite_art={
-                int(number): decode_tiles(tiles)
-                for number, tiles in header.get("sprite_art", {}).items()
-            },
-            extra_counts={
-                int(number): int(count)
-                for number, count in header.get("extra_counts", {}).items()
-            },
-            screen_mode=header["screen_mode"],
-            back_area_color=header["back_area_color"],
-            footprints=tuple(
-                frozenset(cells) for cells in header.get("footprints", ())
-            ),
-            layer2_low=layer2_low,
-            layer2_high=layer2_high,
-            layer2_defs=layer2_defs,
-            layer2_background=bool(header["layer2_background"]),
-            layer2_header=layer2_header,
-            layer2_objects=layer2_objects,
-            layer3_setting=header["layer3_setting"],
-            layer3_x=header["layer3_x"],
-            layer3_y=header["layer3_y"],
-            camera_x=header.get("camera", (0, 0))[0],
-            camera_y=header.get("camera", (0, 0))[1],
-            spawn=PlayerPosition(*header.get("spawn", (0, 0))),
-            duration=header.get("duration", 0.0),
-        )
+        _counted(level_snapshot.BLOB_FIELDS, blobs)
+        return level_snapshot.from_wire(header, blobs)
 
     def load_overworld(
         self, palettes: bool = True, patches: Mapping[int, bytes] | None = None
@@ -378,115 +370,11 @@ class EmulatorSupervisor:
             {
                 "op": "overworld",
                 "palettes": bool(palettes),
-                "patches": _encode(patches),
+                "patches": encode_patches(patches),
             }
         )
-        (
-            tiles,
-            defs,
-            vram,
-            cgram,
-            layer2,
-            translevels,
-            directions,
-            settings,
-            event_flags,
-            level_events,
-            level_directions,
-            event_entries,
-            event_pointers,
-            event_l1_locations,
-            event_l1_from,
-            event_l1_to,
-            event_stamps,
-            event_stamp_props,
-            destroy_events,
-            destroy_locations,
-            destroy_before,
-            destroy_top,
-            destroy_bottom,
-            silent_tiles,
-            sprite_slots,
-            sprite_submap_disable,
-            sprite_boo_x_offsets,
-            sprite_boo_y_offsets,
-            sprite_smoke_x_positions,
-            sprite_smoke_y_positions,
-            submaps,
-            player_vram,
-            player_cgram,
-            warp_trigger_columns,
-            warp_trigger_rows,
-            warp_landings_x,
-            warp_landings_y,
-            exit_triggers,
-            exit_landings,
-            exit_landing_cells,
-            level_names,
-        ) = blobs
-        count = int(header.get("submaps", 0))
-        each = len(submaps) // count if count else 0
-        return OverworldSnapshot(
-            tiles=tiles,
-            map16_defs=defs,
-            vram=vram,
-            cgram=cgram,
-            layer2=layer2,
-            back_area_color=header["back_area_color"],
-            translevels=translevels,
-            directions=directions,
-            tile_settings=settings,
-            event_flags=event_flags,
-            level_events=level_events,
-            level_directions=level_directions,
-            event_entries=event_entries,
-            event_pointers=event_pointers,
-            event_l1_locations=event_l1_locations,
-            event_l1_from=event_l1_from,
-            event_l1_to=event_l1_to,
-            event_stamps=event_stamps,
-            event_stamp_props=event_stamp_props,
-            destroy_events=destroy_events,
-            destroy_locations=destroy_locations,
-            destroy_before=destroy_before,
-            destroy_top=destroy_top,
-            destroy_bottom=destroy_bottom,
-            silent_tiles=silent_tiles,
-            sprite_slots=sprite_slots,
-            sprite_submap_disable=sprite_submap_disable,
-            sprite_boo_x_offsets=sprite_boo_x_offsets,
-            sprite_boo_y_offsets=sprite_boo_y_offsets,
-            sprite_smoke_x_positions=sprite_smoke_x_positions,
-            sprite_smoke_y_positions=sprite_smoke_y_positions,
-            warp_trigger_columns=warp_trigger_columns,
-            warp_trigger_rows=warp_trigger_rows,
-            warp_landings_x=warp_landings_x,
-            warp_landings_y=warp_landings_y,
-            exit_triggers=exit_triggers,
-            exit_landings=exit_landings,
-            exit_landing_cells=exit_landing_cells,
-            level_names=level_names,
-            submap_cgram=tuple(
-                submaps[n * each : (n + 1) * each] for n in range(count)
-            ),
-            sprite_art=tuple(
-                (
-                    int(number),
-                    tuple(
-                        (int(x), int(y), int(tile), int(attrs), bool(large))
-                        for x, y, tile, attrs, large in rows
-                    ),
-                )
-                for number, rows in header.get("sprite_art", ())
-            ),
-            player_art=tuple(
-                (int(x), int(y), int(tile), int(attrs), bool(large))
-                for x, y, tile, attrs, large in header.get("player_art", ())
-            ),
-            player_vram=player_vram,
-            player_cgram=player_cgram,
-            duration=header.get("duration", 0.0),
-        )
+        _counted(overworld_snapshot.BLOB_FIELDS, blobs)
+        return overworld_snapshot.from_wire(header, blobs)
 
     def probe_replayed_overworld(self) -> tuple[bytes, bytes]:
         """The overworld with every event replayed by the game itself --
@@ -504,15 +392,18 @@ class EmulatorSupervisor:
         every level, and it costs a savestate and ~65 ms of emulation.
 
         **And once a cartridge rather than once a session**, where
-        :attr:`art_cache` says where to keep it: the capture is a fact about the
-        ROM's bytes, so a later launch over the same ones reads it back and the
-        probe never runs. A cache miss is a capture, which is what every session
-        used to be -- see :mod:`shiny_mushroom.emu.player_cache`.
+        :attr:`cache` says where to keep it: the capture is a fact about the
+        ROM's bytes and the core that took it, so a later launch over the same
+        ones reads it back and the probe never runs. A cache miss is a
+        capture, which is what every session used to be -- see
+        :mod:`shiny_mushroom.emu.player_cache`.
         """
         key = ""
-        if self.art_cache is not None:
-            key = player_cache.key_for(self.rom, self.base_id, self.target_id)
-            cached = player_cache.read(self.art_cache, key)
+        if self.cache is not None:
+            key = player_cache.key_for(
+                self.rom, self.base_id, self.target_id, self._core
+            )
+            cached = player_cache.read(self.cache, key)
             if cached is not None:
                 _log.debug("player artwork came from the cache, not the emulator")
                 return cached
@@ -523,8 +414,8 @@ class EmulatorSupervisor:
             vram=vram,
             cgram=cgram,
         )
-        if self.art_cache is not None:
-            player_cache.write(self.art_cache, key, art)
+        if self.cache is not None:
+            player_cache.write(self.cache, key, art)
         return art
 
     def sprite_artwork(
@@ -559,44 +450,61 @@ class EmulatorSupervisor:
 
     def _request(self, request: dict) -> tuple[dict, list[bytes]]:
         with self._lock:
+            return self._surviving(lambda: self._attempt(request), request)
+
+    def _surviving(self, attempt: Callable[[], T], request: dict) -> T:
+        """Run ``attempt`` against the worker, outliving one death of it.
+
+        The one place a dead worker is dealt with, for the requests and for
+        :meth:`start` alike: the pipe's own exceptions become a restart and a
+        second try, or an :class:`EmulatorError` that says what happened.
+        Holds no lock itself -- the caller does.
+        """
+        try:
+            return attempt()
+        except (protocol.ProtocolError, BrokenPipeError, OSError) as first:
+            if self._aborted:
+                # Killed on purpose by `abort`, from another thread: nothing
+                # is being waited for any more, so nothing is restarted.
+                raise EmulatorError(
+                    f"the emulator worker was stopped during "
+                    f"{describe_request(request)}"
+                ) from first
+            # The worker died mid-request. Read before the restart below,
+            # which starts the next worker's count.
+            served = self._served
+            self._terminate()
+            # Said out loud whichever way this goes. A native fault that is
+            # recovered from is invisible otherwise -- the user sees a slow
+            # load and nothing else -- and "it crashed but carried on" is
+            # exactly the thing worth knowing when a render looks wrong.
+            self._deaths += 1
+            _log.warning(
+                "the emulator worker died during %s (%s) after answering %d "
+                "request(s); death %d this session; %s. Any native "
+                "traceback is on stderr, above this line.",
+                describe_request(request),
+                describe_exit(self._last_exit),
+                served,
+                self._deaths,
+                "restarting and retrying once"
+                if self.retry_on_crash
+                else "not retrying",
+            )
+            if not self.retry_on_crash:
+                raise EmulatorError(
+                    f"the emulator worker stopped ({first}).{self._crash_detail()}"
+                ) from first
+            # Restart and try once more: a transient crash should not need
+            # the user to do anything, and a reproducible one will fail
+            # again immediately below.
             try:
-                return self._attempt(request)
-            except (protocol.ProtocolError, BrokenPipeError, OSError) as first:
-                # The worker died mid-request. Read before the restart below,
-                # which starts the next worker's count.
-                served = self._served
-                self._terminate()
-                # Said out loud whichever way this goes. A native fault that is
-                # recovered from is invisible otherwise -- the user sees a slow
-                # load and nothing else -- and "it crashed but carried on" is
-                # exactly the thing worth knowing when a render looks wrong.
-                self._deaths += 1
-                _log.warning(
-                    "the emulator worker died during %s (%s) after answering %d "
-                    "request(s); death %d this session; %s. Any native "
-                    "traceback is on stderr, above this line.",
-                    describe_request(request),
-                    describe_exit(self._last_exit),
-                    served,
-                    self._deaths,
-                    "restarting and retrying once"
-                    if self.retry_on_crash
-                    else "not retrying",
-                )
-                if not self.retry_on_crash:
-                    raise EmulatorError(
-                        f"the emulator worker stopped ({first}).{self._crash_detail()}"
-                    ) from first
-                # Restart and try once more: a transient crash should not need
-                # the user to do anything, and a reproducible one will fail
-                # again immediately below.
-                try:
-                    return self._attempt(request)
-                except (protocol.ProtocolError, BrokenPipeError, OSError) as second:
-                    raise EmulatorError(
-                        f"the emulator worker crashed twice on the same request "
-                        f"({first}; then {second}).{self._crash_detail()}"
-                    ) from second
+                return attempt()
+            except (protocol.ProtocolError, BrokenPipeError, OSError) as second:
+                raise EmulatorError(
+                    f"the emulator worker crashed twice on the same request "
+                    f"({first}; then {second}).{self._crash_detail()}"
+                ) from second
 
     def _attempt(self, request: dict) -> tuple[dict, list[bytes]]:
         self._ensure_worker()
@@ -604,7 +512,8 @@ class EmulatorSupervisor:
             self._process is not None and self._process.stdin and self._process.stdout
         )
 
-        protocol.write_message(self._process.stdin, request)
+        with self._write_lock:
+            protocol.write_message(self._process.stdin, request)
         header, blobs = self._read_with_deadline()
         self._served += 1
         # Kept whichever way the reply goes: a BRK the request survived rides
@@ -671,6 +580,7 @@ class EmulatorSupervisor:
         # A fresh worker has answered nothing, and the crash line reports what
         # *this* one had done before it died rather than the session's total.
         self._served = 0
+        self._aborted = False
         self._process = subprocess.Popen(
             _worker_command(),
             stdin=subprocess.PIPE,
@@ -682,10 +592,12 @@ class EmulatorSupervisor:
         )
         header, _ = self._attempt_open()
         self._version = tuple(header.get("version", ())) or None
+        self._core = header.get("core", "")
+        self.boot = header.get("boot", "")
 
     def _open(self) -> dict:
-        """What else the ``open`` request carries. Extended by subclasses."""
-        request = {"mode": self.mode}
+        """What the ``open`` request carries. Extended by subclasses."""
+        request = {"rom": str(self.rom), "mode": self.mode}
         if self.base_id is not None:
             request["base"] = self.base_id
         if self.target_id is not None:
@@ -696,15 +608,16 @@ class EmulatorSupervisor:
             request["counts"] = self.role_counts
         if self.features:
             request["features"] = list(self.features)
+        if self.cache is not None:
+            request["cache"] = str(self.cache)
         return request
 
     def _attempt_open(self) -> tuple[dict, list[bytes]]:
         assert (
             self._process is not None and self._process.stdin and self._process.stdout
         )
-        protocol.write_message(
-            self._process.stdin, {"op": "open", "rom": str(self.rom), **self._open()}
-        )
+        with self._write_lock:
+            protocol.write_message(self._process.stdin, {"op": "open", **self._open()})
         header, blobs = self._read_with_deadline()
         if not header.get("ok"):
             self._terminate()
@@ -803,6 +716,7 @@ class PlaySupervisor(EmulatorSupervisor):
         role_addresses: Mapping[str, int] | None = None,
         features: Iterable[str] = (),
         role_counts: Mapping[str, int] | None = None,
+        cache: Path | None = None,
     ) -> None:
         super().__init__(
             rom,
@@ -812,6 +726,7 @@ class PlaySupervisor(EmulatorSupervisor):
             role_addresses=role_addresses,
             features=features,
             role_counts=role_counts,
+            cache=cache,
         )
         self.audio = audio
 
@@ -833,7 +748,7 @@ class PlaySupervisor(EmulatorSupervisor):
             {
                 "op": "enter",
                 "level": int(level),
-                "patches": _encode(patches),
+                "patches": encode_patches(patches),
                 "options": dict(options or {}),
             }
         )
@@ -863,7 +778,7 @@ class PlaySupervisor(EmulatorSupervisor):
                 "y": int(y),
                 "tile_settings": base64.b64encode(tile_settings).decode(),
                 "event_flags": base64.b64encode(event_flags).decode(),
-                "patches": _encode(patches),
+                "patches": encode_patches(patches),
             }
         )
         return header
@@ -924,25 +839,93 @@ class PlaySupervisor(EmulatorSupervisor):
         """
         self._request({"op": "loadout", "player": dict(player)})
 
+    def hold_buttons(self, buttons: int) -> bool:
+        """Hold exactly ``buttons`` on the emulated pad, now.
+
+        **A write with no reply, outside the request lock.** The pump holds
+        that lock for up to a frame while the worker holds its reply open, and
+        a press that waited for it would reach the pad a frame late -- two on
+        a still screen, where the wait runs its whole bound. So this goes down
+        the pipe from whatever thread made the press, under the writing end's
+        own lock, and the worker's reading thread applies it as it is read:
+        a pipe write, measured in tenths of a millisecond, instead of a round
+        trip. Nothing comes back, so nothing here can fail loudly: a worker
+        that is not up, or has died, is ``False``, and the pump that follows
+        is what reports the death.
+        """
+        request = {"op": "buttons", "buttons": int(buttons)}
+        with self._write_lock:
+            process = self._process
+            if process is None or process.stdin is None or process.poll() is not None:
+                return False
+            try:
+                protocol.write_message(process.stdin, request)
+            except (BrokenPipeError, OSError, ValueError):
+                return False
+        return True
+
     def pump(
-        self, buttons: int = 0, seen: int = 0, paused: bool | None = None
+        self, buttons: int | None = None, seen: int = 0, paused: bool | None = None
     ) -> tuple[dict, bytes | None]:
         """One turn of the play loop, and the next picture once there is one.
 
-        Buttons, pause state and the frame in a single round trip, because this
-        runs sixty times a second and three would be three times the syscalls.
-        A long poll: the worker holds the reply until a frame newer than
-        ``seen`` is latched or its short wait runs out, so this call blocks
-        for up to a frame period -- that is the pacing, not a defect. A reply
-        without pixels means the wait timed out (a paused game, a still
-        screen), which is what keeps a quarter of a megabyte from being
-        shipped thirty times a second to redraw the same thing.
+        Pause state and the frame in a single round trip, because this runs
+        sixty times a second. A long poll: the worker holds the reply until a
+        frame newer than ``seen`` is latched or its short wait runs out, so
+        this call blocks for up to a frame period -- that is the pacing, not
+        a defect. A reply without pixels means the wait timed out (a paused
+        game, a still screen), which is what keeps a quarter of a megabyte
+        from being shipped thirty times a second to redraw the same thing.
+
+        ``buttons`` may ride along for a caller that drives pad and picture
+        from one loop -- a probe, a test. The window sends them through
+        :meth:`hold_buttons` instead, where they do not wait for the reply.
         """
-        request: dict = {"op": "pump", "buttons": int(buttons), "seen": int(seen)}
+        request: dict = {"op": "pump", "seen": int(seen)}
+        if buttons is not None:
+            request["buttons"] = int(buttons)
         if paused is not None:
             request["paused"] = bool(paused)
         header, blobs = self._request(request)
         return header, (blobs[0] if blobs else None)
+
+
+class AuditionSupervisor(EmulatorSupervisor):
+    """A third worker, with a sound-only core, playing ``.spc`` files.
+
+    Opens no cartridge: the file to play travels with each :meth:`play`, so
+    the ``open`` request carries the mode and whether a sound device is wanted
+    and nothing else. See :mod:`shiny_mushroom.emu.audition` for why this is a
+    worker of its own rather than a request to either of the others.
+
+    **A crash is retried**, unlike a play session's: a play request is the
+    whole of what the worker needs, so replaying it against a fresh worker
+    plays the same file. A stop over a restarted worker stops nothing, which
+    is what was wanted.
+    """
+
+    mode = MODE_AUDITION
+
+    def __init__(self, timeout: float = 30.0, *, audio: bool = True) -> None:
+        super().__init__(Path(), timeout)
+        self.audio = audio
+
+    def _open(self) -> dict:
+        return {"mode": self.mode, "audio": self.audio}
+
+    def play(self, path: Path) -> None:
+        """Play ``path``, replacing whatever was playing."""
+        self._request({"op": "play", "path": str(path)})
+
+    def stop(self) -> None:
+        """Silence, keeping the worker for the next play."""
+        self._request({"op": "stop"})
+
+    def status(self) -> dict:
+        """``{"playing": path or None, "cycles": int}`` -- the sound chip's
+        own counter, which moves only while something is being played."""
+        header, _ = self._request({"op": "status"})
+        return header
 
 
 def _close_pipes(process: subprocess.Popen[bytes]) -> None:
@@ -955,20 +938,15 @@ def _close_pipes(process: subprocess.Popen[bytes]) -> None:
                 pass
 
 
-def _split(blob: bytes, parts: int) -> tuple[bytes, ...]:
-    """``blob`` as ``parts`` equal slices, or nothing if it is empty.
+def _counted(fields: Sequence[str], blobs: Sequence[bytes]) -> None:
+    """Refuse a reply that is not one blob per field.
 
-    What the worker's concatenation is undone with: the framing carries a flat
-    list of blobs, so a fixed number of equal-length tables travels as one.
+    ``fields`` is the snapshot type's ``BLOB_FIELDS``, the same tuple the
+    worker built the list from, so one blob per field is the frame; any other
+    count is a broken one.
     """
-    if not blob:
-        return ()
-    size = len(blob) // parts
-    return tuple(blob[n * size : (n + 1) * size] for n in range(parts))
-
-
-def _encode(patches: Mapping[int, bytes] | None) -> dict[str, str]:
-    return {
-        str(offset): base64.b64encode(data).decode()
-        for offset, data in (patches or {}).items()
-    }
+    if len(blobs) != len(fields):
+        raise EmulatorError(
+            f"the emulator answered with {len(blobs)} blobs where "
+            f"{len(fields)} were expected"
+        )

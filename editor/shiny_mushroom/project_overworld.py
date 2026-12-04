@@ -18,13 +18,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from shiny_mushroom.overworld import (
+from shiny_mushroom.addresses import MAP16_DEF_SIZE
+from shiny_mushroom.overworld_geometry import TILE_COUNT
+from shiny_mushroom.overworld_regions import (
     DESTROY_REGION,
     DESTROY_TILES,
     EXIT_REGION,
     LEVEL_NAMES_REGION,
+    PLACEMENT_REGION,
     SILENT_REGION,
-    STAMP_REGION,
     SUBS_REGION,
     SWAPS_REGION,
     TRANSLEVEL_LEVELS_COUNT,
@@ -49,7 +51,7 @@ from shiny_mushroom.overworld import (
     warp_region_model,
     warps_from_model,
 )
-from shiny_mushroom.project_files import RAW_NAME, ProjectError, _now, _remembered
+from shiny_mushroom.project_files import RAW_NAME, ProjectError, _remembered
 from smw_tools import asm_regions, asm_room, packed
 
 if TYPE_CHECKING:
@@ -59,13 +61,13 @@ if TYPE_CHECKING:
 #: The asm regions a world-map save writes -- the walk-directions and
 #: level-events tables, the Layer 2 event placements, the star/pipe warp and
 #: path-exit tables, the destroyed- and silent-tile blocks, and which maps show
-#: each sprite number, by their `smw_tools.asm_regions` ids. The six with
-#: codecs in :mod:`shiny_mushroom.overworld` are that module's constants, so an
-#: id and its codec cannot name different regions.
+#: each sprite number, by their `smw_tools.asm_regions` ids. Those with codecs
+#: in :mod:`shiny_mushroom.overworld` are that module's constants, so an id and
+#: its codec cannot name different regions.
 OVERWORLD_WALK_REGION = "overworld.walk_directions"
 OVERWORLD_EVENTS_REGION = "overworld.level_events"
 OVERWORLD_NAMES_REGION = LEVEL_NAMES_REGION
-OVERWORLD_STAMP_REGION = STAMP_REGION
+OVERWORLD_PLACEMENT_REGION = PLACEMENT_REGION
 OVERWORLD_SILENT_REGION = SILENT_REGION
 OVERWORLD_DESTROY_REGION = DESTROY_REGION
 OVERWORLD_SUBS_REGION = SUBS_REGION
@@ -136,7 +138,7 @@ OVERWORLD_PARTS: tuple[OverworldPart, ...] = (
         translevel_levels_region_model,
         translevel_levels_from_model,
     ),
-    OverworldPart("events", OVERWORLD_STAMP_REGION, _as_held, _as_held),
+    OverworldPart("events", OVERWORLD_PLACEMENT_REGION, _as_held, _as_held),
     OverworldPart(
         "silent", OVERWORLD_SILENT_REGION, silent_region_model, silent_from_model
     ),
@@ -202,10 +204,8 @@ OVERWORLD_EVENT_PROPS_KEY = Path("SMW/overworld/layer2/events/properties.bin")
 #: pair. 13 slots of (number, X, Y).
 OVERWORLD_SPRITES = Path("overworld/sprites/slots.bin")
 OVERWORLD_SPRITES_SIZE = 65
-#: 8 bytes for each of the overworld's :data:`shiny_mushroom.overworld.TILE_COUNT`
-#: Map16 tiles. A literal rather than the import, to keep the emulator package
-#: out of this module's import graph for one number.
-OVERWORLD_DEFINITIONS_SIZE = 0xC1 * 8
+#: One Map16 definition for each of the overworld's tiles.
+OVERWORLD_DEFINITIONS_SIZE = TILE_COUNT * MAP16_DEF_SIZE
 
 
 class WorldMapFiles:
@@ -240,7 +240,7 @@ class WorldMapFiles:
         buffer[1::2] = properties
         return bytes(buffer)
 
-    def overworld_stamps(self) -> bytes:
+    def overworld_sheets(self) -> bytes:
         """The two event stamp sheets the build would read, concatenated the
         way the console keeps them -- ``$900`` of 6x6 blocks then ``$400`` of
         2x2, which is the shape the document and the replay speak."""
@@ -248,7 +248,7 @@ class WorldMapFiles:
             OVERWORLD_EVENT_2X2, OVERWORLD_EVENT_2X2_SIZE
         )
 
-    def overworld_stamp_props(self) -> bytes:
+    def overworld_sheet_props(self) -> bytes:
         """The stamp sheets' properties in their editable form: one
         ``YXPCCCTT`` byte at every sheet offset."""
         return self.raw(OVERWORLD_EVENT_PROPS_KEY)
@@ -257,19 +257,13 @@ class WorldMapFiles:
         """The overworld's sprite slot table the build would read."""
         return self._plain(OVERWORLD_SPRITES, OVERWORLD_SPRITES_SIZE)
 
-    def save_overworld(self, tiles: bytes) -> Path:
-        """Write the overworld's Layer 1 tilemap alone -- the phase-one save,
-        kept as a name for :meth:`save_world_map`'s simplest call."""
-        written = self.save_world_map(tiles=tiles)
-        return written[0] if written else self.overlaid(self.base / OVERWORLD_LAYER1)
-
     def save_world_map(
         self,
         *,
         tiles: bytes,
         layer2: bytes | None = None,
-        stamps: bytes | None = None,
-        stamp_props: bytes | None = None,
+        sheets: bytes | None = None,
+        sheet_props: bytes | None = None,
         sprites: bytes | None = None,
         directions: bytes | None = None,
         level_events: bytes | None = None,
@@ -319,15 +313,16 @@ class WorldMapFiles:
                 f"a Layer 2 tilemap is {2 * packed.OVERWORLD_LAYER2_SIZE:#x} "
                 f"bytes, not {len(layer2):#x}"
             )
-        sheets = OVERWORLD_EVENT_6X6_SIZE + OVERWORLD_EVENT_2X2_SIZE
-        if stamps is not None and len(stamps) != sheets:
+        sheet_size = OVERWORLD_EVENT_6X6_SIZE + OVERWORLD_EVENT_2X2_SIZE
+        if sheets is not None and len(sheets) != sheet_size:
             raise ProjectError(
-                f"the event stamp sheets are {sheets:#x} bytes, not {len(stamps):#x}"
+                f"the event stamp sheets are {sheet_size:#x} bytes, "
+                f"not {len(sheets):#x}"
             )
-        if stamp_props is not None and len(stamp_props) != sheets:
+        if sheet_props is not None and len(sheet_props) != sheet_size:
             raise ProjectError(
-                f"the event stamp properties are {sheets:#x} bytes, "
-                f"not {len(stamp_props):#x}"
+                f"the event stamp properties are {sheet_size:#x} bytes, "
+                f"not {len(sheet_props):#x}"
             )
         if sprites is not None and len(sprites) != OVERWORLD_SPRITES_SIZE:
             raise ProjectError(
@@ -421,26 +416,26 @@ class WorldMapFiles:
                 raws.append((OVERWORLD_LAYER2_TILES_KEY, even))
             if odd != self.raw(OVERWORLD_LAYER2_PROPS_KEY):
                 raws.append((OVERWORLD_LAYER2_PROPS_KEY, odd))
-        if stamp_props is not None and stamp_props != self.raw(
+        if sheet_props is not None and sheet_props != self.raw(
             OVERWORLD_EVENT_PROPS_KEY
         ):
-            raws.append((OVERWORLD_EVENT_PROPS_KEY, stamp_props))
+            raws.append((OVERWORLD_EVENT_PROPS_KEY, sheet_props))
 
         plains: list[tuple[Path, bytes, int]] = [
             (OVERWORLD_LAYER1, tiles, OVERWORLD_LAYER1_SIZE)
         ]
-        if stamps is not None:
+        if sheets is not None:
             plains.append(
                 (
                     OVERWORLD_EVENT_6X6,
-                    stamps[:OVERWORLD_EVENT_6X6_SIZE],
+                    sheets[:OVERWORLD_EVENT_6X6_SIZE],
                     OVERWORLD_EVENT_6X6_SIZE,
                 )
             )
             plains.append(
                 (
                     OVERWORLD_EVENT_2X2,
-                    stamps[OVERWORLD_EVENT_6X6_SIZE:],
+                    sheets[OVERWORLD_EVENT_6X6_SIZE:],
                     OVERWORLD_EVENT_2X2_SIZE,
                 )
             )
@@ -465,20 +460,8 @@ class WorldMapFiles:
             written.append(self._save_plain(relative, data, size))
         written += self._write_asm_regions(emitted)
         if written:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return written
-
-    def revert_world_map(self) -> list[Path]:
-        """Take every world map edit back out of the overlay. Deleting the
-        files is the revert, exactly as it is for a level."""
-        gone = []
-        for held in self._world_map_overlays():
-            if held.is_file():
-                held.unlink()
-                gone.append(held)
-        if gone:
-            self._write_metadata({"modified": _now()})
-        return gone
 
     @property
     @_remembered

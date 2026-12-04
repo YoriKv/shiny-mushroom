@@ -41,14 +41,18 @@ includeonce
 ; rewords, so this is the shipped length and nothing asserts it.
 !Define_SMW_Block_RelocatedOverworldTables	#= $0B02
 
-; The four custom pages, their acts-like words, the undefined tile and
-; the stubs (Config/CustomTiles.asm). Fixed, and one size on every
-; cartridge; asserted at the placement.
-!Define_SMW_Block_CustomTiles			#= $29EA
+; The page directory -- a row of eight bytes for each of the 256 pages --
+; and the stubs (Config/CustomTiles.asm); the pages themselves are in the
+; custom tiles' own banks. Fixed, and one size on every cartridge whatever
+; pages it holds; asserted at the placement.
+!Define_SMW_Block_CustomTiles			#= $0C74
 
-; The two bypass objects and their return stub (Config/HeaderBypasses.asm).
-; Fixed, and one size on every cartridge; asserted at the placement.
-!Define_SMW_Block_HeaderBypasses		#= $0069
+; The index -- a row of three bytes for each of the $200 levels, the
+; global table's row, a settings byte for each level -- and the engine
+; (Config/LevelAnimations.asm); the tables and their frames are in the
+; level animations' own banks. Fixed, and one size on every cartridge
+; whatever is animated; asserted at the placement.
+!Define_SMW_Block_LevelAnimations		#= $0EB9
 
 ; The three stubs, the line positions, the name offset tables and both sets
 ; of text (Config/StringTableRelocation.asm). The shipped length again, and
@@ -75,25 +79,27 @@ includeonce
 ;# where the bank's sequence ended, so they have no block here.
 ;#############################################################################################################
 
-; The $200 rows of eight bytes, the $200 animated files and the read stubs
-; (Config/LevelGraphics.asm). Fixed, and one size on every cartridge.
-!Define_SMW_Block_LevelGraphics			#= $12E0
-
 ; Four $200-row tables of two bytes -- one per entry point -- and the
 ; dispatch and entry stubs behind them (Config/LevelCode.asm), from this
 ; occupant's head to the first level's own routine. Fixed, and one size on
 ; every cartridge.
 !Define_SMW_Block_LevelCode			#= $1099
 
-; The four $200-row tables and the stubs (Config/LunarMagicLevels.asm), from
-; this occupant's head to the first byte the palettes may have. Fixed, and
-; one size on every cartridge.
-!Define_SMW_Block_LunarMagicLevels		#= $0B8F
+; The three $200-row tables, the $600 arrival rows of six bytes and the
+; stubs (Config/LunarMagicLevels.asm), from this occupant's head to the
+; first byte the palettes may have. Fixed, and one size on every cartridge.
+!Define_SMW_Block_LunarMagicLevels		#= $3007
 
-; The four $200-row tables and the stubs (Config/Layer3Settings.asm), from
-; this occupant's head to the first byte the palettes may have. Fixed, and
-; one size on every cartridge.
-!Define_SMW_Block_Layer3Settings		#= $09BB
+; The seven $200-row tables and the stubs (Config/ExtendedLevelHeader.asm
+; and the Layer 3 half it places, Config/Layer3Settings.asm), from this
+; occupant's head to the first byte the palettes may have. Fixed, and one
+; size on every cartridge.
+!Define_SMW_Block_ExtendedLevelHeader		#= $104F
+
+; The $200-row table, the height table and the stubs
+; (Config/LevelDimensions.asm), from this occupant's head to the first byte
+; the palettes may have. Fixed, and one size on every cartridge.
+!Define_SMW_Block_LevelDimensions		#= $0E6A
 
 ; The $200 long pointers and the stubs (Config/LevelCustomPalettes.asm), from
 ; this occupant's head to the first blob. Fixed, and one size on every

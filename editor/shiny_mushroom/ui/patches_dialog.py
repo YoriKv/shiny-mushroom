@@ -23,16 +23,16 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from shiny_mushroom import patches
+from shiny_mushroom.asm_import import convert_import, uses_freespace
 from shiny_mushroom.build import symbol_file
 from shiny_mushroom.project import Project
-from shiny_mushroom.ui.dialogs import open_folder
+from shiny_mushroom.ui.dialogs import ask, close_box, inform, open_folder, warn
 from smw_tools.features import FeatureError, feature
 from smw_tools.rom_sizes import STOCK
 from smw_tools.symbols import SymbolTable, load_symbols
@@ -99,8 +99,7 @@ class PatchesDialog(QDialog):
         row.addWidget(self._remove)
         layout.addLayout(row)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
+        buttons = close_box(self)
         folder = buttons.addButton(
             "Open &Folder", QDialogButtonBox.ButtonRole.ActionRole
         )
@@ -136,7 +135,7 @@ class PatchesDialog(QDialog):
         lines = [patch.id if patch.name == patch.id else f"{patch.name} ({patch.id})"]
         if patch.description:
             lines.append(patch.description)
-        if patches.uses_freespace(patch.source):
+        if uses_freespace(patch.source):
             lines.append(
                 "Claims freespace"
                 + (
@@ -206,12 +205,7 @@ class PatchesDialog(QDialog):
         if item is None:
             return
         patch_id = item.data(_ID_ROLE)
-        asked = QMessageBox.question(
-            self,
-            "Remove patch",
-            f"Delete {patch_id}.asm from the project's patches?",
-        )
-        if asked != QMessageBox.StandardButton.Yes:
+        if not ask(self, f"Delete {patch_id}.asm from the project's patches?"):
             return
         was_on = item.checkState() == Qt.CheckState.Checked
         patches.remove_patch(self._project, patch_id)
@@ -226,7 +220,7 @@ class PatchesDialog(QDialog):
         try:
             added = patches.add_patch(self._project, name.strip(), TEMPLATE)
         except patches.PatchError as error:
-            QMessageBox.warning(self, "New patch", str(error))
+            warn(self, str(error), title="New patch")
             return
         self._refill()
         self._select(added.id)
@@ -235,7 +229,7 @@ class PatchesDialog(QDialog):
         """Bring outside patches in, converted to this build's own labels.
 
         Both dialects convert -- see
-        :func:`shiny_mushroom.patches.convert_import` -- and what the
+        :func:`shiny_mushroom.asm_import.convert_import` -- and what the
         conversion did is kept, as comment lines at the top of the stored
         source as well as in the summary shown here: the notes matter most
         the day the patch misbehaves, which is long after any dialog closed.
@@ -250,7 +244,7 @@ class PatchesDialog(QDialog):
         last: str | None = None
         for path in map(Path, chosen):
             try:
-                imported = patches.convert_import(path.read_text("utf-8"), symbols)
+                imported = convert_import(path.read_text("utf-8"), symbols)
                 noted = "".join(f"; import: {note}\n" for note in imported.notes)
                 last = patches.add_patch(
                     self._project,
@@ -262,7 +256,7 @@ class PatchesDialog(QDialog):
             except (OSError, UnicodeDecodeError, patches.PatchError) as error:
                 report.append(f"{path.name}: {error}")
         if report:
-            QMessageBox.information(self, "Import patches", "\n".join(report))
+            inform(self, "\n".join(report), title="Import patches")
         self._refill()
         if last is not None:
             self._select(last)

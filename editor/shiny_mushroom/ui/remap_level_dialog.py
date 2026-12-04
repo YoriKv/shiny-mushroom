@@ -54,6 +54,7 @@ from shiny_mushroom.layer2_table import Layer2Entry
 from shiny_mushroom.level_files import ContainerNames
 from shiny_mushroom.level_pointers import StreamTarget
 from shiny_mushroom.project_levels import Layer2Gap
+from shiny_mushroom.ui.dialogs import ok_cancel
 from shiny_mushroom.ui.tables import style_note
 from smw_tools.levels import LEVEL_COUNT
 
@@ -139,11 +140,7 @@ class RemapLevelDialog(QDialog):
         style_note(self._consequence)
         layout.addWidget(self._consequence)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
+        buttons = ok_cancel(self)
         layout.addWidget(buttons)
         self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
 

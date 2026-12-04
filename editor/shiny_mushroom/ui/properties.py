@@ -71,6 +71,7 @@ from shiny_mushroom.fields import (
     label_of,
 )
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.ui.dialogs import WheelNeedsFocus
 from shiny_mushroom.ui.searchable_combo import DETAIL_ROLE, SearchableComboBox
 from shiny_mushroom.ui.tips import wrap_tip
 
@@ -120,13 +121,16 @@ SEPARATOR_GAP = 6
 NARROWEST_VALUE = "$XX"
 
 
-class PanelSpinBox(QSpinBox):
+class PanelSpinBox(WheelNeedsFocus, QSpinBox):
     """A value box in the panel: stepped now, typed later, and never narrower
     than a byte.
 
     The three decisions that are the panel's rather than Qt's, all of them about
     *when a number is meant*. What one is worth once it is meant belongs to the
-    descriptor behind it.
+    descriptor behind it. The wheel is the panel's until the box has the
+    keyboard -- :class:`~shiny_mushroom.ui.dialogs.WheelNeedsFocus`, which
+    says why -- so the panel scrolls under the pointer as it would over any
+    other row.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -134,19 +138,6 @@ class PanelSpinBox(QSpinBox):
         # Keyboard tracking off is the whole of the typed-versus-stepped split:
         # with it on, ``valueChanged`` fires per digit. See the module docstring.
         self.setKeyboardTracking(False)
-        # No focus by wheel, and no stepping by one either (below): this panel
-        # lives in a scroll area, and a value that moved because somebody
-        # scrolled past it is an edit nobody made.
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def wheelEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        """Step on the wheel only while this box has the keyboard; otherwise let
-        it through, so the panel scrolls under the pointer as it would over any
-        other row."""
-        if self.hasFocus():
-            super().wheelEvent(event)
-        else:
-            event.ignore()
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
         return self._at_least_a_byte(super().sizeHint())
@@ -235,7 +226,7 @@ class HexSpinBox(PanelSpinBox):
         return (QValidator.State.Acceptable, text, position)
 
 
-class CompactComboBox(SearchableComboBox):
+class CompactComboBox(WheelNeedsFocus, SearchableComboBox):
     """A picker of a stated width, whatever is in its list.
 
     A stock combo reserves room for the longest thing in it, and these lists are
@@ -280,24 +271,6 @@ class CompactComboBox(SearchableComboBox):
         self._width = width
         # No AdjustToContents: it exists to re-query the hint when the model
         # changes, and the hint no longer depends on the model.
-        # No focus by wheel, and no stepping by one either (below), for
-        # :class:`PanelSpinBox`'s reason -- see :meth:`wheelEvent`.
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def wheelEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        """Change the choice on the wheel only while this box has the keyboard;
-        otherwise let it through, so the panel scrolls under the pointer as it
-        would over any other row.
-
-        :class:`PanelSpinBox`'s guard, and needed harder: Qt's combo emits
-        ``activated`` for a wheel step, which is the signal a choice is
-        committed on -- so a scroll down a panel of these would rewrite the
-        record once per row it passed and leave an undo step for each.
-        """
-        if self.hasFocus():
-            super().wheelEvent(event)
-        else:
-            event.ignore()
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
         return self._stated(super().sizeHint())
@@ -934,6 +907,8 @@ def fill_field_widget(found: Field, widget: QWidget, record: object) -> None:
             return
         widget.fill(found, record)
     elif isinstance(widget, FlagBoxes):
+        if not isinstance(found.kind, Flags):
+            return
         widget.fill(found, record)
     elif isinstance(widget, QLabel):
         widget.setText(found.text(record))
@@ -948,6 +923,11 @@ def control_changed(before: Field, after: Field) -> bool:
 
     - **The kind changed.** A silent slot's tile column is a spin box on one
       layer and a block picker on the other.
+    - **The row stopped being editable, or started.** A field with no write
+      is drawn as a label whatever its kind, so a set that offers a value
+      read-only where another offers it under the same key -- the custom
+      tiles sheet's stock cells against its own -- needs the control built
+      again rather than filled.
     - **A picker's options changed.** A screen exit's destination is the
       cartridge's levels or its secondary entrances depending on one flag
       beside it, and a combo box is filled from a list model built once per
@@ -960,6 +940,8 @@ def control_changed(before: Field, after: Field) -> bool:
     of the box being typed in.
     """
     if type(before.kind) is not type(after.kind):
+        return True
+    if before.editable != after.editable:
         return True
     if isinstance(before.kind, Choices) and isinstance(after.kind, Choices):
         return before.kind.options != after.kind.options

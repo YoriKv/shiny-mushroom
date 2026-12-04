@@ -56,13 +56,18 @@ if defined("Define_SMW_MusicBankCount") == 0
 endif
 !Define_SMW_MusicBankBase #= (!Define_SMW_MusicBank<<$10)|$8000
 !Define_SMW_MusicBankLast #= !Define_SMW_MusicBank+!Define_SMW_MusicBankCount-1
+; The highest bank the run may reach: LoROM's $7D, and $3F on an SA-1
+; cartridge, whose Super MMC maps the image's first two megabytes at banks
+; $00-$3F, where this source assembles them, and BW-RAM at $40-$7D.
+if defined("Define_SMW_SA1")
+	!SMW_MusicBankCeiling #= $3F
+else
+	!SMW_MusicBankCeiling #= $7D
+endif
 
 ; Whether anything wants the banks at all. A build without the custom music
 ; reserves nothing, so a stock cartridge gains no RATS tag and no symbol.
-!SMW_MusicBankWanted #= !FALSE
-if !Define_SMW_CustomMusic == !TRUE
-	!SMW_MusicBankWanted #= !TRUE
-endif
+!SMW_MusicBankWanted #= !Define_SMW_CustomMusic
 
 !Loc_SMW_MusicBank_Tag		#= !Define_SMW_MusicBankBase+$0000	;> the first bank's RATS tag, 8 bytes
 !Loc_SMW_MusicBank_Packed	#= !Define_SMW_MusicBankBase+$0008	;> the head, and SMW_MusicBankStart
@@ -80,8 +85,8 @@ if !SMW_MusicBankWanted == !TRUE
 	if !Define_SMW_MusicBankCount < 1
 		error "The custom music needs at least one music bank. Check Define_SMW_MusicBankCount."
 	endif
-	if !Define_SMW_MusicBankLast > $7D
-		error "The music banks run past bank $7D, where a LoROM cartridge ends. Fewer banks, or a lower Define_SMW_MusicBank."
+	if !Define_SMW_MusicBankLast > !SMW_MusicBankCeiling
+		error "The music banks run past the last bank this cartridge maps ROM in at the address it was assembled for. Fewer banks, or a lower Define_SMW_MusicBank."
 	endif
 	if !SMW_ReservedBankWanted == !TRUE
 		if !Define_SMW_MusicBank <= !Define_SMW_ReservedBank

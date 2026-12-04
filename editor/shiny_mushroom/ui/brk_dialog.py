@@ -20,7 +20,7 @@ the first two lines, and those are at the top in the size they deserve.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
@@ -37,6 +37,7 @@ from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.ui.dialogs import selectable_label
 from shiny_mushroom.ui.icon_font import palette_icon
 from shiny_mushroom.ui.icons import Icon
+from shiny_mushroom.ui.theme import follow_theme
 
 #: What the window is called when a run is stopped at the ``BRK`` and when one
 #: is merely being reported.
@@ -138,6 +139,8 @@ class BrkDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        # The stack's mark is baked in the theme's ink at the screen's scale.
+        follow_theme(self, self._mark_stack, scale=True)
 
     # -- the readouts ------------------------------------------------------
 
@@ -220,11 +223,6 @@ class BrkDialog(QDialog):
                 self.devicePixelRatioF() or 1.0,
             )
         )
-
-    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.PaletteChange:
-            self._mark_stack()
 
     def _block(self, text: str) -> QLabel:
         """One monospaced, selectable readout."""

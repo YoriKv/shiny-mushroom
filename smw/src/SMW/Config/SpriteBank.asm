@@ -5,8 +5,9 @@ includeonce
 ;# custom sprites' own.
 ;#
 ;# The level bank's packed head has no room for another $D00 of tables --
-;# it already carries the level graphics, the per-level code and the
-;# custom level palettes in front of the level streams -- so the custom
+;# it already carries the per-level code, the Lunar Magic tables, the
+;# extended header, the dimensions and the custom level palettes in front
+;# of the level streams -- so the custom
 ;# sprites reserve a bank of their own, on the pattern the level bank set:
 ;# the feature's tables at a fixed head, so the editor reads them at one
 ;# address per cartridge, the stubs and the project-dependent tables
@@ -49,10 +50,7 @@ endif
 ; Whether anything wants the bank at all. A build without the custom
 ; sprites reserves nothing, so a stock cartridge gains no RATS tag and no
 ; symbol.
-!SMW_SpriteBankWanted #= !FALSE
-if !Define_SMW_CustomSprites == !TRUE
-	!SMW_SpriteBankWanted #= !TRUE
-endif
+!SMW_SpriteBankWanted #= !Define_SMW_CustomSprites
 
 !Loc_SMW_SpriteBank_Tag		#= !Define_SMW_SpriteBankBase+$0000	;> the RATS tag, 8 bytes
 !Loc_SMW_SpriteBank_Head	#= !Define_SMW_SpriteBankBase+$0008	;> the tables, and SMW_SpriteBankStart

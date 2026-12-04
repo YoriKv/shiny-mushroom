@@ -10,7 +10,10 @@ under the tool's keys.
 The dialog edits one ``.json`` and writes it back whole on OK. A key the
 schema does not carry -- the display block PIXI writes for Lunar Magic --
 rides through untouched: the file may have been imported, and dropping what
-this dialog does not edit would lose someone else's data silently.
+this dialog does not edit would lose someone else's data silently. For the
+same reason a file that does not parse is shown as the defaults with OK held
+shut: writing defaults over a hand-edited file with a comma out of place
+would lose the lot, so the dialog says what is wrong and writes nothing.
 
 One key is the editor's own: ``Name``, what the project calls the sprite --
 the create panel's row, the status bar and the properties heading all say
@@ -32,14 +35,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from shiny_mushroom import project_sprites
+from shiny_mushroom.ui.dialogs import ok_cancel, warn
+from shiny_mushroom.ui.properties import HexSpinBox
 from shiny_mushroom.ui.tables import style_note
+from shiny_mushroom.ui.tips import wrap_tip
 from smw_tools.sprite_code import (
     DEFAULT_ACTS_LIKE,
     EXTRA_BYTE_LIMIT,
@@ -91,8 +97,12 @@ class SpritePropertiesDialog(QDialog):
         #: Whether OK wrote the file -- what makes closing the dialog a
         #: rebuild for whoever opened it.
         self.saved = False
+        #: Why the file cannot be written over, or ``None`` where it can:
+        #: a sibling that does not parse is shown as the defaults, said so,
+        #: and never overwritten.
+        self._refusal: str | None = None
         self._meta = self._read()
-        self._numbers: dict[tuple[str, str], QSpinBox] = {}
+        self._numbers: dict[tuple[str, str], HexSpinBox] = {}
         self._switches: dict[tuple[str, str], QCheckBox] = {}
 
         self.setWindowTitle(f"{TITLE} - {path.name}")
@@ -106,14 +116,20 @@ class SpritePropertiesDialog(QDialog):
         note.setWordWrap(True)
         style_note(note)
         layout.addWidget(note)
+        if self._refusal is not None:
+            refused = QLabel(self._refusal)
+            refused.setWordWrap(True)
+            layout.addWidget(refused)
 
         name_row = QHBoxLayout()
         held = self._meta.get("Name")
         self._name = QLineEdit(held if isinstance(held, str) else "")
         self._name.setToolTip(
-            "The project's own name for the sprite, said wherever the sprite "
-            "is named. Left empty, it falls back to the imported collection's "
-            'name, or "Custom sprite $NN".'
+            wrap_tip(
+                "The project's own name for the sprite, said wherever the sprite "
+                "is named. Left empty, it falls back to the imported collection's "
+                'name, or "Custom sprite $NN".'
+            )
         )
         name_row.addWidget(QLabel("Name:"))
         name_row.addWidget(self._name, 1)
@@ -135,9 +151,11 @@ class SpritePropertiesDialog(QDialog):
             max(0, min(EXTRA_BYTE_LIMIT, int(self._meta.get(EXTRA_BYTES_KEY, 0))))
         )
         self._extra.setToolTip(
-            "How many extra bytes each placed record carries for this "
-            "sprite's code to read. Part of the level format's stride, so "
-            "it can only change while no level places the sprite."
+            wrap_tip(
+                "How many extra bytes each placed record carries for this "
+                "sprite's code to read. Part of the level format's stride, so "
+                "it can only change while no level places the sprite."
+            )
         )
         for label, box in (
             ("Acts like:", self._acts),
@@ -174,32 +192,55 @@ class SpritePropertiesDialog(QDialog):
         scroll.setWidgetResizable(True)
         layout.addWidget(scroll)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        self._buttons = ok_cancel(self, self._save)
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            self._refusal is None
         )
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(self._buttons)
 
-    def _spin(self, low: int, high: int, value: int) -> QSpinBox:
-        box = QSpinBox()
+    def _spin(self, low: int, high: int, value: int) -> HexSpinBox:
+        box = HexSpinBox(2)
+        # Read on OK rather than on commit, so what is typed has to count as
+        # it is typed.
+        box.setKeyboardTracking(True)
         box.setRange(low, high)
-        box.setDisplayIntegerBase(16)
-        box.setPrefix("$")
         box.setValue(max(low, min(high, value)))
         return box
 
     def _read(self) -> dict:
         """The file as it stands, or the empty mapping for one not yet
         written -- a sprite with no sibling acts like the unused sprite with
-        every flag clear, which is what the empty mapping reads as."""
+        every flag clear, which is what the empty mapping reads as.
+
+        The empty mapping too for a file that cannot be read or parsed, but
+        with :attr:`_refusal` set: what is shown is the defaults, and OK is
+        held shut so they are never written over what is there.
+        """
         try:
             found = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {}
-        return found if isinstance(found, dict) else {}
+        except OSError as error:
+            self._refusal = f"{self._path.name} could not be read: {error}"
+            return {}
+        except json.JSONDecodeError as error:
+            self._refusal = (
+                f"{self._path.name} is not valid JSON ({error}). Fix the file "
+                "by hand; nothing is written over it from here."
+            )
+            return {}
+        if not isinstance(found, dict):
+            self._refusal = (
+                f"{self._path.name} does not hold a JSON object. Fix the file "
+                "by hand; nothing is written over it from here."
+            )
+            return {}
+        return found
 
     def _save(self) -> None:
+        if self._refusal is not None:
+            warn(self, self._refusal, title=TITLE)
+            return
         held = max(0, min(EXTRA_BYTE_LIMIT, int(self._meta.get(EXTRA_BYTES_KEY, 0))))
         if (
             self._extra.value() != held
@@ -213,13 +254,13 @@ class SpritePropertiesDialog(QDialog):
                 listed = ", ".join(f"${level:03X}" for level in placed[:6])
                 if len(placed) > 6:
                     listed += f" and {len(placed) - 6} more"
-                QMessageBox.warning(
+                warn(
                     self,
-                    TITLE,
                     f"The extra byte count is part of the level format's "
                     f"stride, and {len(placed)} level(s) already place this "
                     f"sprite under the count as it stands: {listed}.\n\n"
                     f"Remove those placements first, or keep the count.",
+                    title=TITLE,
                 )
                 return
         meta = dict(self._meta)
@@ -245,12 +286,9 @@ class SpritePropertiesDialog(QDialog):
                     held[key] = self._switches[(byte, key)].isChecked()
             meta[byte] = held
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps(meta, indent=1) + "\n", encoding="utf-8", newline="\n"
-            )
+            project_sprites.write_metadata(self._path, meta, self._project)
         except OSError as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return
         self.saved = True
         self.accept()

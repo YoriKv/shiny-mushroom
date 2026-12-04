@@ -31,12 +31,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .asm_includes import iter_includes
 from .codegraph import (
+    ARAM_MAP,
+    DEFINE_DEF,
     GAME_DEFINES,
+    MEMORY_FILES_APART,
     RAM_MAP,
+    SPC700_REGISTERS,
     SRAM_MAP,
     build_graph,
     resolve_base,
+    strip_comment,
 )
 from .ram_map import (
     BWRAM_BANK,
@@ -46,6 +52,7 @@ from .ram_map import (
     cpu_address,
     window_address,
 )
+from .rom_sizes import ROM_SIZES
 from .symbols import containing, load_symbols
 
 if TYPE_CHECKING:
@@ -55,10 +62,10 @@ if TYPE_CHECKING:
 #: wram  -- $7E-$7F, and the $00-$3F:0000-1FFF mirror
 #: iram  -- SA-1 I-RAM, $3000-$37FF, on a base that has one
 #: bwram -- SA-1 BW-RAM, banks $40-$4F and the window at $6000-$7FFF
-#: sram  -- $70:0000
-#: aram  -- SPC700-local
+#: sram  -- bank $70
+#: aram  -- SPC700-local: the engine's RAM, and the SPC700's own registers
 #: vram  -- PPU-local
-#: mmio  -- 65816 hardware registers, $2100-$43FF
+#: mmio  -- 65816 hardware registers, :data:`MMIO_RANGES`
 #: dsp   -- SPC700 DSP registers
 ADDRESS_SPACES = (
     "rom",
@@ -81,6 +88,28 @@ SPACE_FOR_MEMORY: dict[MemorySpace, str] = {
     MemorySpace.SA1_IRAM: "iram",
     MemorySpace.SA1_BWRAM: "bwram",
 }
+
+#: The console's 65816 register file, as ``[start, end)`` ranges of the low
+#: word in banks ``$00-$3F``: the PPU's ``$2100-$21FF``, the joypad ports at
+#: ``$4016-$4017``, the CPU's ``$4200-$421F`` and the DMA channels at
+#: ``$4300-$437F`` -- ``Global/HardwareRegisters/SNES.asm`` is the file.
+MMIO_RANGES: tuple[tuple[int, int], ...] = (
+    (0x2100, 0x2200),
+    (0x4016, 0x4018),
+    (0x4200, 0x4220),
+    (0x4300, 0x4380),
+)
+
+#: The bank the console's save RAM is reached through.
+SRAM_BANK = 0x70
+
+#: The two memory files whose entries are in one space whatever their number
+#: says, because neither is on the 65816 bus: the SPC700 engine's RAM map and
+#: the SPC700 register file (:data:`~smw_tools.codegraph.MEMORY_FILES_APART`).
+#: Both are ARAM -- the SPC700's registers sit in its own address space -- and
+#: the DSP registers the second also states are named apart by prefix,
+#: :data:`_SPACE_FOR_PREFIX`.
+_SPACE_FOR_FILE = {ARAM_MAP: "aram", SPC700_REGISTERS: "aram"}
 
 
 @dataclass(frozen=True)
@@ -160,7 +189,7 @@ def normalize_bwram(addr: int) -> int:
     return w if w is not None else cpu_address(at)
 
 
-def _stored_spelling(space: str, addr: int) -> int:
+def stored_spelling(space: str, addr: int) -> int:
     """The one spelling of ``addr`` the index stores for ``space``."""
     if space == "wram":
         return normalize_wram(addr)
@@ -184,52 +213,84 @@ def work_ram_offset(addr: int) -> int | None:
 
 #: The space an entry's own prefix states, where no address could. A VRAM
 #: address is a plain 16-bit word into the PPU's own memory, so `$1000` says
-#: nothing that separates it from work RAM -- only the name does. `!RAM_` is
-#: deliberately absent: which memory *that* lands in is the base's answer, not
-#: the prefix's.
-_SPACE_FOR_PREFIX = {"!VRAM_": "vram"}
+#: nothing that separates it from work RAM -- only the name does; a DSP
+#: register is a number into a register set the SPC700 reaches through two
+#: ports, so `$0C` says nothing that separates it from the SPC700's own RAM.
+#: `!RAM_` is deliberately absent: which memory *that* lands in is the base's
+#: answer, not the prefix's.
+_SPACE_FOR_PREFIX = {"!VRAM_": "vram", "!REGISTER_DSP_": "dsp"}
+
+
+def space_for(base: RomBase, addr: int, *, file: str | None = None) -> list[str]:
+    """Which of ``base``'s address spaces the 24-bit ``addr`` is in.
+
+    **The one classifier**: the index files every entry by it, and `smw
+    symbol` asks it which space to search for a number, so the two cannot
+    disagree about what ``$41C000`` is. One space, or none for an address the
+    base maps nothing at -- ARAM, VRAM and DSP are 16-bit spaces that overlap
+    everything and are never an answer to a 24-bit number.
+
+    **The base is asked first**, because the same number is different things on
+    different cartridges: ``$6100`` is unmapped on ``vanilla`` and the game's
+    low RAM on ``sa1``, and ``$41C000`` is nothing on a console and the save
+    files on an SA-1 cartridge whose ``Define_SMW_SaveDataLocation`` put them
+    in BW-RAM. Only what the base's RAM map does not claim is the console's:
+    SRAM in bank :data:`SRAM_BANK` and nowhere else, the register file in
+    :data:`MMIO_RANGES`, and ROM through the base's own address map -- so a
+    LoROM mirror resolves and a bank the base stopped mirroring at does not --
+    bounded by the stock cartridge, past which there is no ROM to have put
+    anything in.
+
+    ``file`` is the map file an entry is written in, for the one caller that
+    has it. An entry there that no rule above claims is still RAM of some kind
+    -- an entry above what a coprocessor took over, most likely -- and is
+    filed as work RAM, which is what it was, rather than dropped.
+    """
+    memory = base.ram_map.space_at(addr)
+    if memory:
+        return [SPACE_FOR_MEMORY[memory]]
+    bank, off = addr >> 16, addr & 0xFFFF
+    if bank == SRAM_BANK:
+        return ["sram"]
+    if bank <= 0x3F and any(start <= off < end for start, end in MMIO_RANGES):
+        return ["mmio"]
+    if off >= 0x8000:
+        try:
+            in_rom = base.address_map.offset(addr)
+        except ValueError:
+            return []
+        return ["rom"] if in_rom < ROM_SIZES[base.stock_size].size else []
+    return ["wram"] if file is not None else []
 
 
 def _space_for_memory_entry(base: RomBase, name: str, file: str, addr: int) -> str:
-    """Which address space a RAM-map entry belongs to.
+    """Which address space a memory-map entry belongs to.
 
-    Derived from the address rather than the file: this tree groups the whole
-    map under Memory/WRAM_*.asm regardless of what a given entry addresses, so
-    the filename no longer separates the spaces the way our own layout did.
-    The exception is a prefix that names a memory outright --
-    :data:`_SPACE_FOR_PREFIX`.
-
-    And derived against the **base**, because the same file resolves to
-    different numbers on each: ``$6100`` is unmapped on ``vanilla`` and the
-    game's low RAM on ``sa1``. The base's RAM map is asked first and its answer
-    taken, since it is the only thing that knows which memories this cartridge
-    has; SRAM and the register file are the console's and are the same either
-    way.
+    A prefix that names a memory outright decides first (:data:`_SPACE_FOR_PREFIX`),
+    then a file whose entries are all off the 65816 bus (:data:`_SPACE_FOR_FILE`);
+    everything else is :func:`space_for`'s answer for the number **on this
+    base**, since this tree groups the whole map under ``Memory/WRAM_*.asm``
+    whatever a given entry addresses, and the same file resolves to different
+    numbers on each base.
     """
     for prefix, space in _SPACE_FOR_PREFIX.items():
         if name.startswith(prefix):
             return space
-    if Path(file).name == SRAM_MAP or 0x700000 <= addr < 0x780000:
-        return "sram"
-    if 0x2100 <= addr <= 0x21FF or 0x4200 <= addr <= 0x44FF:
-        return "mmio"
-    memory = base.ram_map.space_at(addr)
-    # An address the base's RAM map does not claim is still in the map file, so
-    # it is still RAM of some kind -- an entry above what a coprocessor took
-    # over, most likely. Reported as work RAM, which is what it was.
-    return SPACE_FOR_MEMORY[memory] if memory else "wram"
+    fixed = _SPACE_FOR_FILE.get(file.removeprefix(f"{base.game_folder}/"))
+    if fixed is not None:
+        return fixed
+    return space_for(base, addr, file=file)[0]
 
 
-#: `!RAM_SMW_Flag_Lagging #= $000010`, or `#= !Other+$01`. The RAM map defines
-#: with asar's `#=`, which evaluates at the point of definition -- a plain `=`
-#: would be substituted as text and flip the sign of a relative entry's offset
-#: inside a subtraction. A handful of entries that cannot be evaluated there
-#: still use `=`, so both spellings have to parse. A quoted right-hand side is
-#: an *access spelling* (`!RAM_SMW_NorSpr_XPosLo_x = "!RAM_SMW_NorSpr_XPosLo,x"`),
-#: which names a table and a mode rather than an address, and is not an entry.
-#: A trailing comment is part of the line and not of the expression: an entry
-#: with one is still an entry, or `smw symbol` answers for its neighbour.
-_RAM_ENTRY = re.compile(r"^\s*!([A-Za-z0-9_]+)\s*#?=\s*([^;\"]+?)\s*(?:;.*)?$")
+def _entry(raw: str) -> tuple[str, str] | None:
+    """The ``(name, expression)`` of a memory-map entry, or ``None`` for a line
+    that is not one -- :data:`~smw_tools.codegraph.DEFINE_DEF` with the
+    trailing comment gone and an access spelling's quoted text refused."""
+    m = DEFINE_DEF.match(strip_comment(raw))
+    if m is None or not m.group(2) or '"' in m.group(2):
+        return None
+    return m.group(1)[1:], m.group(2)
+
 
 #: ``if defined("Define_SMW_LowRAMLocation") == 0``: the map's own guard around
 #: every default a base is allowed to override. Forty of them, and they are why
@@ -269,10 +330,6 @@ def _evaluate(expr: str, sym: dict[str, int]) -> int | None:
         return None
 
 
-#: `incsrc "Memory/WRAM_DirectPage.asm"` in the RAM map.
-_INCSRC = re.compile(r'^\s*incsrc\s+"([^"]+)"')
-
-
 def ram_map_order(base: RomBase | None = None) -> dict[str, int]:
     """The RAM map's include order, as ``src/``-relative path -> position.
 
@@ -293,11 +350,9 @@ def ram_map_order(base: RomBase | None = None) -> dict[str, int]:
     # every platform, which is what makes these keys comparable with the
     # ``src/``-relative paths the rest of this module hands out.
     names = [
-        f"{folder}{m.group(1)}"
-        for m in (
-            _INCSRC.match(ln) for ln in path.read_text(encoding="latin-1").split("\n")
-        )
-        if m
+        f"{folder}{one.path}"
+        for one in iter_includes(path.read_text(encoding="latin-1"))
+        if one.directive == "incsrc"
     ]
     return {name: i for i, name in enumerate(names)}
 
@@ -313,18 +368,18 @@ def _seed_defines(rom_base: RomBase, sym: dict[str, int]) -> None:
     if not path.is_file():
         return
     for raw in path.read_text(encoding="latin-1").split("\n"):
-        m = _RAM_ENTRY.match(raw)
-        if m is None:
+        if (entry := _entry(raw)) is None:
             continue
-        value = _evaluate(m.group(2).strip(), sym)
+        name, expr = entry
+        value = _evaluate(expr, sym)
         if value is not None:
-            sym.setdefault(m.group(1), value)
+            sym.setdefault(name, value)
 
 
-def _memory_label_locations(
+def memory_label_locations(
     base: RomBase | None = None,
 ) -> dict[str, tuple[str, int, str, int]]:
-    """Address, line and space for every RAM-map entry, **on ``base``**.
+    """Address, line and space for every memory-map entry, **on ``base``**.
 
     The map is `!Name #= $address` defines rather than `skip`-anchored labels, so
     addresses come from evaluating the right-hand side instead of from summing
@@ -346,6 +401,11 @@ def _memory_label_locations(
 
     An entry whose right-hand side names something no file read here defines is
     left out rather than given a number -- see :func:`_evaluate`.
+
+    The sound side's two maps come last (:data:`~smw_tools.codegraph.ARAM_MAP`,
+    :data:`~smw_tools.codegraph.SPC700_REGISTERS`), each read for the entries
+    of its own prefix: they are written against nothing above and nothing is
+    written against them.
 
     Defines are not labels, so they never reach asar's .sym output; this is the
     only source for them.
@@ -372,9 +432,11 @@ def _memory_label_locations(
         *included,
         *sorted(p for p in (root / "Memory").glob("*.asm") if p not in named),
     ]
-    sram = root / SRAM_MAP
-    if sram.is_file():
-        files.append(sram)
+    apart = {
+        root / ARAM_MAP: MEMORY_FILES_APART[ARAM_MAP],
+        rom_base.src_root / SPC700_REGISTERS: MEMORY_FILES_APART[SPC700_REGISTERS],
+    }
+    files += [f for f in (root / SRAM_MAP, *apart) if f.is_file()]
     for f in files:
         if not f.is_file():
             continue
@@ -382,6 +444,9 @@ def _memory_label_locations(
         # `incsrc "..."` spellings the sources carry, so a Windows separator here
         # would miss every one of them.
         rel = f.relative_to(rom_base.src_root).as_posix()
+        #: The prefix every entry of this file carries, without its `!` -- the
+        #: bare name is what the walk below matches.
+        prefix = apart.get(f, "!").removeprefix("!")
         #: Depth of the guarded block currently being overridden, and the name it
         #: guards. Counted rather than flagged so a conditional nested inside one
         #: cannot end it early.
@@ -410,10 +475,9 @@ def _memory_label_locations(
                 if opt_in.group(1) not in given and opt_in.group(1) not in sym:
                     depth, overridden = 1, ""
                 continue
-            m = _RAM_ENTRY.match(raw)
-            if not m:
+            if (entry := _entry(raw)) is None or not entry[0].startswith(prefix):
                 continue
-            name, expr = m.group(1), m.group(2).strip()
+            name, expr = entry
             if name == overridden:
                 # The default is where the entry is *written*, so the line is
                 # still recorded -- with the value that actually took, not the
@@ -442,6 +506,9 @@ def _memory_label_locations(
     return out
 
 
+#: The private spelling ``smw/tests/test_uberasm_dialect.py`` imports.
+
+
 def build_address_index(
     sym_path: Path | str, base: RomBase | None = None
 ) -> AddressIndex:
@@ -454,12 +521,12 @@ def build_address_index(
     rom_base = resolve_base(base)
     g = build_graph(rom_base)
     sym = load_symbols(sym_path)
-    mem_locs = _memory_label_locations(rom_base)
+    mem_locs = memory_label_locations(rom_base)
     # The same map on the base a byte is *named* after, so an entry this base
     # moved can say where it moved from. Skipped when the base did not move
     # anything, where it would be the same walk twice for no answer.
     moved = bool(rom_base.source_defines)
-    vanilla_locs = _memory_label_locations(resolve_base()) if moved else mem_locs
+    vanilla_locs = memory_label_locations(resolve_base()) if moved else mem_locs
 
     ix = AddressIndex()
 
@@ -480,7 +547,7 @@ def build_address_index(
                 ix.unresolved.append(name)
                 return
             raw = s.addr
-        addr = _stored_spelling(space, raw)
+        addr = stored_spelling(space, raw)
         ix.symbols.append(
             IndexedSymbol(
                 name=name,
@@ -555,7 +622,7 @@ def build_address_index(
 
 
 def lookup(ix: AddressIndex, space: str, addr: int) -> list[IndexedSymbol]:
-    a = _stored_spelling(space, addr)
+    a = stored_spelling(space, addr)
     return ix.by_space_addr.get((space, a), [])
 
 
@@ -572,7 +639,7 @@ def lookup_containing(ix: AddressIndex, space: str, addr: int) -> IndexedSymbol 
         ordered = sorted(
             (s for s in ix.symbols if s.space == space), key=lambda s: s.addr
         )
-    return containing(ordered, _stored_spelling(space, addr), lambda s: s.addr)
+    return containing(ordered, stored_spelling(space, addr), lambda s: s.addr)
 
 
 def parse_address(text: str) -> int | None:

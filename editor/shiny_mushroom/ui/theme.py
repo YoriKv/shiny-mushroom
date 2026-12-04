@@ -37,12 +37,18 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory
+from PySide6.QtWidgets import (
+    QApplication,
+    QProxyStyle,
+    QStyle,
+    QStyleFactory,
+    QWidget,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 # App-wide and remembered across launches: the theme is a property of the person
 # using the editor, not of what they have open.
@@ -173,6 +179,64 @@ def blended(over: QColor, under: QColor, amount: float) -> QColor:
             )
         )
     )
+
+
+#: The events a widget hears a theme switch through. All three, because which
+#: of them arrives is not something to depend on: a switch changes the style as
+#: well as the palette (see :func:`apply_theme`), and which roles a widget
+#: resolves for itself decides what Qt bothers to tell it.
+_THEME_CHANGED = (
+    QEvent.Type.ApplicationPaletteChange,
+    QEvent.Type.PaletteChange,
+    QEvent.Type.StyleChange,
+)
+
+
+class _ThemeFollower(QObject):
+    """Calls back when its widget hears the theme change -- see
+    :func:`follow_theme`."""
+
+    def __init__(
+        self, widget: QWidget, callback: Callable[[], object], scale: bool
+    ) -> None:
+        super().__init__(widget)
+        self._callback = callback
+        self._events = (
+            (*_THEME_CHANGED, QEvent.Type.DevicePixelRatioChange)
+            if scale
+            else _THEME_CHANGED
+        )
+        self._calling = False
+        widget.installEventFilter(self)
+
+    def eventFilter(  # noqa: N802 - Qt override
+        self, watched: QObject, event: QEvent
+    ) -> bool:
+        if event.type() in self._events and not self._calling:
+            self._calling = True
+            try:
+                self._callback()
+            finally:
+                self._calling = False
+        return False
+
+
+def follow_theme(
+    widget: QWidget, callback: Callable[[], object], *, scale: bool = False
+) -> None:
+    """Call ``callback`` whenever ``widget`` hears the theme change: the one
+    way a widget re-derives what Qt cannot recolour by itself -- a mark baked
+    into a pixmap, a palette role set by hand, a colour mixed at paint time.
+
+    ``scale`` adds a change of the screen's device pixel ratio, the other
+    thing baked into a pixmap, which Qt delivers as an event of its own.
+
+    Guarded against itself: setting a widget's palette sends it a
+    ``PaletteChange`` synchronously, which is one of the events this listens
+    for, so a callback that does would otherwise re-enter until the stack ran
+    out.
+    """
+    _ThemeFollower(widget, callback, scale)
 
 
 def palette_for(theme: Theme, style: QStyle | None = None) -> QPalette:

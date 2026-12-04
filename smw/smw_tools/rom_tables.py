@@ -42,11 +42,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .errors import SmwToolsError
+
 if TYPE_CHECKING:
     from .symbols import SymbolTable
 
 
-class RomTableError(Exception):
+class RomTableError(SmwToolsError):
     """A declared label that one build's symbol file does not know."""
 
 
@@ -617,6 +619,22 @@ VANILLA_TABLES: dict[str, RomTable] = _tables(
         "SMW_LoadLevelDataObject_LevLoadContinue",
         0x0586D2,
         {"E1": 0x0586F7},
+    ),
+    # The loop's head, entered once per record before its first byte is read,
+    # and where `SMW_BeginLoadingLevelData` resumes once a layer's stream is
+    # done. Between them they bound a layer's records on a run with no access
+    # counters to read -- see `SmwLevelLoader._rebuild`.
+    (
+        "object_loop_head",
+        "SMW_LoadLevelDataObject_Main",
+        0x0585FF,
+        {"E1": 0x058624},
+    ),
+    (
+        "object_layer_done",
+        "SMW_BeginLoadingLevelData_BlankLevelData",
+        0x0583D2,
+        {"E1": 0x0583F7},
     ),
     # -- patch sites, rather than tables --------------------------------------
     #

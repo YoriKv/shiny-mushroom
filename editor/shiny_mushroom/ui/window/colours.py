@@ -17,23 +17,33 @@ level load. Which entries those are is the loader modelled and then
 is shown as not editable here rather than edited into the wrong place.
 
 Where each colour on screen came from -- the reading the paragraph above calls
-checking the model against the capture -- is answered in
-:mod:`shiny_mushroom.ui.main_window` itself, beside the capture it is made
-from. What is here is the document, the edits, and what the picture and the
-panel do about one.
+checking the model against the capture -- is answered here too, over the
+capture the window keeps beside the snapshot, and so is what a run is handed
+to boot wearing the document's colours. What is here is the document, the
+edits, what the picture and the panel do about one, and the provenance both
+rest on.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog
 
-from shiny_mushroom import cart_patches, level_palettes, palette_map, palettes
+from shiny_mushroom import (
+    cart_patches,
+    level_graphics,
+    level_palettes,
+    palette_map,
+    palettes,
+)
 from shiny_mushroom import features as switches
 from shiny_mushroom.build import features_wanted
-from shiny_mushroom.edit import History
+from shiny_mushroom.header import field_value
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.history import History, walked
 from shiny_mushroom.level_palettes import LevelPalettes, PaletteDocument
 from shiny_mushroom.mwl import Container, MwlError
 from shiny_mushroom.palettes import Palette, PaletteError
@@ -41,6 +51,7 @@ from shiny_mushroom.project import ProjectError
 from shiny_mushroom.ui.palette_dock import LEVEL_TITLE, MAP_TITLE
 from shiny_mushroom.ui.palette_grid import Swatch
 from shiny_mushroom.ui.window.modes import EditorMode
+from shiny_mushroom.ui.window.parts import LEVEL_PALETTE
 from smw_tools.features import LEVEL_CUSTOM_PALETTES, FeatureError
 from smw_tools.rom_sizes import ROM_SIZES
 
@@ -51,6 +62,20 @@ __all__ = ["NOT_FROM_THE_FILE", "Colours"]
 # code; a colour an animation rewrites every frame; and every colour of a
 # screen whose palette load this editor does not model.
 NOT_FROM_THE_FILE = "not from the palette file"
+
+#: What a picked colour is called on the palettes' undo stack -- a pick from
+#: the panel and a recolour saved from the pixel editor alike.
+COLOUR_LABEL = "Set Palette Colour"
+
+
+def _palette_sets(header: bytes) -> tuple[int, int, int]:
+    """A header's three palette settings, in the order
+    :func:`~shiny_mushroom.palette_map.level_runs` takes them."""
+    return (
+        field_value(header, "background_palette"),
+        field_value(header, "foreground_palette"),
+        field_value(header, "sprite_palette"),
+    )
 
 
 class Colours:
@@ -66,7 +91,7 @@ class Colours:
     def _palette_unsaved(self) -> bool:
         """Whether the colours differ from what the project has written."""
         return self._project is not None and (
-            self._palette_document != self._palette_history.base
+            self._palette_document != self._palette_history.baseline
         )
 
     def _editing_palettes(self) -> bool:
@@ -110,17 +135,17 @@ class Colours:
         saved file is read as the changes to it. A project without one opens as
         no changes, which is the same document.
         """
-        self._palette_base = None
+        self._palette_baseline = None
         held = PaletteDocument()
         if self._project is not None:
             try:
-                self._palette_base = self._project.stock_palette()
+                self._palette_baseline = self._project.stock_palette()
                 held = PaletteDocument(
-                    Palette.between(self._palette_base, self._project.palette()),
+                    Palette.between(self._palette_baseline, self._project.palette()),
                     LevelPalettes.of(self._project.level_palettes()),
                 )
             except (ProjectError, PaletteError, OSError) as error:
-                self._palette_base = None
+                self._palette_baseline = None
                 self._status_message(f"The palettes could not be read: {error}", 8000)
         self._palette = held.shared
         self._level_palettes = held.levels
@@ -155,10 +180,12 @@ class Colours:
         left off.
         """
         blob = self._rom_palette if under is None else under
-        if self._palette_base is None or blob is None:
+        if self._palette_baseline is None or blob is None:
             return {}
         try:
-            return palettes.differences(blob, self._palette.image(self._palette_base))
+            return palettes.differences(
+                blob, self._palette.image(self._palette_baseline)
+            )
         except PaletteError:
             return {}
 
@@ -245,12 +272,16 @@ class Colours:
         # palette is custom throughout, so every value there is simply stored.
         if (
             level_palettes.holder(offset) is None
-            and self._palette_base is not None
-            and value == palettes.color(self._palette_base, offset)
+            and self._palette_baseline is not None
+            and value == palettes.color(self._palette_baseline, offset)
         ):
-            self._commit_palette(held.with_shared(held.shared.without([offset])))
+            self._commit_palette(
+                held.with_shared(held.shared.without([offset])), label=COLOUR_LABEL
+            )
         else:
-            self._commit_palette(self._with_color(held, offset, value))
+            self._commit_palette(
+                self._with_color(held, offset, value), label=COLOUR_LABEL
+            )
 
     def _cancel_color(self, offset: int) -> None:
         """The picker was cancelled: put the colour back, recording nothing."""
@@ -267,10 +298,12 @@ class Colours:
         held = self._palette_history.level
         owner = level_palettes.holder(offset)
         if owner is None:
-            self._commit_palette(held.with_shared(held.shared.without([offset])))
+            self._commit_palette(
+                held.with_shared(held.shared.without([offset])), label="Reset Colour"
+            )
             return
         level, byte = owner
-        saved = self._palette_history.base.levels.get(level)
+        saved = self._palette_history.baseline.levels.get(level)
         if saved is None or held.levels.get(level) is None:
             self._status_message(
                 "This level's palette has not been saved yet, so there is no "
@@ -279,7 +312,8 @@ class Colours:
             )
             return
         self._commit_palette(
-            self._with_color(held, offset, palettes.unpack(saved, byte, 0))
+            self._with_color(held, offset, palettes.unpack(saved, byte, 0)),
+            label="Reset Colour",
         )
 
     def _reset_colors(self) -> None:
@@ -291,23 +325,29 @@ class Colours:
         the button never named.
         """
         held = self._palette_history.level
-        self._commit_palette(held.with_shared(held.shared.cleared()))
+        self._commit_palette(
+            held.with_shared(held.shared.cleared()), label="Reset All Colours"
+        )
 
     def _walk_palette(self, back: bool) -> None:
-        """One step along the palette's own undo stack."""
-        if not (self._palette_history.undo() if back else self._palette_history.redo()):
+        """One step along the palette's own undo stack, said out loud."""
+        history = self._palette_history
+        label = history.undo_label if back else history.redo_label
+        if not (history.undo() if back else history.redo()):
             return
-        self._show_palette_document(self._palette_history.level)
+        self._show_palette_document(history.level)
+        self.statusBar().showMessage(walked(back, label), 2000)
 
-    def _commit_palette(self, held: PaletteDocument) -> None:
-        """Make ``held`` the document, as one undo step, and show it.
+    def _commit_palette(self, held: PaletteDocument, *, label: str) -> None:
+        """Make ``held`` the document, as one undo step called ``label``, and
+        show it.
 
         A palette operation with nothing to do hands back the document it was
         given, and `History.commit` recognises that by identity -- so a drag
         that wandered and came back records no step, and the redraw below is
         the only thing that happens.
         """
-        self._palette_history.commit(held)
+        self._palette_history.commit(held, label=label)
         self._show_palette_document(held)
 
     def _show_palette_document(self, held: PaletteDocument) -> None:
@@ -316,7 +356,41 @@ class Colours:
         self._level_palettes = held.levels
         self._palette_changed()
 
-    def _want_feature(self, feature_id: str) -> bool:
+    def _want_features(self, feature_ids: Sequence[str]) -> bool:
+        """:meth:`_want_feature` for every one of ``feature_ids``, asked as
+        one question before any is switched: a flow that needs several does
+        not switch on the first and then stop on a no to the second. Each
+        feature's :attr:`~smw_tools.features.Feature.requires` are asked
+        about with it."""
+        project = self._project
+        if project is None:
+            return False
+        wanted = set(features_wanted(project))
+        pending: list[str] = []
+
+        def gather(feature_id: str) -> None:
+            for need in switches.feature(feature_id).requires:
+                gather(need)
+            if feature_id not in wanted and feature_id not in pending:
+                pending.append(feature_id)
+
+        for one in feature_ids:
+            gather(one)
+        if not pending:
+            return True
+        if len(pending) == 1:
+            return self._want_feature(pending[0])
+        names = [switches.feature(one).name for one in pending]
+        if not self._confirm(
+            f"This needs the {', '.join(names[:-1])} and {names[-1]} features. "
+            "Turn them on?",
+            " ".join(f"{switches.feature(one).summary}." for one in pending)
+            + " Turning them on rebuilds the cartridge.",
+        ):
+            return False
+        return all(self._want_feature(one, asked=True) for one in pending)
+
+    def _want_feature(self, feature_id: str, asked: bool = False) -> bool:
         """Offer the feature the flow at hand is about to rely on, and say
         whether the way is clear.
 
@@ -335,7 +409,9 @@ class Colours:
         Unsaved work the person keeps, or a failed build, leaves the build
         owed like any other, said so on the status line. The reopen drops the
         canvas level until the reload lands, so a caller that still needs the
-        outgoing scene reads it before asking.
+        outgoing scene reads it before asking. A feature
+        :attr:`~smw_tools.features.Feature.requires` others offers those
+        first, the same way.
         """
         project = self._project
         if project is None:
@@ -343,6 +419,16 @@ class Colours:
         if feature_id in features_wanted(project):
             return True
         found = switches.feature(feature_id)
+        # A feature built on another is offered after it, each with its own
+        # question: the per-level graphics need the managed graphics on.
+        for need in found.requires:
+            if not self._want_feature(need, asked=asked):
+                return False
+            project = self._project
+            if project is None:
+                return False
+            if feature_id in features_wanted(project):
+                return True
         label = found.name
         grows = (
             f" The cartridge grows to {found.needs.label}."
@@ -350,7 +436,7 @@ class Colours:
             and ROM_SIZES[project.rom_size_id].size < found.needs.size
             else ""
         )
-        if not self._confirm(
+        if not asked and not self._confirm(
             f"This needs the {label} feature. Turn it on?",
             f"{found.summary}. Turning it on rebuilds the cartridge.{grows}",
         ):
@@ -408,7 +494,10 @@ class Colours:
         held = self._palette_history.level
         if not on:
             self._palette_active = True
-            self._commit_palette(held.with_levels(held.levels.without(level)))
+            self._commit_palette(
+                held.with_levels(held.levels.without(level)),
+                label="Remove Level Palette",
+            )
             return
         if held.levels.get(level) is not None:
             self._show_palette()
@@ -420,13 +509,13 @@ class Colours:
         blob = level_palettes.from_scene(
             self._snapshot.cgram, self._snapshot.back_area_color
         )
-        if not self._dress_level(level, blob):
+        if not self._dress_level(level, blob, label="Add Level Palette"):
             self._show_palette()
 
-    def _dress_level(self, level: int, blob: bytes) -> bool:
-        """Give ``level`` the palette ``blob``, as one undo step on the
-        panel's stack -- the tick's own act, and an import's -- and say
-        whether it happened.
+    def _dress_level(self, level: int, blob: bytes, *, label: str) -> bool:
+        """Give ``level`` the palette ``blob``, as one undo step called
+        ``label`` on the panel's stack -- the tick's own act, and an
+        import's -- and say whether it happened.
 
         Refused where the level bank has no slot left, and offered the
         feature first where the project has not got it: a yes rebuilds and
@@ -446,14 +535,17 @@ class Colours:
                     f"All {capacity} custom level palette slots in the level "
                     f"bank are worn.",
                     detail="Untick a level that no longer needs its own colours, "
-                    "or take level data back out of the bank.",
+                    "or take code, per-level tables or level data back out of "
+                    "the bank.",
                 )
                 return False
         if not self._want_feature(LEVEL_CUSTOM_PALETTES.id):
             return False
         self._palette_active = True
         held = self._palette_history.level
-        self._commit_palette(held.with_levels(held.levels.with_palette(level, blob)))
+        self._commit_palette(
+            held.with_levels(held.levels.with_palette(level, blob)), label=label
+        )
         return True
 
     def _import_level_palette(self) -> None:
@@ -491,7 +583,7 @@ class Colours:
         except (OSError, MwlError, PaletteError) as error:
             self._alert(f"{path.name} could not be read.", detail=str(error))
             return
-        if self._dress_level(level, blob):
+        if self._dress_level(level, blob, label="Import Level Palette"):
             self._status_message(
                 f"Level {hexnum(level, 3)} wears {path.name}; save the palettes "
                 f"to keep it.",
@@ -502,10 +594,10 @@ class Colours:
         """Write the game's colours into the project, reporting success."""
         if not self._have_somewhere_to_save():
             return False
-        if self._palette_base is None:
+        if self._palette_baseline is None:
             return False
         try:
-            self._project.save_palette(self._palette.image(self._palette_base))
+            self._project.save_palette(self._palette.image(self._palette_baseline))
             # The fragments the build assembles ride the same save -- see
             # Project.save_level_palettes.
             self._project.save_level_palettes(self._level_palettes.as_mapping)
@@ -542,7 +634,7 @@ class Colours:
         moves, the held document goes back to the history's base, and the
         history goes with it -- what was discarded is not waiting on Ctrl+Z.
         """
-        held = self._palette_history.base
+        held = self._palette_history.baseline
         self._palette_history = History(held)
         self._show_palette_document(held)
         # `_palette_changed` syncs the Edit rows; Save and Revert are named
@@ -642,7 +734,7 @@ class Colours:
         colours: the map itself, or one of its stamp sheets in the Map16
         environment."""
         return self._mode is EditorMode.WORLD or (
-            self._mode is EditorMode.MAP16 and self._map16.on_stamps
+            self._mode is EditorMode.MAP16 and self._map16.on_stamp_sheet
         )
 
     def _canvas_cgram(self) -> bytes | None:
@@ -667,10 +759,10 @@ class Colours:
         there is no document to image. What every other view of the colours
         reads, so a window that reads the saved file instead would be the
         one place an unsaved edit does not show."""
-        if self._palette_base is None:
+        if self._palette_baseline is None:
             return None
         try:
-            return self._palette.image(self._palette_base)
+            return self._palette.image(self._palette_baseline)
         except PaletteError:
             return None
 
@@ -731,10 +823,10 @@ class Colours:
     def _set_swatches(self):  # noqa: ANN202 - titled strips of swatches
         """The palette file's named runs, as the catalog names them."""
         regions = palettes.catalog()
-        if not regions or self._palette_base is None:
+        if not regions or self._palette_baseline is None:
             return []
         try:
-            blob = self._palette.image(self._palette_base)
+            blob = self._palette.image(self._palette_baseline)
         except PaletteError:
             return []
         return [
@@ -782,10 +874,10 @@ class Colours:
         **document** has them, so a colour changed and not yet saved shows here
         too.
         """
-        if self._palette_base is None:
+        if self._palette_baseline is None:
             return ()
         try:
-            blob = self._palette.image(self._palette_base)
+            blob = self._palette.image(self._palette_baseline)
             if key == "back_area_color":
                 start, count = palette_map.back_area_offset(setting), 1
             else:
@@ -800,3 +892,299 @@ class Colours:
         self.palette_dock.setVisible(True)
         self.palette_dock.raise_()
         self.palette_dock.show_offset(offset)
+
+    # -- where each colour on screen came from --------------------------------
+
+    def _palette_under(self, patches: dict[int, bytes]) -> bytes | None:
+        """The palette file a load carrying ``patches`` boots wearing.
+
+        **Read off the patches themselves**, not off which call site built
+        them. A canvas refresh reloads through :meth:`test_patches`, which
+        carries :meth:`_palette_patch` so a test run boots the right colours --
+        and the capture that comes back is then wearing them too. A capture
+        checked against the cartridge's own file instead fails every offset
+        that was edited, dropping them to ``UNMAPPED`` and leaving the colour
+        just changed hatched and unpickable.
+
+        The cartridge's own colours when a load carries no palette, which is
+        every load but a refresh -- and the world map, which takes no patches
+        at all. Per table, because the patches are: a run that recoloured a
+        boss fade and nothing else carries that table, and the other two are
+        the cartridge's.
+
+        Over the document the image was **read** as, not over a fresh read of
+        it: a refresh keeps the capture the level already had, so what that
+        capture was taken under has to be the same buffer it was measured
+        against.
+        """
+        if self._rom_palette is None:
+            return None
+        return cart_patches.palette_over(self._rom_palette, patches, self._addresses)
+
+    def _read_provenance(self, snapshot) -> None:  # noqa: ANN001 - a snapshot
+        """Work out where this level's colours came from, and keep the capture.
+
+        Kept beside the snapshot because the snapshot's own CGRAM stops being
+        the capture the moment a colour is edited.
+        """
+        self._captured_cgram = snapshot.cgram
+        self._captured_backdrop = snapshot.back_area_color
+        self._captured_level = snapshot.level
+        self._captured_header = snapshot.header
+        self._captured_vram = snapshot.vram
+        self._captured_compact = snapshot.compact
+        self._captured_layer3_setting = snapshot.layer3_setting
+        # What the load actually put in VRAM: the document's row is what
+        # `level_document_patch` wrote into the image it booted. Where it could
+        # not -- no rows in the cartridge -- this claims files the capture does
+        # not hold, and the tile-by-tile compare in `vram_with_graphics` then
+        # matches nothing and writes nothing, which is the same "shows after a
+        # build" answer the row's own arm gives.
+        self._captured_graphics = self._effective_graphics(
+            snapshot.header, self._doc.graphics if self._doc is not None else b""
+        )
+        self._captured_layer3 = level_graphics.layer3_words(
+            self._doc.graphics if self._doc is not None else b""
+        )
+        # And which animated tiles it was loaded under, so the next sync
+        # measures a move from here rather than from the level before it --
+        # see `_weigh_the_animated_tiles`.
+        self._synced_animated = level_graphics.animated_file(
+            self._doc.graphics if self._doc is not None else b""
+        )
+        self._capture_slot_files()
+        # The capture is here, so what it was made under is now settled: what a
+        # recolour still has to write onto it is measured against that.
+        self._remeasure_palette()
+        self._compute_provenance()
+
+    def _compute_provenance(self) -> None:
+        """Where each colour on screen came from, under the document as it
+        stands.
+
+        Derived from the kept capture rather than taken once beside it,
+        because the answer moves without the canvas moving: ticking a level
+        into a palette of its own turns the whole scene into that blob's
+        bytes, and unticking hands it back to the loader model. So
+        :meth:`_palette_changed` recomputes it on every document step.
+        """
+        self._provenance = None
+        self._backdrop_offset = None
+        if self._captured_cgram is None or self._captured_header is None:
+            return
+        level = self._captured_level
+        if level is not None and self._level_palettes.get(level) is not None:
+            # The level wears its own palette: colour n of the screen is word
+            # n of the blob, no model and nothing to confirm. The player's
+            # colours stay the shared file's -- the game re-uploads them every
+            # frame over whatever the blob put there -- so their swatches keep
+            # pointing at the file, exactly as they do under the loader model.
+            found = level_palettes.provenance(level)
+            blob = self._capture_palette
+            if blob is not None:
+                run = palette_map.player_run(blob, self._captured_cgram)
+                if run is not None:
+                    for index, offset in enumerate(
+                        palette_map.provenance(blob, self._captured_cgram, (run,))
+                    ):
+                        if offset != palette_map.UNMAPPED:
+                            found[index] = offset
+            self._provenance = found
+            self._backdrop_offset = level_palettes.backdrop_offset(level)
+            return
+        blob = self._capture_palette
+        if blob is None:
+            return
+        try:
+            self._provenance = palette_map.level_provenance(
+                blob,
+                self._captured_cgram,
+                background=field_value(self._captured_header, "background_palette"),
+                foreground=field_value(self._captured_header, "foreground_palette"),
+                sprite=field_value(self._captured_header, "sprite_palette"),
+            )
+            offset = palette_map.back_area_offset(
+                field_value(self._captured_header, "back_area_color")
+            )
+        except PaletteError:
+            return
+        # The backdrop is the PPU's fixed colour rather than a CGRAM entry, so
+        # it is verified on its own: the sky set has to hold the colour the
+        # capture is showing before an edit to it is offered.
+        if palettes.color(blob, offset) == self._captured_backdrop:
+            self._backdrop_offset = offset
+
+    def _recoloured(self, snapshot):  # noqa: ANN001, ANN202 - a snapshot
+        """``snapshot`` as the palette document has it, under the header in
+        force.
+
+        Handed back unchanged when no edit reaches it, so a caller can tell a
+        recolour from a redraw with nothing to do.
+        """
+        if self._captured_cgram is None or self._provenance is None:
+            return snapshot
+        cgram = palette_map.recolored(
+            self._captured_cgram, self._provenance, self._palette_over_capture
+        )
+        backdrop = self._captured_backdrop
+        if self._backdrop_offset is not None:
+            backdrop = self._palette_over_capture.get(self._backdrop_offset, backdrop)
+        cgram, backdrop = self._under_previewed_header(cgram, backdrop)
+        if cgram is snapshot.cgram and backdrop == snapshot.back_area_color:
+            return snapshot
+        return replace(snapshot, cgram=cgram, back_area_color=backdrop)
+
+    def _under_previewed_header(
+        self, cgram: bytes, backdrop: int | None
+    ) -> tuple[bytes, int | None]:
+        """``cgram`` and the backdrop with the previewed header's palette
+        settings in place of the captured header's.
+
+        Both handed straight back while nothing is being previewed, which is
+        every call but the ones a header dialog makes -- so the load path and
+        every colour edit go through this untouched.
+        """
+        header = self._previewed_header
+        blob = self._capture_palette
+        if header is None or self._captured_header is None or blob is None:
+            return cgram, backdrop
+        if self._provenance is None:
+            return cgram, backdrop
+        try:
+            moved = palette_map.with_header_sets(
+                cgram,
+                blob,
+                self._provenance,
+                held=_palette_sets(self._captured_header),
+                wanted=_palette_sets(header),
+                edits=self._palette_over_capture,
+            )
+            if self._backdrop_offset is not None:
+                offset = palette_map.back_area_offset(
+                    field_value(header, "back_area_color")
+                )
+                backdrop = self._palette_over_capture.get(
+                    offset, palettes.color(blob, offset)
+                )
+        except PaletteError:
+            return cgram, backdrop
+        return moved, backdrop
+
+    def _recoloured_world(self, snapshot):  # noqa: ANN001, ANN202 - a snapshot
+        """The world map's capture as the palette document has it.
+
+        One CGRAM per submap, each with a palette of its own, so each is
+        accounted for separately -- and each is checked against the file the
+        same way a level's is.
+        """
+        cgrams = list(snapshot.submap_cgram or (snapshot.cgram,))
+        self._world_captured = tuple(cgrams)
+        self._world_provenance = []
+        blob = self._rom_palette
+        if blob is not None:
+            for submap, cgram in enumerate(cgrams):
+                try:
+                    self._world_provenance.append(
+                        palette_map.overworld_provenance(blob, cgram, submap)
+                    )
+                except PaletteError:
+                    self._world_provenance.append(None)
+        return self._recoloured_submaps(snapshot)
+
+    def _recoloured_submaps(self, snapshot):  # noqa: ANN001, ANN202 - a snapshot
+        """``snapshot`` as the palette document has it, one CGRAM per submap.
+
+        Handed back unchanged when it already wears these colours, exactly as
+        :meth:`_recoloured` is -- and, like it, measured against **what the
+        snapshot holds** rather than against the captures the colours are built
+        from. Comparing against the captures answered the wrong question: with
+        the document edited back to stock every recolour is the capture itself,
+        so the comparison held, this returned the snapshot it was given -- which
+        was still the *recoloured* one -- and `OverworldMode.recolour` then
+        dropped it for being the snapshot it already had. Undo and "Put All
+        Back" left the map wearing colours the document no longer carried.
+        """
+        # One provenance per capture, which `_recoloured_world` builds together.
+        # A pair that does not line up would recolour some submaps and drop the
+        # rest, which is worse than leaving the map as it is.
+        if len(self._world_captured) != len(self._world_provenance):
+            return snapshot
+        found = [
+            palette_map.recolored(cgram, prov, self._palette_over_rom)
+            if prov is not None
+            else cgram
+            for cgram, prov in zip(
+                self._world_captured, self._world_provenance, strict=True
+            )
+        ]
+        if not found:
+            return snapshot
+        held = list(snapshot.submap_cgram or (snapshot.cgram,))
+        if found == held:
+            return snapshot
+        return replace(
+            snapshot,
+            cgram=found[0],
+            submap_cgram=tuple(found) if snapshot.submap_cgram else (),
+        )
+
+    # -- what a run boots wearing --------------------------------------------
+
+    def _palette_patch(self) -> dict[int, bytes]:
+        """The game's colours as the editor holds them, over the image's own."""
+        if self._palette_baseline is None:
+            return {}
+        try:
+            blob = self._palette.image(self._palette_baseline)
+        except PaletteError:
+            return {}
+        return cart_patches.palette_patch(blob, self._rom, self._addresses)
+
+    def _level_palette_patch(self) -> dict[int, bytes]:
+        """The canvas level's own palette, over the blob a build placed.
+
+        The blob lives in the bank the level-custom-palettes feature reserves
+        (``Config/LevelCustomPalettes.asm``), placed wherever the blobs before
+        it ended, so unlike the shared tables there is only somewhere to patch
+        **after a build has placed it**: the label is read out of the project
+        build's own symbol file. A
+        palette the image has no room for yet is reported like every other
+        part a gather skips -- the run opens wearing the cartridge's colours
+        for this level, and the title says a build is owed.
+
+        The other direction too: a level unticked since the last build still
+        has its pointer row set in the image, so the row is patched back to
+        zero -- three bytes -- rather than letting the run dress the level in
+        a palette the document no longer holds.
+        """
+        if self._snapshot is None or self._rom is None or not self._addressable:
+            return {}
+        level = self._snapshot.level
+        blob = self._level_palettes.get(level)
+        symbols = self._build_symbols()
+        found = (
+            symbols.by_name.get(level_palettes.data_label(level))
+            if symbols is not None
+            else None
+        )
+        if blob is None:
+            self._note_skipped(LEVEL_PALETTE, [])
+            if found is None or symbols is None:
+                return {}
+            pointers = symbols.by_name.get(level_palettes.POINTERS_LABEL)
+            if pointers is None:
+                return {}
+            at = self._addresses.offset(pointers.addr) + level * 3
+            if at + 3 > len(self._rom):
+                return {}
+            row = self._rom[at : at + 3]
+            return {at: b"\x00\x00\x00"} if row != b"\x00\x00\x00" else {}
+        if found is None:
+            self._note_skipped(LEVEL_PALETTE, [LEVEL_PALETTE])
+            return {}
+        at = self._addresses.offset(found.addr)
+        if at + len(blob) > len(self._rom):
+            self._note_skipped(LEVEL_PALETTE, [LEVEL_PALETTE])
+            return {}
+        self._note_skipped(LEVEL_PALETTE, [])
+        return {at: blob} if self._rom[at : at + len(blob)] != blob else {}

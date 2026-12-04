@@ -97,7 +97,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .compression import Family, family_for
+from .compression import Family, emit_header, emit_payload, family_for
 
 #: Lengths each command may cover. Not uniform, and confirmed against the data.
 MAX_SHORT = 32
@@ -333,21 +333,10 @@ def _encode(data: bytes, family: Family, rules: Rules) -> bytes:
     big = family.big_endian_offsets
     out = bytearray()
     for op, length, pos, off in cmds:
-        if length <= MAX_SHORT:
-            out.append(op | (length - 1))
-        else:
-            encoded = length - 1
-            out.append(0xE0 | ((op >> 3) & 0x1C) | (encoded >> 8))
-            out.append(encoded & 0xFF)
+        emit_header(out, op, length)
         if op == _OP_LITERAL:
             out += data[pos : pos + length]
-        elif op in (_OP_FILL, _OP_INC):
-            out.append(data[pos])
-        elif op == _OP_WORD:
-            out += data[pos : pos + 2]
         else:
-            out += bytes(
-                ((off >> 8) & 0xFF, off & 0xFF) if big else (off & 0xFF, off >> 8)
-            )
+            emit_payload(out, data, op, pos, off, big)
     out.append(0xFF)
     return bytes(out)

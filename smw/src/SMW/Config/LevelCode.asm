@@ -163,9 +163,9 @@ macro SMW_LevelCode_CallInBank(target, landing)
 endmacro
 
 ;#############################################################################################################
-;# Where it goes: the four tables behind the level graphics' block, then the
-;# entry stubs, in the level bank's packed head (Config/LevelBank.asm),
-;# between the level graphics and the custom level palettes -- because the
+;# Where it goes: the four tables at the level bank's packed head, then the
+;# entry stubs (Config/LevelBank.asm), ahead of the Lunar Magic tables, the
+;# extended header, the dimensions and the custom level palettes -- because the
 ;# palettes' blobs are the packed head's growing end and nothing may
 ;# declare an address behind them. The levels' own code goes behind the
 ;# blobs, from a second placement.
@@ -199,16 +199,15 @@ if !Define_SMW_LevelCode == !TRUE
 ; fragment is empty because the shipped rows are all zero.
 SMW_LevelCode_Data:
 	incsrc "code/levels/level-code-data.asm"
-	assert (pc()>>$10) == !Define_SMW_LevelBank, "A level's code file left the level bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/levels/."
-	assert pc() <= !Loc_SMW_LevelBank_RunEnd, "The levels' code has outgrown the level bank: less fits in it than the editor was told. Check code/levels/."
+	%SMW_AssertCodeInBank(!Define_SMW_LevelBank, !Loc_SMW_LevelBank_RunEnd, level, "A level's code file", "The levels' code", code/levels/)
 endif
 endmacro
 
-; Place the tables and the stubs. Called from %SMW_PlaceLevelBank behind
-; the level graphics.
+; Place the tables and the stubs. Called from %SMW_PlaceLevelBank, first
+; of the packed head's occupants.
 macro SMW_PlaceLevelCode()
 if !Define_SMW_LevelCode == !TRUE
-	assert pc() == !Loc_SMW_LevelBank_Code, "The per-level code must follow the level graphics, or lead the packed head: its rows have to sit at one address per cartridge."
+	assert pc() == !Loc_SMW_LevelBank_Code, "The per-level code must lead the level bank's packed head: its rows have to sit at one address per cartridge."
 
 ; One row per level number per entry point: the routine where the fragment
 ; named one, zero where it did not -- no level runs anything until a

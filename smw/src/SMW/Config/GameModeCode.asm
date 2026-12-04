@@ -183,7 +183,6 @@ SMW_GameModeCode_After:
 ; the routine every mode runs if there is one.
 SMW_GameModeCode_Data:
 	incsrc "code/gamemode/gamemode-code-data.asm"
-	assert (pc()>>$10) == !Define_SMW_LevelBank, "A game mode's code file left the level bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/gamemode/."
-	assert pc() <= !Loc_SMW_LevelBank_RunEnd, "The game modes' code has outgrown the level bank: less fits in it than the editor was told. Check code/gamemode/."
+	%SMW_AssertCodeInBank(!Define_SMW_LevelBank, !Loc_SMW_LevelBank_RunEnd, level, "A game mode's code file", "The game modes' code", code/gamemode/)
 endif
 endmacro

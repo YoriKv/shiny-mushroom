@@ -59,7 +59,7 @@ MUSIC_SOURCES = {
 }
 
 #: The define prefix a level music setting's token wears.
-LEVEL_MUSIC_PREFIX = "Define_SMW_LevelMusic_"
+LEVEL_MUSIC_PREFIX = audio.MUSIC_DEFINES[audio.LEVEL_MUSIC_BLOB]
 
 #: A song's label where the source defines it: at column zero, before its list
 #: of phrase pointers.
@@ -132,10 +132,6 @@ class MusicPointerTable(TokenTable):
     def song(self, value: int) -> str:
         """The song label ``value`` resolves to."""
         return self.token(value - 1)
-
-    def values_playing(self, label: str) -> tuple[int, ...]:
-        """Every music value that resolves to ``label``, ascending."""
-        return tuple(row + 1 for row in self.rows_naming(label))
 
     def with_song(self, value: int, label: str) -> MusicPointerTable:
         """This table with ``value`` resolving to ``label``."""

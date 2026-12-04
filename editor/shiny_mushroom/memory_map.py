@@ -57,15 +57,17 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from shiny_mushroom.build import built_symbols
+from shiny_mushroom.build_output import built_symbols
 from shiny_mushroom.level_palettes import DATA_LABEL_PREFIX, POINTERS_LABEL
 from shiny_mushroom.project import Project
 from smw_tools import asm_codec, asm_regions, asm_room, rom_map
 from smw_tools.bases import RomBase
-from smw_tools.features import LEVEL_GRAPHICS, LUNAR_MAGIC_LEVELS
+from smw_tools.features import LEVEL_DIMENSIONS, LEVEL_GRAPHICS, LUNAR_MAGIC_LEVELS
 from smw_tools.graphics_memory import RUN0, STOCK_FILES
+from smw_tools.level_dimensions import STUBS_LABEL as LEVEL_DIMENSIONS_STUBS_LABEL
 from smw_tools.levels import (
     LEVEL_BANK_CODE_LABELS,
+    LEVEL_BANK_INDEX,
     MANAGED_RUNS,
     LevelRegion,
     level_regions,
@@ -264,14 +266,15 @@ ROLLCALL_REGION = "ROUTINE_SMW_GetLayer1And2PointersForEnemyRollcall"
 def level_budgets(project: Project) -> LevelBudgets:
     """Where ``project``'s level data lives, and how full each run of it is
     -- the runs the ROM map places, less :data:`ROLLCALL_REGION`, and the
-    packer's run in the level bank where the level memory is expanded."""
+    packer's runs in the level bank and the level streams' banks where the
+    level memory is expanded."""
     packed = _packed_runs(project)
     runs = [
         one
         for one in _placed(project, packed)
         if one.kind == LEVEL_DATA and one.name != ROLLCALL_REGION
     ]
-    runs.extend(_level_bank_run(project, packed))
+    runs.extend(_expansion_level_runs(packed))
     return LevelBudgets(runs=tuple(runs), packed=project.level_memory_managed)
 
 
@@ -286,7 +289,7 @@ def memory_map(project: Project, symbols: SymbolTable | None = None) -> MemoryMa
     ordinary state rather than a fault.
     """
     if symbols is None:
-        symbols = _symbols(project)
+        symbols = built_symbols(project)
 
     packed = _packed_runs(project)
     graphics = _graphics_runs(project)
@@ -315,10 +318,11 @@ def memory_map(project: Project, symbols: SymbolTable | None = None) -> MemoryMa
         # feature's tables at declared addresses, and the run its code packs
         # into, both read off the build that placed them.
         over += _sprite_bank(symbols)
-    # The packer's run in the level bank lands inside that bank's reservation
-    # the way the tables do, and is drawn with or without a build: it is
-    # priced by the packer, not read off a symbol file.
-    over += _level_bank_run(project, packed)
+    # The packer's runs in the level bank and the level streams' banks land
+    # inside those banks' reservations the way the tables do, and are drawn
+    # with or without a build: they are priced by the packer, not read off a
+    # symbol file.
+    over += _expansion_level_runs(packed)
     # And the graphics banks' runs, each behind its head, for the same
     # reason and drawn the same way.
     over += _graphics_bank_runs(project, graphics)
@@ -332,19 +336,6 @@ def memory_map(project: Project, symbols: SymbolTable | None = None) -> MemoryMa
         size=project.rom_size.size,
         mapped=len(banks) * rom_map.BANK_SIZE,
     )
-
-
-def _symbols(project: Project) -> SymbolTable | None:
-    """The project's build's symbols, or ``None`` when it has not built one.
-
-    Read rather than required, and silent about a file that will not parse: a
-    memory map is a report, and the half of it that needs no symbols is worth
-    showing on its own. Through
-    :func:`~shiny_mushroom.build.built_symbols`, which is that reading and
-    remembers it -- ninety thousand lines, and every report that prices a
-    fragment asks for the same ones.
-    """
-    return built_symbols(project)
 
 
 def _placed(
@@ -447,15 +438,16 @@ def _packed_runs(project: Project) -> dict[int, Segment] | None:
     is where the packing left it, and what the banks could not hold at all
     is charged to the last run, which is where the next save is refused.
 
-    Three runs in the stock banks, and a fourth in the level bank --
-    :meth:`~shiny_mushroom.project.Project.level_runs` -- which the ROM map
-    places nothing at: :func:`_level_bank_run` is what draws that one, over
-    the reservation it sits in.
+    Three runs in the stock banks, a fourth in the level bank and one a
+    level streams' bank past it --
+    :attr:`~smw_tools.levels.Packing.runs` -- which the ROM map places
+    nothing at past the third: :func:`_expansion_level_runs` is what draws
+    those, over the reservations they sit in.
     """
     if not project.level_memory_managed:
         return None
     packing = project.level_packing()
-    runs = project.level_runs()
+    runs = packing.runs
     streams = [0] * len(runs)
     for placed in packing.placed:
         streams[next(i for i, run in enumerate(runs) if run.holds(placed.address))] += 1
@@ -464,39 +456,53 @@ def _packed_runs(project: Project) -> dict[int, Segment] | None:
         used = packing.used[index] if index < len(packing.used) else 0
         if index == len(runs) - 1:
             used += packing.over
-        where = "the level bank" if index >= len(MANAGED_RUNS) else "packed"
+        if index < LEVEL_BANK_INDEX:
+            where = "packed"
+        elif index == LEVEL_BANK_INDEX:
+            where = "the level bank"
+        else:
+            where = "a level streams' bank"
+        detail = (
+            f"{streams[index]} level stream{'s' if streams[index] != 1 else ''}, "
+            f"{where} end to end"
+        )
+        if index == len(runs) - 1 and packing.over:
+            detail += (
+                f"; {packing.over:,} bytes of level streams fit no bank the "
+                f"cartridge can reserve, and the build refuses them"
+            )
+        if snes_to_pc(run.start) >= project.rom_size.size:
+            detail += "; past this cartridge's end until the next build grows it"
         out[run.start] = Segment(
             kind=LEVEL_DATA,
             name=f"managed level run {index}",
             start=run.start,
             size=max(run.size, 0),
             used=used,
-            detail=(
-                f"{streams[index]} level stream{'s' if streams[index] != 1 else ''}, "
-                f"{where} end to end"
-            ),
+            detail=detail,
         )
     return out
 
 
-def _level_bank_run(
-    project: Project, packed: dict[int, Segment] | None
-) -> list[Segment]:
-    """The packer's run in the level bank, for a project whose level banks
-    are managed: the one run the ROM map does not place, so it is laid over
-    the bank's reservation here rather than found among the placements.
+def _expansion_level_runs(packed: dict[int, Segment] | None) -> list[Segment]:
+    """The packer's runs past the stock banks, for a project whose level
+    banks are managed: the level bank's, behind the palettes' blobs and up
+    to the bank's end label, and one a level streams' bank -- the runs the
+    ROM map does not place, so they are laid over the banks' reservations
+    here rather than found among the placements.
 
-    Behind the palettes' blobs and up to the bank's end label, sized by the
-    same arithmetic a save is refused by -- ``packed`` is
-    :func:`_packed_runs`' answer, priced once for every run. Nothing on a
-    project whose level banks are stock.
+    Sized by the same arithmetic a save is refused by -- ``packed`` is
+    :func:`_packed_runs`' answer, priced once for every run, in packing
+    order: the banks a stream landed in and no more. One past the image's
+    end -- a save the next build grows the cartridge for -- is still a run
+    of the Level Data window's foot; the memory map's banks stop at the
+    image and leave it out. Nothing on a project whose level banks are
+    stock.
     """
     if packed is None:
         return []
-    run = project.level_runs()[-1]
-    if run.size <= 0:
-        return []
-    return [packed[run.start]]
+    runs = list(packed.values())[LEVEL_BANK_INDEX:]
+    return [one for one in runs if one.size > 0]
 
 
 def _graphics_runs(project: Project) -> dict[int, Segment] | None:
@@ -777,7 +783,12 @@ def _reserved(symbols: SymbolTable) -> list[Segment]:
 RESERVATION_NAMES = {
     "SMW_ReservedBankStart": "reserved run",
     "SMW_LevelBankStart": "level bank reservation",
+    "SMW_SpriteBankStart": "sprite bank reservation",
     "SMW_GraphicsBankStart": "graphics bank reservation",
+    "SMW_MusicBankStart": "music bank reservation",
+    "SMW_CustomTilesBankStart": "custom tiles bank reservation",
+    "SMW_LevelAnimationsBankStart": "level animations bank reservation",
+    "SMW_LevelStreamsBankStart": "level streams bank reservation",
 }
 
 #: The level bank's fixed head, occupant by occupant, in the order the bank
@@ -810,14 +821,25 @@ LEVEL_BANK_HEAD: tuple[tuple[str, str, str], ...] = (
         "the four entry-point tables and the dispatch stubs behind them",
     ),
     (
-        LUNAR_MAGIC_LEVELS.tables["lunar_magic_entrance"].label,
+        LUNAR_MAGIC_LEVELS.tables["lunar_magic_scroll"].label,
         "Lunar Magic tables",
-        "the four per-level tables, each an editable region drawn over this",
+        "the three per-level tables and the arrival table, each an editable "
+        "region drawn over this",
     ),
     (
         LUNAR_MAGIC_STUBS_LABEL,
         "Lunar Magic stubs",
-        "the hooks' stubs behind the four Lunar Magic tables",
+        "the hooks' stubs behind the Lunar Magic tables",
+    ),
+    (
+        LEVEL_DIMENSIONS.tables["level_dimensions"].label,
+        "level dimensions table",
+        "the per-level height byte, an editable region drawn over this",
+    ),
+    (
+        LEVEL_DIMENSIONS_STUBS_LABEL,
+        "level dimensions stubs",
+        "the heights and the hooks' stubs behind the table",
     ),
     (
         POINTERS_LABEL,
@@ -838,7 +860,7 @@ LEVEL_BANK_HEAD: tuple[tuple[str, str, str], ...] = (
 )
 
 #: Where the head stops: the packer's run behind it, drawn by
-#: :func:`_level_bank_run`, opens at this label.
+#: :func:`_expansion_level_runs`, opens at this label.
 LEVEL_BANK_STREAMS = LEVEL_BANK_CODE_LABELS[1]
 
 

@@ -27,8 +27,8 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 
-from shiny_mushroom.level import BLOCK
-from shiny_mushroom.overworld import (
+from shiny_mushroom.level_geometry import BLOCK
+from shiny_mushroom.overworld_geometry import (
     DESTROYED_CASTLE_TILE,
     MAP_EXIT_TILES,
     UNUSED_PIPE_TILE,
@@ -38,7 +38,7 @@ from shiny_mushroom.overworld import (
     tile_function,
 )
 from shiny_mushroom.ui.canvas import SCREEN_NOTE_COLOR
-from shiny_mushroom.ui.overlays import SELECTION_LINE
+from shiny_mushroom.ui.marks import SELECTION_LINE
 
 # A path tile draws its own step vector as a segment -- a diagonal path as a
 # diagonal -- in a hue per function. The four have to be told apart at the
@@ -80,8 +80,8 @@ _PATH_HUES = {
 _BADGE = 5 / BLOCK
 
 #: How long the warp wedge's legs are, as a fraction of the tile's side. One
-#: number for both keys: the map hands it to the overlay
-#: (:attr:`~shiny_mushroom.ui.canvas.Overlay.wedge`) against a 16-pixel cell,
+#: number for both keys: the map hands it to the mark
+#: (:attr:`~shiny_mushroom.ui.canvas.Mark.wedge`) against a 16-pixel cell,
 #: the palette paints it into a thumbnail of whatever size the dock is showing,
 #: and the triangle comes out the same triangle at both scales. Larger than a
 #: badge because a triangle of a given side covers half of what a square does.

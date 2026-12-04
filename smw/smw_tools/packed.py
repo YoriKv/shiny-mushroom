@@ -57,8 +57,9 @@ OVERWORLD_LAYER2_SIZE = 0x2000
 OVERWORLD_EVENT_PROPS_SIZE = 0xD00
 
 #: Region names. A region is the run of ROM one macro fills, so every file in
-#: one is bounded by the group's total rather than by its own size -- see
-#: :func:`budget`. Graphics get one per asset set, since a build reads one set.
+#: one is bounded by the group's total rather than by its own size, plus
+#: the :func:`fitted_tail` behind it. Graphics get one per asset set, since
+#: a build reads one set.
 BACKGROUNDS = "levels/backgrounds"
 OVERWORLD_LAYER2 = "overworld/layer2"
 OVERWORLD_EVENTS = "overworld/layer2/events"
@@ -147,6 +148,12 @@ class Packed:
     #: project keeps the raw file under is a name somebody gave it. ``None``
     #: is the rule :attr:`raw_relative` states.
     raw_name: str | None = None
+    #: The other length one of the game's graphics files may decompress to:
+    #: its 4bpp spelling, which only a project with the managed graphics may
+    #: build (:func:`smw_tools.graphics_memory.stock_wide_format`) -- the
+    #: registry is every project's, so which of the two a build may take is
+    #: the project's to refuse. ``None`` for every other resource.
+    wide_size: int | None = None
 
     @property
     def raw_relative(self) -> Path:
@@ -182,10 +189,16 @@ class Packed:
         Worth doing rather than trusting: a short one compresses cleanly,
         assembles cleanly, and shows up as corrupted VRAM several steps later.
         """
-        if self.raw_size is not None and len(raw) != self.raw_size:
-            raise PackedError(
-                f"{self.relative} holds {self.raw_size:#x} bytes, got {len(raw):#x}"
-            )
+        if self.raw_size is None or len(raw) in (self.raw_size, self.wide_size):
+            return
+        also = f" or {self.wide_size:#x} at 4bpp" if self.wide_size else ""
+        raise PackedError(
+            f"{self.relative} holds {self.raw_size:#x} bytes{also}, got {len(raw):#x}"
+        )
+
+    def is_wide(self, raw: bytes) -> bool:
+        """Whether ``raw`` is this file's :attr:`wide_size` spelling."""
+        return self.wide_size is not None and len(raw) == self.wide_size
 
     def encode(self, raw: bytes, baseline: bytes | None) -> bytes:
         """``raw`` compressed, keeping ``baseline`` where it still fits.
@@ -228,6 +241,11 @@ def _graphics() -> tuple[Packed, ...]:
             family=graphics.family_for_set(directory),
             raw_size=graphics.decompressed_size(number),
             region=graphics_region(directory),
+            wide_size=(
+                graphics.wide_size(number)
+                if graphics_memory.stock_wide_format(number) is not None
+                else None
+            ),
         )
         for directory in sorted(set(graphics.SETS.values()))
         for number in graphics.FILE_NUMBERS
@@ -290,82 +308,144 @@ def _backgrounds(game_dir: Path) -> list[Packed]:
 
 @dataclass(frozen=True)
 class AddedShape:
-    """One shape a file a project adds may be: a layout, a length, and the
-    code the managed graphics banks' format table speaks for the pair
-    (:data:`graphics_memory.FORMAT_3BPP` and the rest).
+    """One shape a file a project adds may be: the code the managed graphics
+    banks' format table speaks for it (:data:`graphics_memory.FORMATS`), the
+    layout its tiles are in, and the lengths it may have.
 
-    **The length is what tells them apart**, which is why this is a shape
-    rather than a format: two of the three are 3bpp and differ only in how
-    many tiles they hold, so a project reads a file's shape off its bytes
-    (:func:`shape_for_size`) and never has to record it.
+    **A length does not tell them apart**, which is why a project records
+    each added file's code: a ``$1000`` file is 4bpp slot tiles, animated
+    tiles at 4bpp or a Layer 3 tilemap, and a ``$800`` one Layer 3 tiles, a
+    tilemap or 64 animated tiles. Only a file recorded before codes were
+    recorded is read off its length (:func:`implied_shape`).
     """
 
     code: int
-    format: TileFormat
-    #: What it decompresses to, in bytes.
-    size: int
+    #: How its tiles are laid out -- ``None`` for a tilemap, which is not
+    #: tiles at all.
+    format: TileFormat | None
     #: What it is, in the words a dialog offers it in.
     name: str
+    #: The same, short, for a column of a table.
+    label: str
+
+    @property
+    def file_format(self) -> graphics_memory.FileFormat:
+        return graphics_memory.FORMATS[self.code]
+
+    @property
+    def size(self) -> int:
+        """What a new file of the shape decompresses to: its longest."""
+        return self.file_format.most
+
+    def fits(self, size: int) -> bool:
+        """Whether a raw file of ``size`` bytes may be this shape."""
+        return self.file_format.fits(size)
 
     @property
     def tiles(self) -> int:
-        """How many tiles it holds."""
-        return self.size // self.format.tile_bytes
+        """How many tiles a new file of the shape holds; zero for a tilemap."""
+        return 0 if self.format is None else self.size // self.format.tile_bytes
 
     @property
     def fits_a_slot(self) -> bool:
-        """Whether the uploader can put it in one of the eight VRAM slots --
-        128 tiles, the two the upload stub distinguishes. The animated
-        tiles' shape is the one that cannot: it is larger than a slot and
-        larger than the decompression buffer, and reaches WRAM by another
-        path entirely (:data:`graphics_memory.FIRST_STAGED_FORMAT`)."""
-        return self.code < graphics_memory.FIRST_STAGED_FORMAT
+        """Whether the uploader can put it in one of the ten VRAM graphics
+        slots: 128 tiles at 3bpp or 4bpp, the two the upload stub
+        distinguishes (:data:`graphics_memory.SLOT_FORMATS`)."""
+        return self.code in graphics_memory.SLOT_FORMATS
 
 
 #: The shapes a file a project adds may be, in the order a dialog offers
-#: them. The 2bpp and Mode 7 layouts stay the fixed-number files': nothing a
-#: project adds is loaded by a path that reads either.
+#: them. The Mode 7 layout stays the fixed-number file's: nothing a project
+#: adds is loaded by a path that reads it.
 ADDED_SHAPES: tuple[AddedShape, ...] = (
     AddedShape(
         graphics_memory.FORMAT_3BPP,
         TileFormat.PLANAR_3BPP,
-        graphics_memory.decompressed_size(graphics_memory.FORMAT_3BPP),
         "3bpp, a slot's 128 tiles",
+        "3bpp",
     ),
     AddedShape(
         graphics_memory.FORMAT_4BPP,
         TileFormat.PLANAR_4BPP,
-        graphics_memory.decompressed_size(graphics_memory.FORMAT_4BPP),
         "4bpp, a slot's 128 tiles",
+        "4bpp",
     ),
     AddedShape(
         graphics_memory.FORMAT_ANIMATED,
         TileFormat.PLANAR_3BPP,
-        graphics_memory.decompressed_size(graphics_memory.FORMAT_ANIMATED),
         "3bpp, the animated tiles' 384",
+        "animated, 3bpp",
+    ),
+    AddedShape(
+        graphics_memory.FORMAT_ANIMATED_4BPP,
+        TileFormat.PLANAR_4BPP,
+        "4bpp animated tiles, up to 384",
+        "animated, 4bpp",
+    ),
+    AddedShape(
+        graphics_memory.FORMAT_LAYER3_TILES,
+        TileFormat.PLANAR_2BPP,
+        "2bpp Layer 3 tiles, up to 128",
+        "Layer 3, 2bpp",
+    ),
+    AddedShape(
+        graphics_memory.FORMAT_LAYER3_TILEMAP,
+        None,
+        "a Layer 3 tilemap",
+        "Layer 3 tilemap",
+    ),
+    AddedShape(
+        graphics_memory.FORMAT_ANIMATION_FRAMES,
+        TileFormat.PLANAR_4BPP,
+        "animation frames, raw, up to $8000 bytes",
+        "animation frames",
     ),
 )
 
 #: The two shapes a VRAM slot can load, by format -- what an added file is
-#: unless it is made to be a level's animated tiles.
+#: unless it is made for the animated tiles or for Layer 3.
 ADDED_FORMATS: dict[int, TileFormat] = {
-    shape.code: shape.format for shape in ADDED_SHAPES if shape.fits_a_slot
+    shape.code: shape.format
+    for shape in ADDED_SHAPES
+    if shape.fits_a_slot and shape.format is not None
+}
+
+#: The shapes an added file recorded without a code is read as, by length:
+#: the three a project could add before codes were recorded, each one
+#: length long.
+_IMPLIED: dict[int, AddedShape] = {
+    shape.size: shape
+    for shape in ADDED_SHAPES
+    if shape.code
+    in (
+        graphics_memory.FORMAT_3BPP,
+        graphics_memory.FORMAT_4BPP,
+        graphics_memory.FORMAT_ANIMATED,
+    )
 }
 
 
-def shape_for_size(size: int) -> AddedShape | None:
-    """The shape an added raw file of ``size`` bytes is, or ``None`` for a
-    length no shape decompresses to."""
+def shape_for_code(code: int) -> AddedShape:
+    """The shape of format code ``code``, or :class:`PackedError` for one an
+    added file cannot be."""
     for shape in ADDED_SHAPES:
-        if shape.size == size:
+        if shape.code == code:
             return shape
-    return None
+    codes = ", ".join(str(shape.code) for shape in ADDED_SHAPES)
+    raise PackedError(f"an added graphics file's format is {codes}, not {code}")
+
+
+def implied_shape(size: int) -> AddedShape | None:
+    """The shape a raw file of ``size`` bytes is read as when nothing
+    records its code -- ``$C00`` 3bpp, ``$1000`` 4bpp, ``$2400`` the
+    animated tiles' 3bpp -- or ``None`` for any other length."""
+    return _IMPLIED.get(size)
 
 
 def shape_for_format(fmt: TileFormat) -> AddedShape:
     """The slot-shaped file of ``fmt``, or :class:`PackedError` for a layout
-    an added file cannot have. The animated tiles' shape is never this
-    answer -- it is asked for by length, since it shares its layout."""
+    an added file cannot have. The other shapes are never this answer --
+    they are asked for by code, since they share their layouts."""
     for shape in ADDED_SHAPES:
         if shape.fits_a_slot and shape.format is fmt:
             return shape
@@ -381,15 +461,6 @@ def format_code(fmt: TileFormat) -> int:
 def added_raw_size(fmt: TileFormat) -> int:
     """What a slot-shaped added file of ``fmt`` decompresses to."""
     return shape_for_format(fmt).size
-
-
-def format_for_size(size: int) -> TileFormat | None:
-    """The layout an added raw file of ``size`` bytes is in, or ``None`` for
-    a length no shape decompresses to. What the file *is* takes the length
-    too (:func:`shape_for_size`); this is the layout alone, which is what
-    reading its tiles needs."""
-    shape = shape_for_size(size)
-    return None if shape is None else shape.format
 
 
 def graphics_raw_key(directory: str, number: int, name: str | None = None) -> Path:
@@ -531,42 +602,3 @@ def _tail_of(root: Path, romid: str, run: str, fill: str) -> int:
         if before.macro == run and after.macro == fill:
             return after.free
     return 0
-
-
-def budget(
-    region: str,
-    game_dir: Path | None = None,
-    assets: Path | None = None,
-    target: BuildTarget | None = None,
-) -> int:
-    """How many bytes ``region``'s files may occupy between them.
-
-    **What they occupy today, plus the fitted padding behind them.** `RomMap/`
-    places every macro at a hardcoded address, so a region's files are packed
-    to the byte against the next thing along and growing one file by a byte is
-    paid for by another in the same region shrinking. The one exception is a
-    run the map closes with a `%SMW_FitOriginalFreespace` fill, which takes
-    whatever is left of its run rather than a fixed place in it: the graphics
-    and the overworld event properties have one (:data:`FITTED_TAILS`), so
-    those regions may grow into it with no map edit and no lost byte-exactness
-    for a project that does not -- the fill is still every byte it was
-    (:func:`fitted_tail`). The other regions abut code and have exactly what
-    they ship with.
-
-    ``target`` is the release being built; without one the tail is the smallest
-    among the releases that read the region.
-    """
-    root = default_base().game_dir if game_dir is None else game_dir
-    asset_root = default_base().assets_root if assets is None else assets
-    shipped = 0
-    for resource in in_region(region, game_dir):
-        # One `stat` per file, not an `is_file` and then a `stat`: on a mounted
-        # drive each is a round trip, and the graphics region is 52 of them.
-        try:
-            shipped += resource.baseline_path(root, asset_root).stat().st_size
-        except OSError:
-            # A resource with no baseline is not in the build either -- asar
-            # would refuse the `incbin` -- so it is left out of both sides of
-            # the comparison rather than counted as nothing on one of them.
-            continue
-    return shipped + fitted_tail(region, root, target)

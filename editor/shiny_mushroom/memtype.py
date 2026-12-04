@@ -104,6 +104,7 @@ def verify(get_size) -> None:
             "this Mesen core numbers MemoryType differently than shiny_mushroom.emu "
             "expects, so every memory read would be from the wrong array:\n  "
             + "\n  ".join(wrong)
-            + "\nRebuild the vendored core from a matching Mesen revision, or "
-            "update shiny_mushroom/memtype.py to its Core/Shared/MemoryType.h."
+            + "\nRebuild the core from packaging/mesen-pin.json with "
+            "`uv run python packaging/build_mesen_core.py`, or update "
+            "shiny_mushroom/memtype.py to its Core/Shared/MemoryType.h."
         )

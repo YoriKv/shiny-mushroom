@@ -15,11 +15,18 @@ than one subject, and each subject's own module reaches for these -- see
 *is*: a folder with a root is the whole of what these ask for
 (:class:`Folder`), and :mod:`shiny_mushroom.project` publishes every name
 below that anything outside reads.
+
+**The folders a feature's files go in** are the one exception, and ask for
+the overlay and the base as well: :func:`game_path` is where a path of the
+game tree lies in a project, and :func:`files_in`, :func:`make_folders` and
+:func:`carried` are what :mod:`shiny_mushroom.project_code` and
+:mod:`shiny_mushroom.project_sprites` each read their own folders through.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import wraps
 from typing import TYPE_CHECKING, Concatenate, Protocol, cast
@@ -27,6 +34,12 @@ from typing import TYPE_CHECKING, Concatenate, Protocol, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
+
+    from shiny_mushroom.project import Project
+
+
+#: Where a project's build puts the ROM, the symbol file and its state file.
+OUTPUT_DIR = "build"
 
 
 class Folder(Protocol):
@@ -201,12 +214,15 @@ def _scanned[**Args, Reading](
 def scanning_once() -> Iterator[None]:
     """Read the overlay tree once for the length of the block.
 
-    Opened by the two gathers that ask a project what it has saved --
-    ``MainWindow.test_patches`` and
-    :func:`shiny_mushroom.cart_patches.all_patches` -- which is where the
+    Opened by every pass that asks a project what it has saved, over the
+    whole of it -- the two patch gathers, ``MainWindow.test_patches`` and
+    :func:`shiny_mushroom.cart_patches.all_patches`; the feature rows,
+    :func:`shiny_mushroom.features.rows`; and the Source Files listing's
+    :func:`~shiny_mushroom.source_files.rows` and
+    :func:`~shiny_mushroom.source_files.stamps` -- which is where the
     repetition is: what is edited, what is packed and which files the project
-    adds are each asked for several times while one patch set is built, and
-    the answer cannot change while it is being built.
+    adds are each asked for several times while one answer is built, and the
+    answer cannot change while it is being built.
     """
     global _scanning
     _scanning += 1
@@ -247,13 +263,56 @@ def _capture(paths: Iterable[Path]) -> dict[Path, bytes | None]:
     return {path: path.read_bytes() if path.is_file() else None for path in paths}
 
 
+@dataclass(frozen=True)
+class HeldTree:
+    """What :func:`capture_tree` found: a folder's files and some others."""
+
+    folder: Path
+    held: dict[Path, bytes | None]
+
+
+def capture_tree(folder: Path, also: Iterable[Path] = ()) -> HeldTree:
+    """:func:`_capture` of every file under ``folder`` and of ``also``: for
+    a write made of several halves whose paths are not known ahead -- each
+    half lands everything or nothing itself, and the whole must too.
+    :func:`restore_tree` is the other half."""
+    files = [path for path in folder.rglob("*") if path.is_file()]
+    return HeldTree(folder, _capture([*files, *also]))
+
+
+def restore_tree(tree: HeldTree) -> None:
+    """Put back what :func:`capture_tree` found: every file it held as it
+    was, and every file written under the folder since taken out."""
+    for path in tree.folder.rglob("*"):
+        if path.is_file() and path not in tree.held:
+            path.unlink(missing_ok=True)
+    _restore(tree.held)
+
+
 def _restore(held: dict[Path, bytes | None]) -> None:
-    """Put back exactly what :func:`_capture` found, the absences included."""
+    """Put back exactly what :func:`_capture` found, the absences included.
+
+    **Every path is put back, whatever one of them does.** A path captured as
+    absent may still be absent -- a write after the one that failed never
+    happened -- so its removal is no error; and a path that cannot be put
+    back does not stop the rest, since the files after it in the list are
+    the person's own, replaced by the write being undone. The first failure
+    is raised once everything else is back."""
+    failed: OSError | None = None
     for path, before in held.items():
-        if before is None:
-            path.unlink()
-        else:
-            _write_atomic(path, before)
+        try:
+            if before is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(path, before)
+        except OSError as error:
+            failed = failed or error
+    # A removal is a change to the tree too, and a reading taken before it
+    # would still list the file.
+    _scans.clear()
+    if failed is not None:
+        raise failed
 
 
 #: How many times this process has written into a project folder.
@@ -291,10 +350,70 @@ def _write_atomic(path: Path, data: str | bytes) -> None:
     """
     global _writes
     temporary = path.with_suffix(path.suffix + ".tmp")
-    if isinstance(data, str):
-        temporary.write_text(data, encoding="utf-8")
-    else:
-        temporary.write_bytes(data)
-    temporary.replace(path)
+    try:
+        if isinstance(data, str):
+            # LF on every platform: what lands here is asm and JSON the build
+            # and the disassembly's own tools read, and the repository writes
+            # LF.
+            temporary.write_text(data, encoding="utf-8", newline="\n")
+        else:
+            temporary.write_bytes(data)
+        temporary.replace(path)
+    except OSError:
+        # The half that did land is nobody's file: left behind, the overlay
+        # would carry it into the next build's merged tree.
+        temporary.unlink(missing_ok=True)
+        raise
     _writes += 1
     _scans.clear()
+
+
+def game_path(project: Project, relative: Path) -> Path:
+    """Where ``relative``, a path of the game tree, lies in the project's
+    overlay."""
+    return project.overlay / project.base.name / relative
+
+
+def files_in(project: Project, folder: Path, suffix: str) -> dict[str, Path]:
+    """Every file of one ``suffix`` a project put in ``folder``, by stem,
+    each as its path in the game tree."""
+    held = game_path(project, folder)
+    if not held.is_dir():
+        return {}
+    return {
+        found.stem: folder / found.name
+        for found in sorted(held.glob(f"*{suffix}"))
+        if found.is_file()
+    }
+
+
+def make_folders(project: Project, folders: Iterable[Path]) -> tuple[Path, ...]:
+    """Make each of ``folders`` exist, empty if need be -- what switching a
+    feature on does, so the place a file goes is there to find before
+    anybody has written one. Says which were made, relative to the overlay."""
+    made = []
+    for folder in folders:
+        held = game_path(project, folder)
+        if not held.is_dir():
+            held.mkdir(parents=True, exist_ok=True)
+            made.append(held.relative_to(project.overlay))
+    return tuple(made)
+
+
+def carried(
+    project: Project, folders: Iterable[Path], suffixes: tuple[str, ...]
+) -> tuple[Path, ...]:
+    """Every file of ``suffixes`` the project holds across ``folders``,
+    relative to the overlay -- what keeps a feature's switch down while
+    there are any."""
+    found: list[Path] = []
+    for folder in folders:
+        held = game_path(project, folder)
+        if not held.is_dir():
+            continue
+        found += sorted(
+            path.relative_to(project.overlay)
+            for path in held.iterdir()
+            if path.is_file() and path.suffix in suffixes
+        )
+    return tuple(found)

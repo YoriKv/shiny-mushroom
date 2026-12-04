@@ -1,6 +1,6 @@
 """A level's own Layer 3: how it scrolls, where it starts, which screen it is on.
 
-Under the ``layer3-settings`` feature the cartridge keeps four ``$200``-byte
+Under the ``extended-level-header`` feature the cartridge keeps four ``$200``-byte
 tables in the level bank (:mod:`smw_tools.layer3_settings`), as the asm
 regions ``levels.layer3_horizontal`` through ``levels.layer3_offset_y`` --
 the same shape as the stock secondary header's four and the Lunar Magic
@@ -17,9 +17,17 @@ No Qt, no emulator: a record in, a record out.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from shiny_mushroom.fields import Choice, Choices, Field, Number, Switch
+from shiny_mushroom.fields import (
+    ByteRecord,
+    Choice,
+    Choices,
+    Field,
+    Number,
+    bit_field,
+    flag,
+)
 from smw_tools.layer3_settings import (
     COLOR_MATH,
     DEFAULT,
@@ -36,6 +44,7 @@ from smw_tools.layer3_settings import (
     SUBSCREEN,
     VERTICAL,
     Settings,
+    signed,
 )
 from smw_tools.lunar_magic_levels import SCROLL_SETTINGS
 
@@ -59,19 +68,12 @@ SCROLLS = Choices(tuple(Choice(one.value, one.name) for one in SCROLL_SETTINGS))
 
 
 @dataclass(frozen=True)
-class Layer3Settings:
+class Layer3Settings(ByteRecord):
     """One level's four bytes, in table order: the horizontal byte, the
-    vertical byte, and the two offsets.
+    vertical byte, and the two offsets."""
 
-    Frozen like every record: an edit is a new one, and :meth:`with_byte` is
-    the one write everything narrows to.
-    """
-
+    size = SIZE
     data: bytes = DEFAULT
-
-    def __post_init__(self) -> None:
-        if len(self.data) != SIZE:
-            raise ValueError(f"the settings are {SIZE} bytes, not {len(self.data)}")
 
     @property
     def is_default(self) -> bool:
@@ -84,51 +86,25 @@ class Layer3Settings:
         """The fields the four bytes spell, as the tooling reads them."""
         return Settings.read(self.data)
 
-    def with_byte(self, index: int, value: int) -> Layer3Settings:
-        held = bytearray(self.data)
-        held[index] = value & 0xFF
-        return replace(self, data=bytes(held))
-
-
-def _flag(key: str, label: str, byte: int, mask: int, hint: str) -> Field:
-    return Field(
-        key=key,
-        label=label,
-        kind=Switch(),
-        read=lambda record: 1 if record.data[byte] & mask else 0,
-        write=lambda record, value: record.with_byte(
-            byte, (record.data[byte] & ~mask) | (mask if value else 0)
-        ),
-        hint=hint,
-    )
-
 
 def _scroll(key: str, label: str, byte: int, hint: str) -> Field:
-    return Field(
-        key=key,
-        label=label,
-        kind=SCROLLS,
-        read=lambda record: record.data[byte] & SETTING_MASK,
-        write=lambda record, value: record.with_byte(
-            byte, (record.data[byte] & ~SETTING_MASK) | (value & SETTING_MASK)
-        ),
-        hint=hint,
+    """One axis's setting: the low five bits of its byte, named."""
+    return bit_field(
+        key, label, byte, 0, SETTING_MASK.bit_length(), hint, choices=SCROLLS
     )
 
 
 def _offset(key: str, label: str, byte: int, hint: str) -> Field:
+    """One axis's start: a whole byte, read as a signed one -- which is why
+    it is not a :func:`~shiny_mushroom.fields.bit_field`."""
     return Field(
         key=key,
         label=label,
         kind=Number(OFFSET_MIN, OFFSET_MAX),
-        read=lambda record: _signed(record.data[byte]),
+        read=lambda record: signed(record.data[byte]),
         write=lambda record, value: record.with_byte(byte, value),
         hint=hint,
     )
-
-
-def _signed(value: int) -> int:
-    return value - 0x100 if value & 0x80 else value
 
 
 def fields() -> tuple[Field, ...]:
@@ -136,7 +112,7 @@ def fields() -> tuple[Field, ...]:
     places Layer 3 at all, then how each axis moves and where it starts, then
     how it is drawn."""
     return (
-        _flag(
+        flag(
             "layer3-enabled",
             "Place Layer 3 here",
             HORIZONTAL,
@@ -172,7 +148,7 @@ def fields() -> tuple[Field, ...]:
             OFFSET_Y,
             "The same down the screen. Negative counts up and left.",
         ),
-        _flag(
+        flag(
             "layer3-color-math",
             "Colour maths",
             HORIZONTAL,
@@ -180,7 +156,7 @@ def fields() -> tuple[Field, ...]:
             "Draw Layer 3 through the colour maths, so it blends with the "
             "layers behind it where the level's mode has any.",
         ),
-        _flag(
+        flag(
             "layer3-subscreen",
             "On the subscreen",
             VERTICAL,

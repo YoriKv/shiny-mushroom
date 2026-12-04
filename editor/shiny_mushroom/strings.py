@@ -39,6 +39,10 @@ NAMES = "strings.level_names"
 #: A tile spelled by number, for one the font gives no character.
 _TOKEN = re.compile(r"\[([0-9A-Fa-f]{2})\]")
 
+#: The bit a string's last tile carries; a token holding it would end the
+#: line in the middle, so a token is ``[00]``-``[7F]``.
+_TERMINATOR = 0x80
+
 #: How many of the first message slots are switch palaces -- off
 #: ``SMW_DisplayMessage`` (``strings/MessageSlots_SMW_U.asm``). Past the level
 #: slots, however many there are, come the riding-Yoshi variant of the last
@@ -75,13 +79,19 @@ class Font:
 
     def tiles(self, text: str) -> bytes:
         """``text`` as tiles, or :class:`TextError` naming the first
-        character the font cannot spell."""
+        character the font cannot spell -- or the first token that would
+        set the terminator bit."""
         glyphs = self.table.glyphs
         out = bytearray()
         at = 0
         for match in _TOKEN.finditer(text):
             out += self._plain(text[at : match.start()], glyphs)
-            out.append(int(match.group(1), 16))
+            tile = int(match.group(1), 16)
+            if tile & _TERMINATOR:
+                raise TextError(
+                    f"{match.group(0)} sets the terminator bit; tokens are 00-7F"
+                )
+            out.append(tile)
             at = match.end()
         out += self._plain(text[at:], glyphs)
         return bytes(out)
@@ -95,11 +105,16 @@ class Font:
 
     def unspellable(self, text: str) -> str:
         """Every character of ``text`` the font cannot spell, once each, in
-        order -- the empty string for text it can. Tokens are spelling."""
+        order -- the empty string for text it can. A token is spelling, except
+        one from ``[80]`` up, which would end the line where it stands and is
+        reported whole."""
         glyphs = self.table.glyphs
-        plain = _TOKEN.sub("", text)
         seen: list[str] = []
-        for char in plain:
+        for match in _TOKEN.finditer(text):
+            token = match.group(0)
+            if int(match.group(1), 16) & _TERMINATOR and token not in seen:
+                seen.append(token)
+        for char in _TOKEN.sub("", text):
             if char not in glyphs and char not in seen:
                 seen.append(char)
         return "".join(seen)

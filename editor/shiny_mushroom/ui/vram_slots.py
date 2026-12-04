@@ -8,7 +8,7 @@ windows. A column rather than a grid because the sheets are wide and the
 window they sit in is not: what scrolls is the list of slots.
 
 The VRAM between the slots is written into the column as a line of text
-apiece (:class:`Region`), so the jump from FG3's ``$1800`` to SP1's ``$6000``
+apiece (:class:`VramRun`), so the jump from FG3's ``$1800`` to SP1's ``$6000``
 reads as the tilemaps it is rather than as a gap in the panel.
 
 Handed images and captions and paints them, exactly as
@@ -56,8 +56,8 @@ TILE = 8
 
 
 @dataclass(frozen=True)
-class Region:
-    """A stretch of VRAM that is not one of the slots: a line of text under
+class VramRun:
+    """A run of VRAM that is not one of the slots: a line of text under
     the band it follows, rather than a picture. What the tilemaps and the
     2bpp Layer 3 tiles are (:data:`shiny_mushroom.level_graphics.OTHER_VRAM`)
     -- none of them 128 4bpp tiles, and a tilemap not a picture at all."""
@@ -88,12 +88,18 @@ class Slot:
     spoken_for: frozenset[int] = frozenset()
     #: The VRAM between this slot and the next, written a line apiece under
     #: the band. Empty where the next slot follows this one straight on.
-    regions: tuple[Region, ...] = ()
+    runs: tuple[VramRun, ...] = ()
 
 
 class VramSlots(ZoomedPicture):
     """Eight slots, one under the next. Handed :class:`Slot` bands by
     :meth:`set_slots` and painting them at :attr:`zoom`."""
+
+    #: Laid out in logical pixels -- captions, gaps and sheets in one column
+    #: -- so its zoom is the logical multiple it has always been, not made
+    #: whole in physical pixels: its sheets are not yet pixel-exact on a
+    #: scaled screen.
+    pixel_exact = False
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent=parent)
@@ -127,7 +133,7 @@ class VramSlots(ZoomedPicture):
 
     def band_height(self, zoom: int | None = None) -> int:
         """How tall one band is at ``zoom``, or at this widget's -- its
-        caption, the gap and the sheet, and not whatever regions follow it.
+        caption, the gap and the sheet, and not whatever runs follow it.
         For a caller sizing the window onto this one, which is a window onto
         a column that scrolls."""
         if not self._slots:
@@ -135,14 +141,14 @@ class VramSlots(ZoomedPicture):
         held = self._zoom if zoom is None else zoom
         return self.caption_height + CAPTION_GAP + self._slots[0].sheet.height() * held
 
-    def _regions_height(self, slot: Slot) -> int:
-        """What ``slot``'s regions add under its sheet: a line apiece, and
+    def _runs_height(self, slot: Slot) -> int:
+        """What ``slot``'s runs add under its sheet: a line apiece, and
         :data:`ROW_GAP` above the first of them -- the gap one band already
         keeps from the next, so the lines are as far off the sheet above them
         as they are off the caption below. Nothing for a slot with none."""
-        if not slot.regions:
+        if not slot.runs:
             return 0
-        return ROW_GAP + len(slot.regions) * self.caption_height
+        return ROW_GAP + len(slot.runs) * self.caption_height
 
     def tile_rect(self, index: int, tile: int) -> QRect:
         """Where one tile of band ``index`` is, in widget pixels. The band's
@@ -160,15 +166,15 @@ class VramSlots(ZoomedPicture):
 
     def rect_of(self, index: int) -> QRect:
         """Where a band's *sheet* is, in widget pixels; its caption sits in
-        the :attr:`caption_height` above, its regions in the lines below, and
+        the :attr:`caption_height` above, its runs in the lines below, and
         its outline in the :data:`EDGE` around it. Walked band by band rather
-        than multiplied out, since a band carrying regions is taller than
+        than multiplied out, since a band carrying runs is taller than
         one that does not."""
         sheet = self._sheet_size()
         top = self.caption_height + CAPTION_GAP
         at = top
         for above in self._slots[:index]:
-            at += sheet.height() + self._regions_height(above) + ROW_GAP + top
+            at += sheet.height() + self._runs_height(above) + ROW_GAP + top
         return QRect(EDGE, at, sheet.width(), sheet.height())
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
@@ -179,7 +185,7 @@ class VramSlots(ZoomedPicture):
             self._sheet_size().width() + 2 * EDGE,
             self.rect_of(last).bottom()
             + 1
-            + self._regions_height(self._slots[last])
+            + self._runs_height(self._slots[last])
             + EDGE,
         )
 
@@ -209,7 +215,7 @@ class VramSlots(ZoomedPicture):
             painter.setPen(QPen(edge, EDGE))
             painter.drawRect(where.adjusted(-EDGE, -EDGE, 0, 0))
             self._caption(painter, where, slot, ink, note)
-            self._regions(painter, where, slot, note)
+            self._runs(painter, where, slot, note)
         if not spoken_for.isEmpty():
             # Over the picture rather than into it: the sheet is the level's
             # own VRAM and stays readable under the mark, and the mark stays
@@ -235,9 +241,7 @@ class VramSlots(ZoomedPicture):
         painter.setPen(QPen(note, 1))
         painter.drawText(line, Qt.AlignmentFlag.AlignRight, slot.address)
 
-    def _regions(
-        self, painter: QPainter, where: QRect, slot: Slot, note: QColor
-    ) -> None:
+    def _runs(self, painter: QPainter, where: QRect, slot: Slot, note: QColor) -> None:
         """The VRAM between this band and the next, a line apiece under the
         sheet, laid out as a caption is -- what is there at the left, its
         word address at the right -- and all of it in the note ink, so a run
@@ -250,10 +254,10 @@ class VramSlots(ZoomedPicture):
             self.caption_height,
         )
         painter.setPen(QPen(note, 1))
-        for region in slot.regions:
-            painter.drawText(line, Qt.AlignmentFlag.AlignLeft, region.name)
-            painter.drawText(line, Qt.AlignmentFlag.AlignRight, region.address)
+        for run in slot.runs:
+            painter.drawText(line, Qt.AlignmentFlag.AlignLeft, run.name)
+            painter.drawText(line, Qt.AlignmentFlag.AlignRight, run.address)
             line.translate(0, self.caption_height)
 
 
-__all__ = ["EDGE", "Region", "Slot", "VramSlots"]
+__all__ = ["EDGE", "VramRun", "Slot", "VramSlots"]

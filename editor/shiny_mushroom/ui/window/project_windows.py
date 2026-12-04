@@ -16,28 +16,29 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Callable
+from pathlib import Path
 
 from shiny_mushroom import level_names, secondary_entrances, strings
 from shiny_mushroom.audio import AudioMap, AudioMapError, audio_map, audition
 from shiny_mushroom.build import (
     BuildError,
     SharedRoom,
-    asm_runs,
     asm_shared_rooms,
     features_wanted,
     rom_path,
+    save_region_models,
 )
-from shiny_mushroom.external_emulator import LaunchError, launch
+from shiny_mushroom.cart_image import arrival_table, secondary_entrance_rows
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.memory_map import MemoryMap, memory_map
 from shiny_mushroom.music_tables import MusicTableError
 from shiny_mushroom.project import OUTPUT_DIR, HandEditedRegion, ProjectError
 from shiny_mushroom.project_music import custom_track_value
-from shiny_mushroom.rom_patches import secondary_entrance_rows
 from shiny_mushroom.ui.audio_dialog import AudioDialog
+from shiny_mushroom.ui.audition import AuditionPlayer
 from shiny_mushroom.ui.memory_map_dialog import MemoryMapDialog
 from shiny_mushroom.ui.secondary_entrances_dialog import SecondaryEntrancesDialog
-from shiny_mushroom.ui.settings_dialog import addmusick_tool, external_emulator
+from shiny_mushroom.ui.settings_dialog import addmusick_tool
 from shiny_mushroom.ui.strings_window import StringsWindow
 from shiny_mushroom.ui.window.parts import MUSIC, STRINGS, _rebuild_detail
 from smw_tools.asm_codec import AsmRegionError, AsmRegionFull
@@ -111,7 +112,7 @@ class ProjectWindows:
         Secondary entrance offers and where it leads.
 
         The project's rows first and the image's second, on
-        :meth:`_secondary_header_bytes`' terms and for its reason: the
+        :meth:`_section_bytes`' terms and for its reason: the
         project carries what has been saved, which the session's ROM image
         predates, and a cartridge opened by hand has no project to ask but
         does have the tables in it.
@@ -125,11 +126,8 @@ class ProjectWindows:
         self._entrances = None
         if self._project is not None:
             try:
-                self._entrances = secondary_entrances.Entrances.read(
-                    {
-                        region_id: self._project.asm_rows(region_id)[0]
-                        for region_id in secondary_entrances.REGION_IDS
-                    }
+                self._entrances = secondary_entrances.Entrances.from_project(
+                    self._project
                 )
                 return
             except (
@@ -142,8 +140,13 @@ class ProjectWindows:
                 self._entrances = None
         if self._rom is not None and self._addressable:
             try:
-                self._entrances = secondary_entrances.Entrances(
-                    secondary_entrance_rows(self._rom, where=self._addresses)
+                table = arrival_table(self._rom, where=self._addresses)
+                self._entrances = (
+                    secondary_entrances.Entrances(
+                        secondary_entrance_rows(self._rom, where=self._addresses)
+                    )
+                    if table is None
+                    else secondary_entrances.Entrances.from_arrivals(table)
                 )
             except secondary_entrances.EntrancesError:
                 self._entrances = None
@@ -267,15 +270,7 @@ class ProjectWindows:
         document = self._strings.document
         font = strings.Font.load(project.base)
         try:
-            models = document.models(font)
-            changed = {
-                region_id: model
-                for region_id, model in models.items()
-                if model != project.asm_region_stock(region_id)
-                or project.asm_region_edited(region_id)
-            }
-            runs = asm_runs(project, changed) if changed else {}
-            project.save_asm_regions(models, runs)
+            save_region_models(project, document.models(font))
         except strings.TextError as error:
             self._alert("The strings could not be saved.", detail=str(error))
             return False
@@ -444,6 +439,11 @@ class ProjectWindows:
             self._audio.preview_asked.connect(self._preview_song)
             self._audio.music_preview_asked.connect(self._preview_music)
             self._audio.effect_preview_asked.connect(self._preview_effect)
+            self._audio.stop_asked.connect(self._stop_audition)
+            # The player lives as long as the window: closed by any route --
+            # its Close button, the title bar, the project going -- and the
+            # song stops with it, and the worker behind the song goes too.
+            self._audio.finished.connect(lambda _result: self._close_audition())
             self._adopt_shortcuts(self._audio)
         self._audio.show_audio(read)
         self._show_songs()
@@ -551,7 +551,7 @@ class ProjectWindows:
         work = self._project.root / OUTPUT_DIR / ".addmusick"
         try:
             shutil.rmtree(work, ignore_errors=True)
-            found, _moved = self._project.import_music(
+            found, _moved, grown = self._project.import_music(
                 tool, cartridge, work, asar_binary()
             )
         except (MusicError, ProjectError, OSError) as error:
@@ -559,6 +559,10 @@ class ProjectWindows:
             return
         finally:
             shutil.rmtree(work, ignore_errors=True)
+        # A soundtrack that took more music banks may have grown the
+        # cartridge, and the project that builds it is a new one.
+        grown_from = self._project.rom_size
+        self._adopt_project(grown)
         self._show_songs()
         # The songs land in the overlay as a fragment and its blobs, which no
         # patch can carry into a running cartridge -- the same reading the two
@@ -570,6 +574,8 @@ class ProjectWindows:
             f"{count} song{'' if count == 1 else 's'} compiled beside the "
             f"stock soundtrack, {found.rom_bytes:,} bytes"
         )
+        if grown.rom_size != grown_from:
+            said += f", the cartridge now {grown.rom_size.label}"
         self._status_message(
             f"{said} -- Project > Rebuild (Ctrl+B) to hear them"
             if wanted
@@ -627,22 +633,14 @@ class ProjectWindows:
         self._music_saved(f"Music setting {setting} changed")
 
     def _preview_song(self, value: int) -> None:
-        """Open one imported song's audition file in the external emulator.
+        """Play one imported song's audition file.
 
         AddmusicK writes a playable ``.spc`` beside every song it compiles and
-        the import keeps it, so hearing a song costs no rebuild and no SPC700
-        core of our own: the emulator the person already uses opens the file.
-        Nothing is patched or waited for, exactly as Test ROM Externally.
+        the import keeps it, so hearing a song costs no rebuild and no
+        compile: the file goes to the editor's own player. Nothing is patched
+        or waited for.
         """
         if self._project is None:
-            return
-        emulator = external_emulator()
-        if emulator is None:
-            self._alert(
-                "No external emulator is set.",
-                detail="A preview opens the song's .spc in the emulator named "
-                "in File > Settings.",
-            )
             return
         spc = self._project.imported_spc(value)
         if spc is None:
@@ -652,19 +650,15 @@ class ProjectWindows:
                 "one is kept beside every song.",
             )
             return
-        try:
-            launch(emulator, spc)
-        except LaunchError as error:
-            self._alert(
-                f"{emulator.name} could not be started.",
-                detail=f"{error} File > Settings is where the emulator is set.",
-            )
-            return
-        self._status_message(f"Opened {spc.name} in {emulator.name}", 8000)
+        named = next(
+            (one.name for one in self._project.imported_music() if one.value == value),
+            spc.stem,
+        )
+        self._hear(spc, named)
 
     def _preview_music(self, blob: str, value: int) -> None:
-        """Open one of the cartridge's own songs in the external emulator."""
-        self._audition(
+        """Play one of the cartridge's own songs."""
+        self._play_audition(
             blob=blob,
             mailbox=MUSIC_PORT,
             value=value,
@@ -673,13 +667,13 @@ class ProjectWindows:
         )
 
     def _preview_effect(self, mailbox: int, value: int) -> None:
-        """Open one sound effect in the external emulator.
+        """Play one sound effect.
 
         The effects are uploaded once and are the same whichever music bank is
         resident, so the level bank stands in: an effect plays over whatever
         the window happens to hold, and here that is silence.
         """
-        self._audition(
+        self._play_audition(
             blob=LEVEL_MUSIC_BLOB,
             mailbox=mailbox,
             value=value,
@@ -710,10 +704,10 @@ class ProjectWindows:
         )
         return found.name if found is not None else f"Effect {hexnum(value, 2)}"
 
-    def _audition(
+    def _play_audition(
         self, *, blob: str, mailbox: int, value: int, name: str, title: str
     ) -> None:
-        """Write one audition beside the cartridge and hand it to the emulator.
+        """Write one audition beside the cartridge and play it.
 
         The same route the imported songs' Preview takes, and for the same
         reason: an ``.spc`` is the whole of what a player needs, so nothing is
@@ -723,18 +717,11 @@ class ProjectWindows:
 
         It goes in the build folder because that is what it is made of: a
         reading of the last build, stale the moment another one lands, and
-        nothing anyone needs to keep.
+        nothing anyone needs to keep. A file rather than bytes down the pipe
+        because the core opens an ``.spc`` by path, as it opens a cartridge.
         """
         project = self._project
         if project is None:
-            return
-        emulator = external_emulator()
-        if emulator is None:
-            self._alert(
-                "No external emulator is set.",
-                detail="A preview opens the song's .spc in the emulator named "
-                "in File > Settings.",
-            )
             return
         symbols = self._build_symbols()
         if symbols is None or self._rom is None:
@@ -760,15 +747,74 @@ class ProjectWindows:
         except (AudioMapError, AudioError, SpcError, OSError) as error:
             self._alert("This could not be auditioned.", detail=str(error))
             return
-        try:
-            launch(emulator, path)
-        except LaunchError as error:
-            self._alert(
-                f"{emulator.name} could not be started.",
-                detail=f"{error} File > Settings is where the emulator is set.",
-            )
-            return
-        self._status_message(f"Playing {title} in {emulator.name}", 8000)
+        self._hear(path, title)
+
+    # -- the player ------------------------------------------------------------
+
+    def _hear(self, path: Path, title: str) -> None:
+        """Play ``path`` through the editor's own sound chip, as ``title``.
+
+        The player is built on the first Preview and kept while the Audio
+        window is open, so the second song costs no worker start. A test run
+        that is up is paused first: two machines making sound at once is
+        neither the song nor the level, and the run's own Pause is the one
+        that says so on its toolbar and lets the person put it back.
+        """
+        if self._play is not None:
+            self._play.pause()
+        self._audition_player().play(path, title)
+        self._status_message(f"Playing {title}...", 8000)
+
+    def _audition_player(self) -> AuditionPlayer:
+        if self._audition is None:
+            self._audition = AuditionPlayer()
+            self._audition.playing.connect(self._audition_playing)
+            self._audition.stopped.connect(self._audition_stopped)
+            self._audition.failed.connect(self._audition_failed)
+        return self._audition
+
+    def _audition_playing(self, title: str) -> None:
+        if self._audio is not None:
+            self._audio.set_playing(True)
+        self._status_message(f"Playing {title}", 8000)
+
+    def _audition_stopped(self) -> None:
+        if self._audio is not None:
+            self._audio.set_playing(False)
+
+    def _audition_failed(self, message: str) -> None:
+        """Drop a player that reported a failure, and say why.
+
+        The worker restarts itself once behind a crash, so what reaches here
+        is a file the core would not open or a worker that died twice on one.
+        Either way this player is not the one the next Preview is asked of:
+        it builds a fresh one and pays the start, which is the honest price.
+        """
+        self._close_audition()
+        self._alert("This could not be played.", detail=message)
+
+    def _stop_audition(self) -> None:
+        """Silence, keeping the player for the next Preview. Safe with none.
+
+        What Stop asks for, and what a test run starting asks for on its way
+        up -- see :meth:`~shiny_mushroom.ui.window.testing.Testing._show_play`.
+        """
+        if self._audition is not None:
+            self._audition.stop()
+
+    def _close_audition(self) -> None:
+        """Shut the player and its worker down. Safe with none.
+
+        Called at the doors the Audio window goes through -- its own close,
+        the project closing, the editor closing -- because the player holds a
+        process and a sound device, and nothing else would ever close it.
+        """
+        player, self._audition = self._audition, None
+        if player is not None:
+            player.shutdown()
+            player.deleteLater()
+        if self._audio is not None:
+            self._audio.set_playing(False)
 
     def _music_saved(self, said: str) -> None:
         """After either audio table is written: show it, and arm Rebuild.
@@ -791,5 +837,6 @@ class ProjectWindows:
         Closed and kept, like the memory map: what it holds is a reading rather
         than an edit, so the next project fills the same window.
         """
+        self._close_audition()
         if self._audio is not None:
             self._audio.close()

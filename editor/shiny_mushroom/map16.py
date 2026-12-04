@@ -5,9 +5,8 @@ as the ``.bin`` files the bank includes, and previewed as a byte patch.
 the order upper-left, lower-left, upper-right, lower-right, each
 ``vhopppcc cccccccc`` -- Y flip, X flip, priority, palette, ten bits of tile
 number -- copied to the PPU tilemap verbatim
-([map16.md](../../docs/smw/map16.md)). :class:`TileDefinition` is that record
-as values and :meth:`TileDefinition.decode` / :meth:`TileDefinition.encode`
-are the whole codec.
+([map16.md](../../docs/smw/map16.md)). The word's layout is
+:mod:`shiny_mushroom.tilemap_word`'s; here a tile is its bytes.
 
 **A table is its own file, and the file is the editable form.**
 ``smw/src/SMW/GFX/Map16/<name>.bin`` are plain ``incbin``\\ s in
@@ -15,9 +14,8 @@ are the whole codec.
 feature, no pointer to rewrite. Which file holds a tile under a tileset is
 :func:`smw_tools.map16.table_offset`; this module adds only what an editor
 needs on top of it: the files loaded overlay-first, a held copy to edit, the
-difference against what was loaded (what a save writes) and against the
-disassembly's own (what a save leaves in the overlay), and the patch that
-shows the held tables over a cartridge image.
+difference against the disassembly's own (what a save leaves in the overlay),
+and the patch that shows the held tables over a cartridge image.
 
 **The game reads the definitions off the cartridge every time it builds a
 column.** ``SMW_InitializeMap16Pointers`` copies nothing but 512 16-bit
@@ -35,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from smw_tools.map16 import TILE, TILESET_RUNS, TILESET_TABLES, table_offset
+from smw_tools.map16 import DEF_SIZE, TILESET_RUNS, TILESET_TABLES, table_offset
 
 if TYPE_CHECKING:
     from shiny_mushroom.addresses import Addresses
@@ -49,17 +47,9 @@ class Map16Error(ValueError):
 #: Where the tables live, relative to the disassembly's game folder.
 DIRECTORY = Path("GFX/Map16")
 
-#: Bytes per tile definition, and how many tiles a tileset resolves.
-DEF_SIZE = TILE
+#: How many Map16 tiles a tileset resolves; each is ``DEF_SIZE`` bytes.
 TILE_COUNT = 0x200
 TILESET_COUNT = len(TILESET_TABLES)
-
-#: Bit layout of one tilemap word.
-_TILE_MASK = 0x03FF
-_PALETTE_SHIFT = 10
-_PRIORITY = 0x2000
-_X_FLIP = 0x4000
-_Y_FLIP = 0x8000
 
 
 @dataclass(frozen=True)
@@ -153,97 +143,21 @@ def is_shared(tile: int) -> bool:
     return not any(start <= tile < stop for start, stop in TILESET_RUNS)
 
 
-# -- one tile ----------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Quadrant:
-    """One 8x8 quarter of a Map16 tile: an SNES tilemap word as values."""
-
-    #: 10-bit tile number into the four graphics slots -- nothing the ROM
-    #: ships exceeds ``$1FF``, but the field reaches ``$3FF``.
-    tile: int
-    #: Palette row, 0-7.
-    palette: int
-    priority: bool = False
-    x_flip: bool = False
-    y_flip: bool = False
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.tile <= _TILE_MASK:
-            raise Map16Error(f"tile {self.tile:#05x} does not fit ten bits")
-        if not 0 <= self.palette <= 7:
-            raise Map16Error(f"palette {self.palette} is not 0-7")
-
-    @classmethod
-    def from_word(cls, word: int) -> Quadrant:
-        return cls(
-            tile=word & _TILE_MASK,
-            palette=(word >> _PALETTE_SHIFT) & 7,
-            priority=bool(word & _PRIORITY),
-            x_flip=bool(word & _X_FLIP),
-            y_flip=bool(word & _Y_FLIP),
-        )
-
-    @property
-    def word(self) -> int:
-        return (
-            self.tile
-            | (self.palette << _PALETTE_SHIFT)
-            | (_PRIORITY if self.priority else 0)
-            | (_X_FLIP if self.x_flip else 0)
-            | (_Y_FLIP if self.y_flip else 0)
-        )
-
-
-@dataclass(frozen=True)
-class TileDefinition:
-    """One Map16 tile: four quadrants in the order the game stores them."""
-
-    upper_left: Quadrant
-    lower_left: Quadrant
-    upper_right: Quadrant
-    lower_right: Quadrant
-
-    @property
-    def quadrants(self) -> tuple[Quadrant, Quadrant, Quadrant, Quadrant]:
-        """Storage order: upper-left, lower-left, upper-right, lower-right."""
-        return (self.upper_left, self.lower_left, self.upper_right, self.lower_right)
-
-    @classmethod
-    def decode(cls, data: bytes) -> TileDefinition:
-        if len(data) != DEF_SIZE:
-            raise Map16Error(f"a tile definition is {DEF_SIZE} bytes, not {len(data)}")
-        words = [int.from_bytes(data[at : at + 2], "little") for at in range(0, 8, 2)]
-        return cls(*(Quadrant.from_word(word) for word in words))
-
-    def encode(self) -> bytes:
-        return b"".join(q.word.to_bytes(2, "little") for q in self.quadrants)
-
-
-def decode(data: bytes) -> TileDefinition:
-    """Eight bytes to a :class:`TileDefinition`."""
-    return TileDefinition.decode(data)
-
-
-def encode(definition: TileDefinition) -> bytes:
-    """A :class:`TileDefinition` to its eight bytes."""
-    return definition.encode()
-
-
 # -- the tables ---------------------------------------------------------------
 
 
 class Map16Tables:
     """Every table file, held for editing.
 
-    Three copies of each file are kept apart on purpose. **Held** is what the
-    editor changes. **Loaded** is what was read in -- the overlay's copy where
-    the project has one, the disassembly's otherwise -- and the difference
-    between the two is what a save has to write. **Stock** is always the
-    disassembly's own, and the difference against *it* is what a save leaves
-    in the overlay: a file edited back to stock is deleted from the overlay
-    rather than kept as a copy, so the overlay stays the diff.
+    Two copies of each file are kept apart on purpose. **Held** is what the
+    editor changes -- read in as the overlay's copy where the project has one,
+    the disassembly's otherwise, which is the build's own rule. **Stock** is
+    always the disassembly's own, and the difference against it is what a
+    save leaves in the overlay: a file edited back to stock is deleted from
+    the overlay rather than kept as a copy, so the overlay stays the diff.
+    What a save has to *write* is decided against the overlay's files at the
+    moment of saving (:meth:`~shiny_mushroom.project.Project.save_map16`),
+    not remembered here.
 
     Which castle file is held under the name ``Castle`` is the target's
     business (:func:`castle_file`); the other one is loaded too, so a project
@@ -252,26 +166,25 @@ class Map16Tables:
 
     def __init__(
         self,
-        loaded: Mapping[str, bytes],
+        held: Mapping[str, bytes],
         stock: Mapping[str, bytes],
         *,
         castle: str = "Castle",
     ) -> None:
         if castle not in CASTLE_FILES:
             raise Map16Error(f"{castle!r} is not a castle table")
-        missing = [name for name in FILES if name not in loaded or name not in stock]
+        missing = [name for name in FILES if name not in held or name not in stock]
         if missing:
             raise Map16Error(f"table(s) not loaded: {', '.join(missing)}")
         for name in FILES:
-            if len(loaded[name]) != len(stock[name]):
+            if len(held[name]) != len(stock[name]):
                 raise Map16Error(
-                    f"{name}.bin is {len(loaded[name]):#x} bytes, "
+                    f"{name}.bin is {len(held[name]):#x} bytes, "
                     f"not {len(stock[name]):#x}"
                 )
         self.castle = castle
         self._stock = {name: bytes(stock[name]) for name in FILES}
-        self._loaded = {name: bytes(loaded[name]) for name in FILES}
-        self._held = {name: bytearray(loaded[name]) for name in FILES}
+        self._held = {name: bytearray(held[name]) for name in FILES}
 
     @classmethod
     def load(
@@ -282,17 +195,17 @@ class Map16Tables:
         the same rule the build applies when it lays the overlay over the tree.
         """
         stock: dict[str, bytes] = {}
-        loaded: dict[str, bytes] = {}
+        held: dict[str, bytes] = {}
         for name in FILES:
             relative = DIRECTORY / f"{name}.bin"
             stock[name] = (base / relative).read_bytes()
             shadow = None if overlay is None else overlay / relative
-            loaded[name] = (
+            held[name] = (
                 shadow.read_bytes()
                 if shadow is not None and shadow.is_file()
                 else stock[name]
             )
-        return cls(loaded, stock, castle=castle)
+        return cls(held, stock, castle=castle)
 
     # -- by tile ------------------------------------------------------------
 
@@ -303,17 +216,9 @@ class Map16Tables:
         return file_of(tile, tileset, self.castle)
 
     def raw(self, tile: int, tileset: int) -> bytes:
+        """``tile``'s eight held bytes under ``tileset``."""
         name, at = self.file_of(tile, tileset)
         return bytes(self._held[name][at : at + DEF_SIZE])
-
-    def definition(self, tile: int, tileset: int) -> TileDefinition:
-        return TileDefinition.decode(self.raw(tile, tileset))
-
-    def set_definition(
-        self, tile: int, tileset: int, definition: TileDefinition
-    ) -> None:
-        name, at = self.file_of(tile, tileset)
-        self._held[name][at : at + DEF_SIZE] = definition.encode()
 
     # -- by file ------------------------------------------------------------
 
@@ -321,13 +226,9 @@ class Map16Tables:
         """The held bytes of one table."""
         return bytes(self._held[name])
 
-    def stock(self, name: str) -> bytes:
-        """The disassembly's bytes of one table."""
-        return self._stock[name]
-
     def set_file(self, name: str, data: bytes) -> None:
-        """Replace one table whole -- how the pipe blocks, which no tile
-        number reaches, are edited."""
+        """Replace one table whole -- how the pipe Map16 tiles, which no
+        Map16 number reaches, are edited."""
         if name not in self._held:
             raise Map16Error(f"no Map16 table called {name!r}")
         if len(data) != len(self._stock[name]):
@@ -337,28 +238,14 @@ class Map16Tables:
         self._held[name][:] = data
 
     @property
-    def changed_files(self) -> dict[str, bytes]:
-        """Every table that differs from what was loaded -- what a save
-        writes."""
-        return {
-            name: bytes(held)
-            for name, held in self._held.items()
-            if held != self._loaded[name]
-        }
-
-    @property
     def edited(self) -> tuple[str, ...]:
         """Every table that differs from the disassembly's -- what a save
         leaves in the overlay."""
-        return tuple(name for name in FILES if self.differs_from_stock(name))
-
-    def differs_from_stock(self, name: str) -> bool:
-        return self._held[name] != self._stock[name]
+        return tuple(name for name in FILES if self._held[name] != self._stock[name])
 
     def mark_saved(self) -> None:
-        """Take the held tables as what is now on disk, so
-        :attr:`changed_files` measures from the save."""
-        self._loaded = {name: bytes(held) for name, held in self._held.items()}
+        """A save leaves the held tables as they are: nothing here measures
+        from the last save, so there is nothing to record."""
 
     # -- over a cartridge ------------------------------------------------------
 

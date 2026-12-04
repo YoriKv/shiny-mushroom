@@ -1,16 +1,14 @@
 """A grid of same-sized cells painted from one image, with a selection ringed.
 
-The Map16 editor's two pickers -- the 512 blocks of a tileset and the 1024
-8x8 tiles of a level's VRAM -- are the same widget over a different cell
-size: a rectangle painted from a pre-rendered image, magnified whole rather
-than a widget per cell, with the panels' two-tone ring on the selection --
-one cell, or the rectangle of them a right drag grabbed -- a tint over the
-cells a caller marks, a blanking hatch over the ones it calls unused and a
-see-through hatch over the ones it calls spoken for -- a level's animated
-tiles, which the VRAM holds but no file gives. Painted for
-:mod:`shiny_mushroom.ui.palette_grid`'s reason: an item view's column count
-follows its width, and sixteen a row is the sheet's shape rather than the
-window's.
+The Map16 editor's VRAM picker -- the 1024 8x8 tiles of a level's VRAM under
+the attributes in hand -- is a rectangle painted from a pre-rendered image,
+magnified whole rather than a widget per cell, with the panels' two-tone
+ring on the selection -- one cell, or the rectangle of them a right drag
+grabbed -- and a see-through hatch over the cells a caller says are spoken
+for -- a level's animated tiles, which the VRAM holds but no file gives.
+Painted for :mod:`shiny_mushroom.ui.palette_grid`'s reason: an item view's
+column count follows its width, and sixteen a row is the sheet's shape
+rather than the window's.
 
 The widget owns no model. It is handed the image and the marks and hands
 back the index that was clicked.
@@ -20,26 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import (
-    QColor,
-    QImage,
-    QKeyEvent,
-    QMouseEvent,
-    QPainter,
-    QPaintEvent,
-    QRegion,
-)
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt, Signal
+from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import QWidget
 
-from shiny_mushroom.ui.gestures import RightGrab
-from shiny_mushroom.ui.hatching import hatch, hatch_unused
-from shiny_mushroom.ui.overlays import PLACING_COLOR
+from shiny_mushroom.tile_clipboard import GridStamp
+from shiny_mushroom.ui.gestures import RightGrab, grab_stamp
+from shiny_mushroom.ui.marks import PLACING_COLOR
 from shiny_mushroom.ui.ring import draw_ring
 from shiny_mushroom.ui.zoomed_grid import ZoomedGrid
-
-#: The tint over a marked cell, translucent enough to read the cell through.
-MARK_TINT = QColor(80, 160, 255, 70)
 
 
 class CellGrid(ZoomedGrid):
@@ -63,8 +50,6 @@ class CellGrid(ZoomedGrid):
     def __init__(self, columns: int, cell: int, parent: QWidget | None = None) -> None:
         super().__init__(columns, cell, parent=parent)
         self._image = QImage()
-        self._marked: frozenset[int] = frozenset()
-        self._unused: frozenset[int] = frozenset()
         self._spoken_for: frozenset[int] = frozenset()
         self._selected = -1
         #: The selection's size in cells: one by one for a picked cell, the
@@ -74,39 +59,25 @@ class CellGrid(ZoomedGrid):
         #: cells, exactly as the selection ring is: a grab is of cells, so
         #: nothing between two of them is worth showing.
         self._grab = RightGrab()
+        #: Where the right press landed, as Qt reported it: the pick a press
+        #: that never travels makes is aimed from here, fractions and all.
+        self._grab_at = QPointF()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     # -- what is shown --------------------------------------------------------
 
     def set_image(
-        self,
-        image: QImage,
-        count: int,
-        *,
-        marked: Collection[int] = (),
-        unused: Collection[int] = (),
-        spoken_for: Collection[int] = (),
+        self, image: QImage, count: int, *, spoken_for: Collection[int] = ()
     ) -> None:
         """Show ``image`` -- ``count`` cells of it, laid out as this grid is --
-        tinting ``marked`` cells, blanking ``unused`` ones and ruling
-        ``spoken_for`` ones with the *not yours to change* hatch, the picture
-        still readable under it."""
+        ruling ``spoken_for`` ones with the *not yours to change* hatch, the
+        picture still readable under it."""
         self._image = image
         self._count = count
-        self._marked = frozenset(marked)
-        self._unused = frozenset(unused)
         self._spoken_for = frozenset(spoken_for)
         if self._selected >= 0 and self._selection_last() >= count:
             self._selected, self._extent = -1, (1, 1)
         self._resized()
-
-    @property
-    def marked(self) -> frozenset[int]:
-        return self._marked
-
-    @property
-    def unused(self) -> frozenset[int]:
-        return self._unused
 
     @property
     def spoken_for(self) -> frozenset[int]:
@@ -145,10 +116,13 @@ class CellGrid(ZoomedGrid):
         width, height = self._extent
         return self._selected + (height - 1) * self._columns + width - 1
 
-    def _selection_rect(self) -> QRect | None:
+    def _selection_rect(self, physical: bool = False) -> QRect | None:
+        """The selection's cells in widget pixels -- or, ``physical``, in
+        the physical ones its ring is drawn on."""
         if not 0 <= self._selected < self._count:
             return None
-        return self.rect_of(self._selected).united(self.rect_of(self._selection_last()))
+        measure = self.device_rect_of if physical else self.rect_of
+        return measure(self._selected).united(measure(self._selection_last()))
 
     def _pick(self, index: int) -> None:
         if index == self._selected:
@@ -160,13 +134,14 @@ class CellGrid(ZoomedGrid):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if event.button() == Qt.MouseButton.LeftButton:
-            index = self.index_at(event.position().toPoint())
+            index = self.index_at(event.position())
             if index >= 0:
                 self._pick(index)
         elif event.button() == Qt.MouseButton.RightButton:
             # Tracked rather than answered: what the press turned into -- a
             # pick or a region grab -- is only visible at the release.
             self._grab.begin(event.position().toPoint())
+            self._grab_at = event.position()
             return
         super().mousePressEvent(event)
 
@@ -192,82 +167,74 @@ class CellGrid(ZoomedGrid):
         press, box = ended
         self.update()
         if box is None:
-            index = self.index_at(press)
+            index = self.index_at(self._grab_at)
             if index >= 0:
                 self.right_picked.emit(index)
             return
-        self._grab_region(self._snapped(box))
+        self._grab_region(box)
 
-    def _cell_at(self, point: QPoint) -> tuple[int, int]:
+    def _cell_at(self, point: QPoint | QPointF) -> tuple[int, int]:
         """The column and row under ``point``, clamped into the grid, so a
         drag that ran off it reaches the edge rather than past it."""
-        column = (point.x() - self._gutter) // self.scale
-        row = point.y() // self.scale
+        column, row = self.cell_at(point)
         return (
             max(0, min(column, self._columns - 1)),
             max(0, min(row, self.rows - 1)),
         )
 
-    def _snapped(self, box: QRect) -> QRect:
-        """``box`` grown to the whole cells its corners are in, each clamped
-        into the grid: a drag that ran off it reaches the edge rather than
-        past it."""
+    def _snapped_cells(self, box: QRect) -> QRect:
+        """``box`` (widget pixels) as the whole cells its corners are in, in
+        columns and rows, each corner clamped into the grid: a drag that ran
+        off it reaches the edge rather than past it."""
         ax, ay = self._cell_at(box.topLeft())
         bx, by = self._cell_at(box.bottomRight())
-        return self.rect_of(ay * self._columns + ax).united(
-            self.rect_of(by * self._columns + bx)
+        return QRect(QPoint(ax, ay), QPoint(bx, by))
+
+    def _cells_rect(self, cells: QRect, physical: bool = False) -> QRect:
+        """The columns and rows ``cells`` names, where they are drawn."""
+        measure = self.device_rect_of if physical else self.rect_of
+        return measure(cells.top() * self._columns + cells.left()).united(
+            measure(cells.bottom() * self._columns + cells.right())
         )
 
     def grab_rect(self) -> QRect | None:
-        """The whole cells the right drag in flight covers, or ``None``."""
+        """The whole cells the right drag in flight covers, in widget
+        pixels, or ``None``."""
         box = self._grab.box()
-        return None if box is None else self._snapped(box)
+        return None if box is None else self._cells_rect(self._snapped_cells(box))
 
     def _grab_region(self, box: QRect) -> None:
-        """Every cell ``box`` covers, as relative entries -- the grid's own
-        arithmetic, so the zoom cannot misplace a cell.
+        """Every cell ``box`` (widget pixels) covers, as relative entries --
+        :func:`~shiny_mushroom.ui.gestures.grab_stamp`'s spelling of the
+        editor-wide rule, so the offsets and the stamp's size are measured
+        over the cells the grid actually has, the short drag degrades to a
+        pick, and a box off the grid grabs nothing. The corners are mapped to
+        cells by :meth:`_cell_at`, the hit-test every other gesture here
+        takes, so the stamp is measured in columns and rows."""
+        cells = self._snapped_cells(box)
 
-        The box is clamped into the grid first: a drag past an edge grabs
-        what it covered, with the offsets and the stamp's size measured over
-        the surviving cells alone -- otherwise the entries would sit offset
-        from the pointer when placed, or declare a size the stamp does not
-        have. The same rule :meth:`TileGrid._region_within` keeps.
-        """
-        side = self._cell * self._zoom
-        rows = -(-self._count // self._columns)
-        left = max(box.left() // side, 0)
-        top = max(box.top() // side, 0)
-        right = min(box.right() // side, self._columns - 1)
-        bottom = min(box.bottom() // side, rows - 1)
-        entries: list[tuple[int, int, int]] = []
-        for dy in range(bottom - top + 1):
-            for dx in range(right - left + 1):
-                index = (top + dy) * self._columns + (left + dx)
-                if 0 <= index < self._count:
-                    entries.append((dx, dy, index))
-        if not entries:
-            return
-        if len(entries) == 1:
-            # One cell is not a region: the short drag degrades to the pick
-            # it started as -- the editor-wide rule, said here rather than
-            # by every listener.
-            self.right_picked.emit(entries[0][2])
-            return
-        width = max(dx for dx, _, _ in entries) + 1
-        height = max(dy for _, dy, _ in entries) + 1
-        # The region stays ringed: what is in hand is these cells, and the
-        # grid shows all of them rather than the one last clicked.
-        self.select_region(entries[0][2], width, height)
-        self.region_grabbed.emit(entries, width, height)
+        def index_at(column: int, row: int) -> int | None:
+            if not (0 <= column < self._columns and 0 <= row < self.rows):
+                return None
+            index = row * self._columns + column
+            return index if index < self._count else None
+
+        def pick(point: QPoint) -> None:
+            index = point.y() * self._columns + point.x()
+            if index < self._count:
+                self.right_picked.emit(index)
+
+        def arm(stamp: GridStamp) -> None:
+            entries = [(dx, dy, index) for dx, dy, index in stamp.entries]
+            # The region stays ringed: what is in hand is these cells, and
+            # the grid shows all of them rather than the one last clicked.
+            self.select_region(entries[0][2], stamp.width, stamp.height)
+            self.region_grabbed.emit(entries, stamp.width, stamp.height)
+
+        grab_stamp(cells, 1, index_at, pick, arm)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        steps = {
-            Qt.Key.Key_Left: -1,
-            Qt.Key.Key_Right: 1,
-            Qt.Key.Key_Up: -self._columns,
-            Qt.Key.Key_Down: self._columns,
-        }
-        by = steps.get(event.key())
+        by = self.arrow_step(event.key())
         if by is None or self._selected < 0:
             super().keyPressEvent(event)
             return
@@ -279,35 +246,23 @@ class CellGrid(ZoomedGrid):
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         if not self._image.isNull():
-            painter.drawImage(
-                QRect(
-                    0,
-                    0,
-                    self._image.width() * self._zoom,
-                    self._image.height() * self._zoom,
-                ),
-                self._image,
-            )
-        for index in self._marked:
-            painter.fillRect(self.rect_of(index), MARK_TINT)
-        for index in self._unused:
-            hatch_unused(painter, self.rect_of(index), self.palette())
+            self.draw_picture(painter, self._image)
         if self._spoken_for:
             # One region, one pass: the diagonals run on across a run of
             # cells rather than restarting at each, and the mark stays one
             # device pixel wide at every zoom.
-            region = QRegion()
-            for index in self._spoken_for:
-                region = region.united(self.rect_of(index))
-            hatch(painter, region)
-        held = self._selection_rect()
-        if held is not None:
-            draw_ring(painter, held)
-        band = self.grab_rect()
-        if band is not None:
-            draw_ring(painter, band, PLACING_COLOR)
+            self.hatch_cells(painter, self._spoken_for)
+        # The rings sit on the cells' edges, which on a scaled screen are
+        # whole physical pixels between logical ones: drawn in those.
+        with self.physical_painting(painter):
+            held = self._selection_rect(physical=True)
+            if held is not None:
+                draw_ring(painter, held)
+            box = self._grab.box()
+            if box is not None:
+                band = self._cells_rect(self._snapped_cells(box), physical=True)
+                draw_ring(painter, band, PLACING_COLOR)
 
 
-__all__ = ["MARK_TINT", "CellGrid"]
+__all__ = ["CellGrid"]

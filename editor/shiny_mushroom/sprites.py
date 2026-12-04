@@ -4,7 +4,7 @@ Positions and identities need no emulator. The sprite stream is three bytes per
 record and the arithmetic that turns one into a position is small -- it is the
 *appearance* that the cartridge only expresses as code, and that is not what
 this module is for. Everything here is derived from
-``ROUTINE_SMW_ParseLevelSpriteList`` and checked against the running cart: the
+``SMW_ParseLevelSpriteList`` and checked against the running cart: the
 pointer this resolves from matches the one the game puts in ``$7E00CE``, and the
 numbers it reads out are the ones that turn up in ``!RAM_SMW_NorSpr_SpriteID``.
 
@@ -26,7 +26,7 @@ reason this is a module rather than three lines at the call site:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -35,7 +35,6 @@ from shiny_mushroom import glyphs
 from shiny_mushroom.fields import (
     Field,
     Flags,
-    Number,
     choices,
     pairs,
     position_rows,
@@ -44,20 +43,16 @@ from shiny_mushroom.fields import (
     screen_row,
 )
 from shiny_mushroom.hexnum import hexnum, hexspot
-from shiny_mushroom.level import (
+from shiny_mushroom.level_geometry import (
     ANY_SHAPE,
     BLOCK,
-    BYTES_PER_TILE,
-    COLORS_PER_ROW,
     SCREEN_COLUMNS,
     TILE,
     Geometry,
-    Raster,
-    palette,
 )
 from shiny_mushroom.metadata import SPRITES
-from shiny_mushroom.rom_patches import PlayerPosition
 from shiny_mushroom.sprite_art import CUSTOM_ART_BASE
+from smw_tools.sprite_code import is_custom_record
 
 if TYPE_CHECKING:
     # An annotation only: this module reads the sprite stream and never
@@ -120,6 +115,31 @@ GOAL_EXITS = (
     (2, "Yoshi's Island, no exit"),
     (3, "Exit 4"),
 )
+
+#: What each scroll command makes of its scroll type -- the six bits of its
+#: record the loader keeps for it (:func:`_scroll_type`) -- as the choices its
+#: panel offers. Read off each command's init routine in the scroll dispatch
+#: table, ``Ptrs05BCF0``: the ones listed index a table of their own by the
+#: type, and the number of entries in that table is the number of types the
+#: command has. A command absent here never reads the type at all --
+#: ``NorSpr0EC``, ``0ED``, ``0EE``, ``0F0``, ``0F2`` and ``0F4`` load one fixed
+#: behaviour -- so its panel offers no field for it.
+#:
+#: The names are the disassembly's own where its tables say more than an
+#: ordinal, and an ordinal where they do not: ``NorSpr0F3``'s two entries pick
+#: a maximum speed of ``$80`` or ``$100`` sub-pixels, and the rest pick a path,
+#: a range or a pair of timers that the tables number and nothing names.
+SCROLL_TYPES: dict[int, tuple[tuple[int, str], ...]] = {
+    0xE7: tuple((n, f"Auto-scroll {n + 1}") for n in range(5)),
+    0xE8: tuple((n, f"Auto-scroll {n + 1}") for n in range(5)),
+    0xE9: tuple((n, f"Layer 2 smash {n + 1}") for n in range(3)),
+    0xEA: tuple((n, f"Layer 2 scroll {n + 1}") for n in range(5)),
+    0xEB: tuple((n, f"Type {n}") for n in range(2)),
+    0xEF: tuple((n, f"Layer 2 sideways scroll {n + 1}") for n in range(2)),
+    0xF1: tuple((n, f"Type {n}") for n in range(4)),
+    0xF3: ((0, "Slow"), (1, "Fast")),
+    0xF5: tuple((n, f"Layer 2 sink or rise {n + 1}") for n in range(3)),
+}
 
 #: The numbers inside those ranges that the loader intercepts first, each one a
 #: routine that loads several sprites at once rather than the one the record
@@ -339,6 +359,38 @@ def name_of(number: int) -> str:
     return SPRITES.scroll.get(number, UNKNOWN)
 
 
+#: The rows a horizontal level's sprite record can name on its own: five
+#: bits. A level whose sprite header carries :data:`NEW_LIST` reaches the
+#: rows past them through the list's vertical base, in units of this many
+#: rows; one whose header does not keeps its sprites in the first thirty-two
+#: however tall it is. A vertical level counts rows by screens and is not
+#: bounded by this.
+SPRITE_ROWS = 32
+
+#: The sprite header's bits. ``NEW_LIST`` is Lunar Magic's list format,
+#: which the ``level-dimensions`` feature reads: an ``$FF`` in the list is
+#: then a command rather than its end -- ``$FF $00``-``$7F`` sets the
+#: vertical base for the records after it, ``$FF $FE`` ends the list and
+#: ``$FF $FF`` is a record whose first byte is ``$FF``. The stock game reads
+#: the bit as part of the memory setting, which the feature masks to five
+#: bits as Lunar Magic does.
+BUOYANCY = 0x80
+BUOYANCY_LAYER2 = 0x40
+NEW_LIST = 0x20
+MEMORY_MASK = 0x1F
+LIST_END = 0xFE
+LIST_BASE_MAX = 0x7F
+
+
+def sprite_shape(shape: Geometry, deep: bool = False) -> Geometry:
+    """``shape`` as a sprite may be placed in it: a horizontal level's rows
+    held to :data:`SPRITE_ROWS`, unless ``deep`` -- the level's list format
+    reaches the rest."""
+    if deep or shape.vertical or shape.rows <= SPRITE_ROWS:
+        return shape
+    return replace(shape, rows=SPRITE_ROWS)
+
+
 @dataclass(frozen=True)
 class Sprite:
     """One record, placed."""
@@ -380,6 +432,21 @@ class Sprite:
     #: way for one record, and on a stock cartridge the bit is position that
     #: deletes the sprite, not a meaning.
     custom_capable: bool = False
+
+    #: Whether the level's sprite list reaches the rows past the thirty-two a
+    #: record names on its own -- its header carries :data:`NEW_LIST`. A
+    #: property of the record for the reason :attr:`custom_capable` is: a
+    #: reparse has to answer the way the first read did, and the bound a
+    #: placement keeps to follows it.
+    deep: bool = False
+
+    #: Whether the level this record was read from is vertical, which decides
+    #: which of its two block coordinates its first byte's high nibble is --
+    #: the column there, the row in a horizontal level. Stamped at the parse
+    #: for the reason :attr:`deep` is; it only ever matters to a scroll
+    #: command, whose nibble is its scroll type rather than a position, and
+    #: which is drawn with that nibble held out of the block (:attr:`block`).
+    vertical: bool = False
 
     #: The extra bytes a custom record carries behind its three, as many as
     #: the sprite's metadata declares -- the loader's own stride, consumed
@@ -444,13 +511,47 @@ class Sprite:
         """
         return self.kind is not SpriteKind.COMMAND
 
+    @property
+    def block(self) -> tuple[int, int]:
+        """The block this record is drawn at, and hit-tested at.
+
+        An ordinary sprite's is its position. A scroll command's is its
+        position with the scroll type held out of it: the low nibble of its
+        across axis -- the row in a horizontal level, the column in a
+        vertical one (:attr:`vertical`) -- is the type, not a coordinate, so a
+        command drawn at the record's raw block would move down the level
+        every time its type was changed. The rest of the axis is kept, since
+        it is the record's and nothing reads it as the type.
+        """
+        if self.kind is not SpriteKind.COMMAND:
+            return self.column, self.row
+        if self.vertical:
+            return self.column & ~0x0F, self.row
+        return self.column, self.row & ~0x0F
+
     def placed_at(self, column: int, row: int, shape: Geometry) -> Sprite:
         """This sprite with its block moved to ``(column, row)``.
 
         The screen goes with it, for the reason an object's does: a record's
         screen is not an independent field but which screen the position falls
-        on, and ``shape`` decides which axis is counted.
+        on, and ``shape`` decides which axis is counted. In a horizontal level
+        the row is held to the thirty-two a sprite's record can name
+        (:data:`SPRITE_ROWS`) unless the level's list reaches further
+        (:attr:`deep`): a row past them would otherwise wrap in the five bits
+        and land the sprite somewhere else.
+
+        A scroll command keeps its scroll type: the nibble of the across axis
+        the type lives in is the record's, not the target's, so a command
+        placed by a click lands on the click's screen with the type it had
+        rather than one read off where the click fell -- see :attr:`block`.
         """
+        if not shape.vertical and not self.deep:
+            row = min(row, SPRITE_ROWS - 1)
+        if self.kind is SpriteKind.COMMAND:
+            if shape.vertical:
+                column = (column & ~0x0F) | (self.column & 0x0F)
+            else:
+                row = (row & ~0x0F) | (self.row & 0x0F)
         return replace(
             self, column=column, row=row, screen=shape.screen_of(column, row)
         )
@@ -470,7 +571,7 @@ class Sprite:
         sits -- and nothing else, because everything else the record says is a
         row below it.
         """
-        return f"{hexnum(self.number)} {self.name} - {hexspot(self.column, self.row)}"
+        return f"{hexnum(self.number)} {self.name} - {hexspot(*self.block)}"
 
     def properties(self, shape: Geometry | None = None) -> list[tuple[str, str]]:
         """Every field of the record, as label/value pairs.
@@ -498,6 +599,10 @@ class Sprite:
         **The extra bits are position on this cartridge and are not offered as
         their own row.** Only the goal tape reads them, and it gets a row named
         for what it reads them as.
+
+        **A scroll command's row is its scroll type**, offered as the choice
+        of behaviours that command has (:data:`SCROLL_TYPES`), and not at all
+        for a command that reads none.
         """
         rows: list[Field] = [
             Field(
@@ -519,7 +624,7 @@ class Sprite:
             ),
         ]
         if self.movable:
-            rows += position_rows(shape)
+            rows += position_rows(sprite_shape(shape, self.deep))
             # The extra bits are not offered beside the position, because on
             # this cartridge they *are* position: the loader masks byte 0 with
             # $0D and they land in the sprite's Y high byte, where SubOffscreen
@@ -565,18 +670,25 @@ class Sprite:
                         "3 has no event on the shipped overworld.",
                     )
                 )
-        else:
+        elif self.number in SCROLL_TYPES:
             # A scroll command spends the bits a position and the extra bits
             # would use on one field, the layer's scroll type, so the position
-            # rows are replaced by this one rather than shown beside it.
+            # rows are replaced by this one rather than shown beside it -- and
+            # only for a command that reads the type; the others load one
+            # behaviour whatever the bits hold, and a field over them would be
+            # a choice that changes nothing. The list is the command's own
+            # (:data:`SCROLL_TYPES`), and a value past it -- a record placed
+            # by an editor that wrote a position into these bits -- stays
+            # selectable as its number, as an unlisted sprite number does.
             rows.append(
                 Field(
                     key="scroll-type",
                     label="Scroll type",
-                    kind=Number(0x00, 0x3F, hexadecimal=True),
+                    kind=choices(SCROLL_TYPES[self.number]),
                     read=lambda spr: _scroll_type(spr, shape),
                     write=lambda spr, value: _write_scroll_type(spr, value, shape),
-                    hint="Which scrolling behaviour this command sets for its layer.",
+                    hint="Which of this command's scrolling behaviours it "
+                    "sets for its layer.",
                 )
             )
         rows += record_rows("Sprite")
@@ -622,12 +734,86 @@ def _write_scroll_type(sprite: Sprite, value: int, shape: Geometry) -> Sprite:
     return replace(moved, extra_bits=value & 0x03)
 
 
+def _walk(
+    stream: bytes, start: int, counts: Mapping[int, int], list_format: bool
+) -> Generator[tuple[int, int], None, int]:
+    """Each record of the stream at ``start`` as ``(offset, base)``, and where
+    the stream ends as the generator's return value.
+
+    The one walk of a sprite stream, so where a record sits, which rows its
+    list has reached and where the stream stops can never come from two
+    readings of the same bytes. ``offset`` is the record's first byte and
+    ``base`` the list's vertical base in rows; the end is one past the
+    terminator, or where the walk gave up on bytes that hold none.
+    """
+    deep = list_format and len(stream) > start and bool(stream[start] & NEW_LIST)
+    base = 0
+    cursor = start + 1  # past the header byte: memory setting and buoyancy
+    for _ in range(MAX_RECORDS):
+        if cursor >= len(stream):
+            return cursor
+        if stream[cursor] == TERMINATOR:
+            if not deep:
+                return cursor + 1
+            if cursor + 1 >= len(stream):
+                return cursor + 1
+            # A command: the base, the end, or the escape for a record whose
+            # own first byte is $FF -- which is then read as that record,
+            # from its first byte on.
+            command = stream[cursor + 1]
+            if command == LIST_END:
+                return cursor + 2
+            if command != TERMINATOR:
+                # The base's seven bits, as the cartridge reads them: its
+                # `ASL` into the Y high byte drops the eighth, so a byte the
+                # format reserves ($80-$FD) reads as the base below it.
+                base = (command & LIST_BASE_MAX) * SPRITE_ROWS
+                cursor += 2
+                continue
+            cursor += 1
+        if cursor + RECORD_SIZE > len(stream):
+            return cursor
+        yield cursor, base
+        first, number = stream[cursor], stream[cursor + 2]
+        cursor += RECORD_SIZE
+        if counts and is_custom_record(first, number):
+            # A custom record's extra bytes, stepped over exactly as the
+            # loader's stride does.
+            cursor += counts.get(number, 0)
+    return cursor
+
+
+def sprite_records(
+    stream: bytes, counts: Mapping[int, int] = {}, list_format: bool = False
+) -> Iterator[tuple[int, int]]:
+    """Each record of a sprite stream, in order, as ``(offset, base)``.
+
+    ``counts`` is the custom sprites' extra-byte stride -- empty where the
+    cartridge reads no custom bit -- and ``list_format`` whether it reads the
+    header's bit 5 as Lunar Magic's list format.
+    """
+    yield from _walk(stream, 0, counts, list_format)
+
+
+def stream_end(
+    image: bytes, start: int, counts: Mapping[int, int] = {}, list_format: bool = False
+) -> int:
+    """One past the last byte of the sprite stream at ``start`` in ``image``."""
+    walk = _walk(image, start, counts, list_format)
+    while True:
+        try:
+            next(walk)
+        except StopIteration as done:
+            return done.value
+
+
 def parse_sprites(
     stream: bytes,
     shape: Geometry,
     custom_sprites: bool = False,
     extra_counts: Mapping[int, int] = {},
     custom_names: Mapping[int, str] = {},
+    list_format: bool = False,
 ) -> list[Sprite]:
     """Read a sprite stream into placed sprites.
 
@@ -643,34 +829,35 @@ def parse_sprites(
     ``custom_names`` is what the project calls each custom number, stamped
     onto the records the bit marks so everything derived from one -- the
     status bar, the properties heading, the create panel's key -- says the
-    project's own word for it.
+    project's own word for it. ``list_format`` says whether the cartridge
+    reads the header's bit 5 as Lunar Magic's list format -- the
+    ``level-dimensions`` feature on a base whose loader is the game's own;
+    the stock game reads the bit as part of the memory setting, and the
+    stream is then three-byte records to the first ``$FF`` whatever the
+    header holds.
     """
     sprites = []
-    cursor = 1  # past the header byte: memory setting and buoyancy, not a record
-    while cursor + RECORD_SIZE <= len(stream) and len(sprites) < MAX_RECORDS:
-        record = stream[cursor : cursor + RECORD_SIZE]
+    deep = list_format and bool(stream and stream[0] & NEW_LIST)
+    stride = extra_counts if custom_sprites else {}
+    for offset, base in sprite_records(stream, stride, list_format):
+        record = stream[offset : offset + RECORD_SIZE]
         first, second, number = record
-        if first == TERMINATOR:
-            break
-        offset = cursor
-        cursor += RECORD_SIZE
         extra = b""
         named = ""
-        if (
-            custom_sprites
-            and first & 0x08
-            and number < FIRST_SHOOTER
-            and number != GOAL_TAPE
-        ):
+        if custom_sprites and is_custom_record(first, number):
             held = extra_counts.get(number, 0)
-            extra = stream[cursor : cursor + held]
-            cursor += held
+            extra = stream[offset + RECORD_SIZE : offset + RECORD_SIZE + held]
             named = custom_names.get(number, "")
 
         screen = (second & 0x0F) | ((first << 3) & 0x10)
         along = screen * SCREEN_COLUMNS + (second >> 4)
         # Bit 0 only. Bits 2-3 are the extra bits, riding in the same byte.
         across = (first >> 4) | ((first & 0x01) << 4)
+        # The list's vertical base reaches the rows past the five bits, in a
+        # horizontal level; a vertical one counts rows by screens and the
+        # loader's base is meaningless there, so it is not applied.
+        if not shape.vertical:
+            across += base
         column, row = (across, along) if shape.vertical else (along, across)
         sprites.append(
             Sprite(
@@ -685,12 +872,16 @@ def parse_sprites(
                 custom_capable=custom_sprites,
                 extra_bytes=extra,
                 custom_name=named,
+                deep=deep,
+                vertical=shape.vertical,
             )
         )
     return sprites
 
 
-def encode_sprites(sprites: Iterable[Sprite], shape: Geometry, header: int) -> bytes:
+def encode_sprites(
+    sprites: Iterable[Sprite], shape: Geometry, header: int, list_format: bool = False
+) -> bytes:
     """Write placed sprites back out as a sprite stream, header and terminator.
 
     The exact inverse of :func:`parse_sprites` for a stream nobody has edited:
@@ -700,27 +891,42 @@ def encode_sprites(sprites: Iterable[Sprite], shape: Geometry, header: int) -> b
     that goes in is the list that comes out, record for record, and a caller can
     zip its own identities back on by position.
 
-    ``header`` is the byte the stream opens with: the sprite memory setting and
-    the buoyancy flag, neither of which is a record and neither of which this
-    module reads. Passed through so a stream can be rewritten without the caller
-    having to know what is in it.
+    ``header`` is the byte the stream opens with: the sprite memory setting,
+    the buoyancy flags and the list-format bit. Not a record; read here for
+    :data:`NEW_LIST` alone, which with ``list_format`` decides whether the
+    stream carries base commands, and passed through otherwise so a stream can
+    be rewritten without the caller having to know what is in it.
 
     Raises :class:`UnencodableSprite` for the one placement the format cannot
     hold -- see the exception.
     """
     stream = bytearray((header,))
+    deep = list_format and bool(header & NEW_LIST)
+    base = 0
     for sprite in sprites:
-        stream += _sprite_bytes(sprite, shape)
+        if deep and not shape.vertical:
+            # The vertical base the record needs: the unit of thirty-two
+            # rows its row is in, set by a command where it changes.
+            wanted = (sprite.row // SPRITE_ROWS) * SPRITE_ROWS
+            if wanted != base:
+                stream += bytes((TERMINATOR, wanted // SPRITE_ROWS))
+                base = wanted
+        record = _sprite_bytes(sprite, shape, escape=deep)
+        if deep and record[0] == TERMINATOR:
+            stream.append(TERMINATOR)  # the escape: an $FF that is a record
+        stream += record
         # The record's own extra bytes, behind its three -- the loader's
         # stride for a custom number that declares any. What the record
         # holds is what goes back out; keeping them to the declared count is
         # the document's business, at the moment the count is a question.
         stream += sprite.extra_bytes
     stream.append(TERMINATOR)
+    if deep:
+        stream.append(LIST_END)
     return bytes(stream)
 
 
-def _sprite_bytes(sprite: Sprite, shape: Geometry) -> bytes:
+def _sprite_bytes(sprite: Sprite, shape: Geometry, escape: bool = False) -> bytes:
     """One sprite as its three bytes.
 
     Every field lands back in the bits :func:`parse_sprites` reads it out of,
@@ -739,7 +945,7 @@ def _sprite_bytes(sprite: Sprite, shape: Geometry) -> bytes:
         | (((screen >> 4) & 0x01) << 1)
         | ((sprite.extra_bits & 0x03) << 2)
     )
-    if first == TERMINATOR:
+    if first == TERMINATOR and not escape:
         raise UnencodableSprite(
             f"a sprite at {hexspot(sprite.column, sprite.row)} with extra "
             f"bits {sprite.extra_bits} would end the stream where it stands"
@@ -783,7 +989,8 @@ def bounds(sprite: Sprite, art: Mapping[int, tuple[SpriteTile, ...]]) -> Bounds:
     does something, whether or not anything is drawn for it.
     """
     tiles, _ = artwork(sprite.art_key, art)
-    return _extent(tiles).at(sprite.column * BLOCK, sprite.row * BLOCK)
+    column, row = sprite.block
+    return _extent(tiles).at(column * BLOCK, row * BLOCK)
 
 
 def _extent(tiles: Sequence[SpriteTile]) -> Bounds:
@@ -868,339 +1075,3 @@ def at(
     draw on top."""
     stack = stack_at(sprites, x, y, art)
     return stack[0] if stack else None
-
-
-# -- drawing what they look like ---------------------------------------------
-
-#: OBJ tiles start at VRAM word ``$6000``, set once at reset -- so byte
-#: ``$C000``, and a sprite tile number indexes 32 bytes at a time from there.
-#: The four OBJ slots SP1-SP4 are consecutive from it, which is why one base
-#: plus the tile number covers all of them.
-OBJ_VRAM_BASE = 0xC000
-
-#: A 16x16 object is four tiles: ``n`` and ``n+1`` side by side, ``n+16`` and
-#: ``n+17`` beneath them -- the next row of a 16-wide grid, not the next two
-#: numbers.
-LARGE_QUADRANTS = ((0, 0, 0), (TILE, 0, 1), (0, TILE, 16), (TILE, TILE, 17))
-
-
-@dataclass(frozen=True)
-class SpritePlane:
-    """Every pixel a level's sprites paint, decoded once and kept.
-
-    A **run** is one horizontal stretch of opaque pixels, as the byte offset it
-    starts at in a raster of this size and the colours to write there. Laying
-    the sprites over a picture is then a few thousand slice assignments rather
-    than a 4bpp decode of every tile: measured on level ``$105``, 14 ms of
-    compositing becomes well under one.
-
-    That is what makes a repaint affordable. Every repaint lays the whole plane
-    down again -- a block that moved can sit under a sprite, so patching around
-    them would leave holes -- but a sprite's artwork is a *capture* of one frame
-    of its drawing code and does not move between repaints, so decoding it again
-    each time would cost more than the level itself.
-
-    The size is carried so a plane cannot be laid over a picture it was not
-    measured for: the offsets are absolute, and a level that changed shape
-    underneath them would paint its sprites into the wrong rows.
-
-    :attr:`markers` is a **second pass, laid down after the first**, and holds
-    what the *editor* draws rather than what the game does: the glyphs, and the
-    hidden sprites revealed at half strength. Both are annotations. A spawner's
-    glyph is not in the level's picture at any point, and a hidden mushroom is
-    the picture of something the game is deliberately not showing -- so letting
-    a Koopa recorded after either one bury it hides the very thing the mark
-    exists to point at. They go on top, and among themselves they keep record
-    order.
-
-    Both passes are **pure writes**, which is what keeps laying a plane down a
-    few thousand slice assignments and makes it idempotent: the same plane over
-    the same picture twice leaves what it left once. Half strength is therefore
-    a **stipple**, decided at decode time rather than blended at paint time:
-    every other pixel of it is simply left out, and what is underneath shows
-    between them. Zoomed out that averages to the 50% it stands for; at 1:1 it
-    reads as a ghost.
-    """
-
-    width: int
-    height: int
-
-    #: What the cartridge draws, in record order.
-    runs: tuple[tuple[int, bytes], ...]
-
-    #: What the editor draws over it: glyphs and hidden sprites.
-    markers: tuple[tuple[int, bytes], ...] = ()
-
-
-def plane(
-    width: int,
-    height: int,
-    sprites: list[Sprite],
-    art: Mapping[int, tuple[SpriteTile, ...]],
-    vram: bytes,
-    cgram: bytes,
-) -> SpritePlane:
-    """Decode what every sprite in ``sprites`` paints, in drawing order.
-
-    Transparent pixels are *left out* rather than filled: a sprite stands in
-    front of the level, so colour 0 has to show the tiles behind it. That is the
-    one way this differs from drawing a background tile, and doing it the
-    background way would box every sprite in its own rectangle of backdrop.
-
-    Three things can be drawn for a record, in this order of preference:
-
-    - **its own artwork**, wherever the probe captured any. In record order,
-      with the rest of the level's sprites, because that is the game's picture
-      and its depth is the game's business;
-    - **its revealed form**, stippled, where the game draws nothing until
-      something reveals it -- see :func:`artwork`;
-    - **a glyph**, where there is nothing honest to draw at all -- see
-      :mod:`shiny_mushroom.glyphs`.
-
-    The last two are the editor's marks rather than the level's picture, so they
-    go into :attr:`SpritePlane.markers` and are laid over all of it. Both point
-    at something that would otherwise be invisible, and a mark another sprite is
-    allowed to bury does not do that job.
-    """
-    runs: list[tuple[int, bytes]] = []
-    markers: list[tuple[int, bytes]] = []
-    colors = palette(cgram)
-    for sprite in sprites:
-        origin_x = sprite.column * BLOCK
-        origin_y = sprite.row * BLOCK
-        tiles, hidden = artwork(sprite.art_key, art)
-        if not tiles:
-            glyphs.draw(
-                markers,
-                width,
-                height,
-                origin_x,
-                origin_y,
-                GLYPHS[sprite.kind],
-                f"{sprite.number:02X}",
-            )
-            continue
-        into = markers if hidden else runs
-        for tile in _back_to_front(tiles):
-            _tile_runs(
-                into,
-                width,
-                height,
-                tile,
-                origin_x + tile.x,
-                origin_y + tile.y,
-                vram,
-                colors,
-                stipple=hidden,
-            )
-    return SpritePlane(width, height, tuple(runs), tuple(markers))
-
-
-def player_plane(
-    width: int,
-    height: int,
-    tiles: Iterable[SpriteTile],
-    at: PlayerPosition,
-    vram: bytes,
-    cgram: bytes,
-) -> SpritePlane:
-    """What the player paints, positioned at ``at``.
-
-    The same decode as :func:`plane`, for one figure at an arbitrary pixel
-    rather than for a list of sprites at their records' positions -- which is
-    what a start marker is.
-
-    A :class:`~shiny_mushroom.rom_patches.PlayerPosition` and not a floor: the tiles
-    are laid down at the offsets they were captured at, measured against that
-    same position, which is what the game's drawing routine did with them. So
-    the figure lands where the game would put it without this having to know how
-    tall he is -- and a big or crouching Mario would come out right unchanged.
-
-    **Its VRAM and CGRAM are the capture's, not the level's.** The player's
-    tiles are DMA'd per frame and a level's VRAM is read before that happens, so
-    passing a snapshot's memories here draws whatever else is at those tile
-    numbers -- see :class:`~shiny_mushroom.sprite_art.PlayerArt`.
-    """
-    tiles = tuple(tiles)
-    if not tiles:
-        return SpritePlane(width, height, ())
-    colors = palette(cgram)
-    runs: list[tuple[int, bytes]] = []
-    for tile in _back_to_front(tiles):
-        _tile_runs(
-            runs, width, height, tile, at.x + tile.x, at.y + tile.y, vram, colors
-        )
-    return SpritePlane(width, height, tuple(runs))
-
-
-def player_bounds(tiles: Iterable[SpriteTile], at: PlayerPosition) -> Bounds:
-    """The box :func:`player_plane` would paint into, for the same arguments."""
-    return _extent(tuple(tiles)).at(at.x, at.y)
-
-
-def paint(raster: Raster, sprite_plane: SpritePlane) -> Raster:
-    """``raster`` with a plane's pixels laid over it, in the order it holds
-    them -- so a sprite recorded later covers one recorded earlier."""
-    pixels = bytearray(raster.pixels)
-    paint_into(pixels, raster.width, raster.height, sprite_plane)
-    return Raster(raster.width, raster.height, bytes(pixels))
-
-
-def paint_into(
-    pixels: bytearray, width: int, height: int, sprite_plane: SpritePlane
-) -> None:
-    """The same, into a buffer that is already there.
-
-    For anything drawing repeatedly: a picture of a whole level is megabytes,
-    and :func:`paint` copies it twice -- once to work on and once to hand back.
-    A repaint that only rewrites the blocks an edit moved would spend all of its
-    time in those copies rather than in the drawing.
-
-    The game's picture first, then the editor's marks over it -- see
-    :class:`SpritePlane`. Every run of both is a slice assignment, hidden
-    sprites included, so laying the same plane down twice leaves the picture
-    laying it down once did. `ui.picture.Picture` depends on that: it re-lays
-    the whole plane on every repaint, over a buffer where only the blocks an
-    edit moved have been redrawn.
-    """
-    if (sprite_plane.width, sprite_plane.height) != (width, height):
-        raise ValueError(
-            f"a {sprite_plane.width}x{sprite_plane.height} sprite plane cannot be "
-            f"laid over a {width}x{height} picture"
-        )
-    for offset, run in (*sprite_plane.runs, *sprite_plane.markers):
-        pixels[offset : offset + len(run)] = run
-
-
-def drawn(
-    raster: Raster,
-    sprites: list[Sprite],
-    art: Mapping[int, tuple[SpriteTile, ...]],
-    vram: bytes,
-    cgram: bytes,
-) -> Raster:
-    """``raster`` with each sprite's captured artwork composited onto it.
-
-    Decode and lay down in one call, for a picture drawn once. Anything drawing
-    the same sprites repeatedly should keep the :func:`plane` and :func:`paint`
-    it instead.
-    """
-    return paint(raster, plane(raster.width, raster.height, sprites, art, vram, cgram))
-
-
-def _back_to_front(
-    tiles: tuple[SpriteTile, ...],
-) -> tuple[SpriteTile, ...]:
-    """One sprite's captured tiles in the order they have to be painted.
-
-    A capture holds them in ascending OAM object index, which is the order the
-    game's own drawing code wrote them -- and on the SNES **a lower OAM index
-    draws in front**. Painting is the other way round, last write wins, so a
-    sprite laid down in capture order is assembled inside out: whatever it
-    considers hindmost ends up on top.
-
-    That is not a subtle wrongness. Big Boo's face is the first three objects
-    its routine writes and its body the seventeen after them, so painting
-    forwards loses the face entirely; a Wiggler's head is object 1 and its
-    segments 2-5, so it is buried by its own tail.
-
-    Only within one sprite. Which of two *different* sprites is in front is
-    decided by the level's record order -- see :func:`plane` -- because a
-    capture drives each one through the same slot and so cannot compare them.
-    """
-    return tuple(reversed(tiles))
-
-
-def _tile_runs(
-    runs: list[tuple[int, bytes]],
-    width: int,
-    height: int,
-    tile: SpriteTile,
-    left: int,
-    top: int,
-    vram: bytes,
-    colors: Sequence[bytes],
-    stipple: bool = False,
-) -> None:
-    quadrants = LARGE_QUADRANTS if tile.large else ((0, 0, 0),)
-    row_base = tile.palette * COLORS_PER_ROW
-    for dx, dy, step in quadrants:
-        # A flip mirrors the arrangement of the four quadrants as well as the
-        # pixels inside each one; doing only the second leaves a 16x16 sprite
-        # facing the right way but assembled inside out.
-        x = (TILE - dx) if (tile.large and tile.x_flip) else dx
-        y = (TILE - dy) if (tile.large and tile.y_flip) else dy
-        _quadrant_runs(
-            runs,
-            width,
-            height,
-            (tile.tile + step) & 0x1FF,
-            left + x,
-            top + y,
-            vram,
-            colors,
-            row_base,
-            tile.x_flip,
-            tile.y_flip,
-            stipple,
-        )
-
-
-def _quadrant_runs(
-    runs: list[tuple[int, bytes]],
-    width: int,
-    height: int,
-    number: int,
-    left: int,
-    top: int,
-    vram: bytes,
-    colors: Sequence[bytes],
-    row_base: int,
-    x_flip: bool,
-    y_flip: bool,
-    stipple: bool = False,
-) -> None:
-    """One 8x8 tile's opaque pixels, as runs. A row that is opaque throughout is
-    one run; a gap of colour 0 ends the run and starts another.
-
-    ``stipple`` drops every other pixel, on a checkerboard measured in the
-    picture's own coordinates so that the pattern stays aligned across the tiles
-    of one sprite instead of restarting four times inside a 16x16. It is how a
-    hidden sprite is drawn at half strength -- see :class:`SpritePlane`.
-    """
-    base = OBJ_VRAM_BASE + number * BYTES_PER_TILE
-    planes = vram[base : base + BYTES_PER_TILE]
-    if len(planes) < BYTES_PER_TILE:
-        return
-    stride = width * 3
-    for row in range(TILE):
-        source = TILE - 1 - row if y_flip else row
-        plane0, plane1 = planes[source * 2], planes[source * 2 + 1]
-        plane2, plane3 = planes[16 + source * 2], planes[16 + source * 2 + 1]
-        y = top + row
-        if not 0 <= y < height:
-            continue
-        run: list[bytes] = []
-        start = 0
-        for column in range(TILE):
-            bit = column if x_flip else TILE - 1 - column
-            index = (
-                ((plane0 >> bit) & 1)
-                | (((plane1 >> bit) & 1) << 1)
-                | (((plane2 >> bit) & 1) << 2)
-                | (((plane3 >> bit) & 1) << 3)
-            )
-            x = left + column
-            # Transparent lets the level show through, off the edge is not in
-            # the picture at all, and a stippled pixel is deliberately one of
-            # the gaps. Each ends the run being gathered.
-            if not index or not 0 <= x < width or (stipple and (x + y) & 1):
-                if run:
-                    runs.append((start, b"".join(run)))
-                    run = []
-                continue
-            if not run:
-                start = y * stride + x * 3
-            run.append(colors[row_base + index])
-        if run:
-            runs.append((start, b"".join(run)))

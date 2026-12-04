@@ -5,22 +5,31 @@ is in it -- how many screens long it is, which graphics and palettes it loads,
 what the music is, how long you have. The object stream says what a level
 *contains*; this says what kind of level it is.
 
-Qt-free, like the object model: a field is a slice of a byte with a name, and
-turning that into a row of widgets is the dialog's job. Keeping the two apart is
-what lets the arithmetic -- which bits, which order, which value is stored one
-less than it means -- be tested by reading bytes back.
+Qt-free, like the object model: :class:`Header` is the five bytes as a
+:class:`~shiny_mushroom.fields.ByteRecord` and :func:`fields` the thirteen
+descriptors over it, each a run of bits in one byte with a name, exactly as
+the secondary header and the other per-level tables are modelled. Turning a
+field into a row of widgets is the dialog's job, through the same factory
+every other record's rows go through. Keeping the two apart is what lets the
+arithmetic -- which bits, which order, which value is stored one less than it
+means -- be tested by reading bytes back.
 
 Fields are named and bounded from the parser in the disassembly's
 ``SMW_LoadLevelHeader``. Where a value is one of a small set the game names
 itself, the names come from the table it indexes; where it is not, the field is
 a number and says so rather than inventing prose for it.
+
+Most readers hold five bytes and no record -- a level document, a snapshot, a
+cartridge image -- and ask for one field: :func:`field_value`,
+:func:`field_text` and :func:`with_field` are those bytes-in, bytes-out faces.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
-from shiny_mushroom.hexnum import hexbytes
+from shiny_mushroom.fields import BitField, ByteRecord, Choice, Choices, bit_field
 from shiny_mushroom.metadata import OBJECTS
 
 #: Bytes in a level header.
@@ -139,189 +148,183 @@ LAYER2_IMAGE_MODES = frozenset(
 
 
 @dataclass(frozen=True)
-class HeaderField:
-    """One field: a run of bits in one header byte, named."""
+class Header(ByteRecord):
+    """The five bytes as a record, for the fields to read and write."""
 
-    key: str
-    name: str
-    byte: int
-    shift: int
-    bits: int
-    description: str
-
-    #: Value names, when the field selects one of a set the game itself names.
-    #: There is one per value the bits can hold, so every value has a name and
-    #: a dropdown over them can show any header.
-    #:
-    #: ``None`` means the value is a number and the editor shows it as one --
-    #: which is the honest answer for the palette indices and the item memory,
-    #: whose meaning is a table of colours or a rule rather than a word.
-    choices: tuple[str, ...] | None = None
-
-    #: What the stored value is short of the value that is meant. The screen
-    #: count is stored minus one, so a one-screen level stores zero.
-    offset: int = 0
-
-    @property
-    def mask(self) -> int:
-        return ((1 << self.bits) - 1) << self.shift
-
-    @property
-    def minimum(self) -> int:
-        return self.offset
-
-    @property
-    def maximum(self) -> int:
-        return ((1 << self.bits) - 1) + self.offset
-
-    def get(self, header: bytes) -> int:
-        """The field's value in ``header``, offset applied."""
-        return ((header[self.byte] & self.mask) >> self.shift) + self.offset
-
-    def set(self, header: bytes, value: int) -> bytes:
-        """``header`` with this field set to ``value``. Out-of-range clamps.
-
-        Clamped rather than raised: every caller is a widget that already bounds
-        its own value, and a header is five bytes with no room for a field to
-        spill into its neighbour.
-        """
-        stored = min(max(value, self.minimum), self.maximum) - self.offset
-        edited = bytearray(header)
-        edited[self.byte] = (edited[self.byte] & ~self.mask) | (
-            stored << self.shift
-        ) & self.mask
-        return bytes(edited)
-
-    def text(self, header: bytes) -> str:
-        """The value as the editor shows it: a name where there is one."""
-        value = self.get(header)
-        if self.choices is None:
-            return str(value)
-        return self.choices[value - self.offset]
+    size = HEADER_SIZE
+    data: bytes = bytes(HEADER_SIZE)
 
 
-#: Every field, in the order the bytes run. Bit positions and destinations are
-#: the header parser's; the wording is the shortest thing that says what the
-#: field decides.
-FIELDS: tuple[HeaderField, ...] = (
-    HeaderField(
-        "background_palette",
-        "Background palette",
-        0,
-        5,
-        3,
-        "Which of eight background palette sets the level loads.",
-    ),
-    HeaderField(
-        "screens",
-        "Screens",
-        0,
-        0,
-        5,
-        "How long the level is, in screens.",
-        offset=1,
-    ),
-    HeaderField(
-        "back_area_color",
-        "Back area colour",
-        1,
-        5,
-        3,
-        "The colour behind everything, shown wherever a tile is transparent.",
-    ),
-    HeaderField(
-        "level_mode",
-        "Level mode",
-        1,
-        0,
-        5,
-        "The level's geometry and which layers are drawn: horizontal or "
-        "vertical, Layer 2 as tiles or as a background, boss room.",
-        choices=LEVEL_MODES,
-    ),
-    HeaderField(
-        "layer3_priority",
-        "Layer 3 priority",
-        2,
-        7,
-        1,
-        "Whether Layer 3 is drawn in front of the level.",
-        choices=("Normal", "In front"),
-    ),
-    HeaderField(
-        "music",
-        "Music",
-        2,
-        4,
-        3,
-        "The level's music, through LevelMusicTable.",
-        choices=MUSIC,
-    ),
-    HeaderField(
-        "sprite_tileset",
-        "Sprite tileset",
-        2,
-        0,
-        4,
-        "Which sprite graphics load -- the enemies the level can show.",
-        choices=SPRITE_TILESETS,
-    ),
-    HeaderField(
-        "time_limit",
-        "Time limit",
-        3,
-        6,
-        2,
-        "Seconds on the clock; only the hundreds digit is stored.",
-        choices=TIME_LIMITS,
-    ),
-    HeaderField(
-        "sprite_palette",
-        "Sprite palette",
-        3,
-        3,
-        3,
-        "Which of eight sprite palette sets the level loads.",
-    ),
-    HeaderField(
-        "foreground_palette",
-        "Foreground palette",
-        3,
-        0,
-        3,
-        "Which of eight foreground palette sets the level loads.",
-    ),
-    HeaderField(
-        "item_memory",
-        "Item memory",
-        4,
-        6,
-        2,
-        "How the level remembers coins and blocks already collected.",
-    ),
-    HeaderField(
-        "vertical_scroll",
-        "Vertical scroll",
-        4,
-        4,
-        2,
-        "Whether and how the camera follows the player up and down. The last "
-        "setting stops it horizontally too.",
-        choices=VERTICAL_SCROLL,
-    ),
-    HeaderField(
-        "fg_bg_tileset",
-        "FG/BG tileset",
-        4,
-        0,
-        4,
-        "Which graphics files load, which Map16 definitions the tiles use, "
-        "and what each object number means.",
-        choices=TILESETS,
-    ),
-)
+def _named(
+    key: str,
+    label: str,
+    byte: int,
+    shift: int,
+    bits: int,
+    hint: str,
+    names: Sequence[str],
+) -> BitField:
+    """A field selecting one of ``names``, one per value the bits can hold, so
+    every header can be shown and a dropdown's row is its value.
 
-FIELDS_BY_KEY = {field.key: field for field in FIELDS}
+    The list's entries carry the number in front of the name, padded to the
+    field's own width in hex digits: the level mode reaches ``$1F``, and
+    several of its rows describe themselves the same way, so the number is
+    what tells them apart. Read as text, the field is the name alone -- which
+    is what a summary line and a test want of it.
+    """
+    if len(names) != 1 << bits:
+        raise ValueError(f"{key} names {len(names)} values, not {1 << bits}")
+    digits = -(-bits // 4)
+    found = bit_field(
+        key,
+        label,
+        byte,
+        shift,
+        bits,
+        hint,
+        choices=Choices(
+            tuple(
+                Choice(value, f"{value:0{digits}X} - {name}")
+                for value, name in enumerate(names)
+            )
+        ),
+    )
+    return replace(found, show=lambda record: names[found.value(record)])
+
+
+def fields(tracks: Sequence[str] | None = None) -> tuple[BitField, ...]:
+    """Every field, in the order the bytes run. Bit positions and destinations
+    are the header parser's; the wording is the shortest thing that says what
+    the field decides.
+
+    ``tracks`` is what this project's eight music settings are called, for
+    the one list that is a table a project can edit
+    (:func:`~shiny_mushroom.music_tables.setting_names`); the shipped
+    :data:`MUSIC` stands in where there is no project to ask.
+    """
+    return (
+        bit_field(
+            "background_palette",
+            "Background palette",
+            0,
+            5,
+            3,
+            "Which of eight background palette sets the level loads.",
+        ),
+        bit_field(
+            "screens",
+            "Screens",
+            0,
+            0,
+            5,
+            "How long the level is, in screens.",
+            offset=1,
+        ),
+        bit_field(
+            "back_area_color",
+            "Back area colour",
+            1,
+            5,
+            3,
+            "The colour behind everything, shown wherever a tile is transparent.",
+        ),
+        _named(
+            "level_mode",
+            "Level mode",
+            1,
+            0,
+            5,
+            "The level's geometry and which layers are drawn: horizontal or "
+            "vertical, Layer 2 as tiles or as a background, boss room.",
+            LEVEL_MODES,
+        ),
+        _named(
+            "layer3_priority",
+            "Layer 3 priority",
+            2,
+            7,
+            1,
+            "Whether Layer 3 is drawn in front of the level.",
+            ("Normal", "In front"),
+        ),
+        _named(
+            MUSIC_FIELD,
+            "Music",
+            2,
+            4,
+            3,
+            "The level's music, through LevelMusicTable.",
+            tuple(tracks) if tracks else MUSIC,
+        ),
+        _named(
+            "sprite_tileset",
+            "Sprite tileset",
+            2,
+            0,
+            4,
+            "Which sprite graphics load -- the enemies the level can show.",
+            SPRITE_TILESETS,
+        ),
+        _named(
+            "time_limit",
+            "Time limit",
+            3,
+            6,
+            2,
+            "Seconds on the clock; only the hundreds digit is stored.",
+            TIME_LIMITS,
+        ),
+        bit_field(
+            "sprite_palette",
+            "Sprite palette",
+            3,
+            3,
+            3,
+            "Which of eight sprite palette sets the level loads.",
+        ),
+        bit_field(
+            "foreground_palette",
+            "Foreground palette",
+            3,
+            0,
+            3,
+            "Which of eight foreground palette sets the level loads.",
+        ),
+        bit_field(
+            "item_memory",
+            "Item memory",
+            4,
+            6,
+            2,
+            "How the level remembers coins and blocks already collected.",
+        ),
+        _named(
+            "vertical_scroll",
+            "Vertical scroll",
+            4,
+            4,
+            2,
+            "Whether and how the camera follows the player up and down. The last "
+            "setting stops it horizontally too.",
+            VERTICAL_SCROLL,
+        ),
+        _named(
+            "fg_bg_tileset",
+            "FG/BG tileset",
+            4,
+            0,
+            4,
+            "Which graphics files load, which Map16 definitions the tiles use, "
+            "and what each object number means.",
+            TILESETS,
+        ),
+    )
+
+
+#: The fields under the shipped names, for the readers that ask by key.
+FIELDS: tuple[BitField, ...] = fields()
+_BY_KEY = {found.key: found for found in FIELDS}
 
 
 def field_value(header: bytes, key: str, default: int = 0) -> int:
@@ -332,8 +335,20 @@ def field_value(header: bytes, key: str, default: int = 0) -> int:
     that may be handed a level carrying no header at all: the bits are here,
     said once, so nothing else has to know which byte a field sits in.
     """
-    found = FIELDS_BY_KEY[key]
-    return found.get(header) if len(header) > found.byte else default
+    found = _BY_KEY[key]
+    if len(header) <= found.byte:
+        return default
+    return found.value(Header(bytes(header[:HEADER_SIZE]).ljust(HEADER_SIZE, b"\0")))
+
+
+def field_text(header: bytes, key: str) -> str:
+    """One field as the editor shows it: a name where there is one."""
+    return _BY_KEY[key].text(Header(bytes(header)))
+
+
+def with_field(header: bytes, key: str, value: int) -> bytes:
+    """``header`` with one field set to ``value``, clamped to the field."""
+    return _BY_KEY[key].applied(Header(bytes(header)), value).data
 
 
 def needs_layer2_data(header: bytes) -> bool:
@@ -348,13 +363,3 @@ def needs_layer2_data(header: bytes) -> bool:
     that would end that way is worth refusing before it is saved.
     """
     return field_value(header, "level_mode") not in LAYER2_IMAGE_MODES
-
-
-def describe(header: bytes) -> list[tuple[str, str]]:
-    """Every field as label/value pairs, for a readout."""
-    return [(field.name, field.text(header)) for field in FIELDS]
-
-
-def format_bytes(header: bytes) -> str:
-    """The header as hex, the way the disassembly and a hex editor show it."""
-    return hexbytes(header)

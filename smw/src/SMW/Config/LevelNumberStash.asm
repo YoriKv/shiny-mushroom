@@ -11,8 +11,10 @@ includeonce
 ;# graphics (Config/LevelGraphics.asm) index their rows with it while the
 ;# level's files are uploaded, and the Lunar Magic tables
 ;# (Config/LunarMagicLevels.asm) index theirs with it later in the same
-;# load, and the Layer 3 settings (Config/Layer3Settings.asm) index theirs
-;# both at the load and once a frame after it. All read the same word, so the stash is one piece here, wanted
+;# load, and the extended level header (Config/ExtendedLevelHeader.asm)
+;# indexes its seven at the end of the load and once a frame after it, and
+;# the level dimensions (Config/LevelDimensions.asm) index their table as
+;# the load begins. All read the same word, so the stash is one piece here, wanted
 ;# when any define is on, and the seam that plants it is hooked once.
 ;#
 ;# The seam is SMW_SpecifySublevelToLoad (Banks/Bank05.asm,
@@ -25,7 +27,8 @@ includeonce
 ;#
 ;# The stub sits at the level bank's fixed head, ahead of every packed
 ;# occupant and laid down by the bank rather than by any of them
-;# (Config/LevelBank.asm). It is plumbing and not a capability: nothing
+;# (Config/LevelBank.asm) -- the per-level graphics, whose rows are at the
+;# head of the second graphics bank, want the level bank for this stub alone. It is plumbing and not a capability: nothing
 ;# switches it on by itself, it is wanted whenever any reader is on, and one
 ;# copy serves all of them. Putting it in front is what keeps every
 ;# occupant's block one size whatever else the cartridge has -- an occupant
@@ -35,22 +38,8 @@ includeonce
 
 ; Whether anything wants the stash at all. Read after every reader's own
 ; file, which sets its switch.
-!SMW_LevelNumberStashWanted #= !FALSE
-if !Define_SMW_LevelCustomPalettes == !TRUE
-	!SMW_LevelNumberStashWanted #= !TRUE
-endif
-if !Define_SMW_LevelGraphics == !TRUE
-	!SMW_LevelNumberStashWanted #= !TRUE
-endif
-if !Define_SMW_LevelCode == !TRUE
-	!SMW_LevelNumberStashWanted #= !TRUE
-endif
-if !Define_SMW_LunarMagicLevels == !TRUE
-	!SMW_LevelNumberStashWanted #= !TRUE
-endif
-if !Define_SMW_Layer3Settings == !TRUE
-	!SMW_LevelNumberStashWanted #= !TRUE
-endif
+; The switches are 0 or 1, so the OR of them is whether any is on.
+!SMW_LevelNumberStashWanted #= !Define_SMW_LevelAnimations|!Define_SMW_LevelCustomPalettes|!Define_SMW_LevelGraphics|!Define_SMW_LevelCode|!Define_SMW_LunarMagicLevels|!Define_SMW_ExtendedLevelHeader|!Define_SMW_LevelDimensions
 
 ; The stash the bank $05 hijack lands on. A is 16-bit and holds the level
 ; number word, read from the same scratch the displaced instructions read;

@@ -1,7 +1,7 @@
 ; The level's Layer 3 vertical settings, one per level, S--vvvvv: S Layer 3
 ; drawn on the subscreen rather than the main one, vvvvv the vertical scroll
 ; setting. $00 is a level that says nothing. Only assembled under
-; !Define_SMW_Layer3Settings, into the level bank.
+; !Define_SMW_ExtendedLevelHeader, into the level bank.
 Vertical:
 	db $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00 ; 000-00F
 	db $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00 ; 010-01F

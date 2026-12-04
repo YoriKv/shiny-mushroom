@@ -23,8 +23,9 @@ from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from shiny_mushroom.level import snes_color
+from shiny_mushroom.palettes import snes_color
 from shiny_mushroom.ui.hatching import hatch
+from shiny_mushroom.ui.ring import draw_ring
 from shiny_mushroom.ui.zoomed_grid import ZoomedGrid
 
 #: A swatch's side, in device-independent pixels. Big enough to tell two dark
@@ -60,6 +61,10 @@ class SwatchGrid(ZoomedGrid):
     it takes from :class:`~shiny_mushroom.ui.zoomed_grid.ZoomedGrid` is the
     row-and-column arithmetic every painted grid here shares.
     """
+
+    #: A swatch is widget furniture, not a picture's pixels: sized in logical
+    #: pixels like any other control, rather than made whole in physical ones.
+    pixel_exact = False
 
     #: A colour was selected: its index into the swatches. ``-1`` when the
     #: selection was cleared.
@@ -176,12 +181,7 @@ class SwatchGrid(ZoomedGrid):
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
-        step = {
-            Qt.Key.Key_Left: -1,
-            Qt.Key.Key_Right: 1,
-            Qt.Key.Key_Up: -self._columns,
-            Qt.Key.Key_Down: self._columns,
-        }.get(Qt.Key(event.key()))
+        step = self.arrow_step(event.key())
         if step is not None and self._swatches:
             self._step(step)
             event.accept()
@@ -229,10 +229,6 @@ class SwatchGrid(ZoomedGrid):
             painter.setPen(QPen(colors.mid().color(), 1))
             painter.drawRect(where.adjusted(0, 0, -1, -1))
         if 0 <= self._selected < len(self._swatches):
-            where = self.rect_of(self._selected)
-            # Two rings, light over dark: one colour of outline disappears into
+            # The panels' ring: one colour of outline disappears into
             # whichever swatch it lands on, and a palette holds every colour.
-            painter.setPen(QPen(QColor(0, 0, 0), 1))
-            painter.drawRect(where.adjusted(0, 0, -1, -1))
-            painter.setPen(QPen(QColor(255, 255, 255), 1))
-            painter.drawRect(where.adjusted(1, 1, -2, -2))
+            draw_ring(painter, self.rect_of(self._selected))

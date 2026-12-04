@@ -29,23 +29,29 @@ alternating 12/24 ms steps. Pacing therefore lives with the frame source, and
 this side just goes again the moment the event loop has drained.
 
 Latency, since it is the one thing a design like this can get wrong: a key
-press crosses to the pump thread as a queued call, waits for the in-flight
-reply -- a frame period while the game runs, the wait's 30 ms bound when the
-screen is still -- and is on the emulated pad with the next request. That is a
-frame, occasionally two, which is a real console's own polling granularity.
+press does **not** cross to the pump thread. That thread is inside the long
+poll for most of every frame, so a press queued to it would wait for the
+reply in flight -- a frame period while the game runs, the wait's 30 ms bound
+on a still screen -- and go over with the next request. Instead
+:meth:`PlayController.set_buttons` writes the press straight down the pipe
+from the thread that made it (:meth:`PlaySupervisor.hold_buttons`), and the
+worker's reading thread puts it on the pad as it arrives: a pipe write, then
+the game's own next poll of the controller, which is a real console's
+granularity.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 
 from shiny_mushroom.brk import BrkReport
 from shiny_mushroom.emu.supervisor import PlaySupervisor
+from shiny_mushroom.project import cache_root
 from shiny_mushroom.ui.emulator import SupervisorHost
 
 _log = logging.getLogger(__name__)
@@ -55,8 +61,8 @@ _log = logging.getLogger(__name__)
 #: lands (:data:`~shiny_mushroom.emu.play.FRAME_WAIT` bounds the hold) -- so
 #: the pacing lives on the worker's side and the right cadence here is
 #: "again, as soon as the event loop has drained". A zero-interval timer is
-#: exactly that: each pump blocks in the pipe read for a frame period, and
-#: queued button and pause changes get their turn between iterations. A
+#: exactly that: each pump blocks in the pipe read for a frame period, and a
+#: queued pause change gets its turn between iterations. A
 #: nonzero interval here would re-create the very beat frequency against the
 #: emulator's 16.7 ms cadence that the long poll exists to remove.
 PUMP_INTERVAL_MS = 0
@@ -114,7 +120,6 @@ class PlayController(SupervisorHost):
     _overworld_requested = Signal(int, int, int, object, object, object)
     _cartridge_requested = Signal()
     _beat_requested = Signal(bool)
-    _buttons_requested = Signal(int)
     _paused_requested = Signal(bool)
     _loadout_requested = Signal(object)
     _idle_requested = Signal()
@@ -131,6 +136,8 @@ class PlayController(SupervisorHost):
         features: Iterable[str] = (),
         role_counts: Mapping[str, int] | None = None,
     ) -> None:
+        # The application's cache directory, as the render worker's host
+        # chooses it: where this worker's boot is filed for the next one.
         super().__init__(
             PlaySupervisor(
                 rom,
@@ -140,11 +147,11 @@ class PlayController(SupervisorHost):
                 role_addresses=role_addresses,
                 features=features,
                 role_counts=role_counts,
+                cache=cache_root(),
             ),
             "shiny-mushroom-play",
         )
         self._timer: QTimer | None = None
-        self._buttons = 0
         self._seen = 0
         self._paused: bool | None = None
         self._stopped = False
@@ -161,7 +168,6 @@ class PlayController(SupervisorHost):
         self._cartridge_requested.connect(self._enter_cartridge)
         self._carry_on_requested.connect(self._carry_on_past_brk)
         self._beat_requested.connect(self._beat_level)
-        self._buttons_requested.connect(self._set_buttons)
         self._paused_requested.connect(self._set_paused)
         self._loadout_requested.connect(self._set_loadout)
         self._idle_requested.connect(self._idle)
@@ -224,8 +230,16 @@ class PlayController(SupervisorHost):
         self._beat_requested.emit(bool(secret))
 
     def set_buttons(self, buttons: int) -> None:
-        """Hold exactly these buttons, from the next pump on."""
-        self._buttons_requested.emit(int(buttons))
+        """Hold exactly these buttons, now.
+
+        The one request that does not cross to the play thread -- see the
+        module docstring. A one-way pipe write on the caller's thread, which
+        is the window's; a session that is not up drops it, and the next pump
+        is what says so.
+        """
+        if self._stopped:
+            return
+        self._supervisor.hold_buttons(int(buttons))
 
     def set_paused(self, paused: bool) -> None:
         self._paused_requested.emit(bool(paused))
@@ -288,22 +302,7 @@ class PlayController(SupervisorHost):
         Also the restart path: entering again while a level is running replaces
         it, which is what "test it again with the edit I just made" means.
         """
-        if self._stopped:
-            return
-        try:
-            entry = self._supervisor.enter_level(level, patches, options)
-        except Exception as error:  # noqa: BLE001 - a thread boundary reports everything
-            self.failed.emit(str(error))
-            return
-        # The picture is about to be a different level's, so the last sequence
-        # number seen belongs to nothing. Asking for 0 gets the next frame
-        # whatever its number.
-        self._seen = 0
-        self._paused = False
-        # A new run is the answer to whatever the last one ended at.
-        self._reported_brk = None
-        self.entered.emit(entry)
-        self._start_timer()
+        self._run(lambda: self._supervisor.enter_level(level, patches, options))
 
     @Slot(int, int, int, object, object, object)
     def _enter_overworld(
@@ -320,21 +319,11 @@ class PlayController(SupervisorHost):
         :meth:`_enter`'s overworld sibling, and the same restart path: entering
         again replaces whatever is running, map or level.
         """
-        if self._stopped:
-            return
-        try:
-            entry = self._supervisor.enter_overworld(
+        self._run(
+            lambda: self._supervisor.enter_overworld(
                 submap, x, y, tile_settings, event_flags, patches
             )
-        except Exception as error:  # noqa: BLE001 - a thread boundary reports everything
-            self.failed.emit(str(error))
-            return
-        self._seen = 0
-        self._paused = False
-        # A new run is the answer to whatever the last one ended at.
-        self._reported_brk = None
-        self.entered.emit(entry)
-        self._start_timer()
+        )
 
     @Slot()
     def _enter_cartridge(self) -> None:
@@ -343,13 +332,25 @@ class PlayController(SupervisorHost):
         :meth:`_enter`'s third sibling, and the same replacement path: this
         run replaces whatever was running, level or map.
         """
+        self._run(self._supervisor.enter_cartridge)
+
+    def _run(self, ask: Callable[[], dict]) -> None:
+        """Start a run: ``ask`` the worker for it, report it, and pump.
+
+        What the three kinds of run share, which is everything but the
+        request. A failure is the session's ending, reported once and
+        pumped no further.
+        """
         if self._stopped:
             return
         try:
-            entry = self._supervisor.enter_cartridge()
+            entry = ask()
         except Exception as error:  # noqa: BLE001 - a thread boundary reports everything
             self.failed.emit(str(error))
             return
+        # The picture is about to be a different run's, so the last sequence
+        # number seen belongs to nothing. Asking for 0 gets the next frame
+        # whatever its number.
         self._seen = 0
         self._paused = False
         # A new run is the answer to whatever the last one ended at.
@@ -382,11 +383,6 @@ class PlayController(SupervisorHost):
             return
         self.beaten.emit(result)
 
-    @Slot(int)
-    def _set_buttons(self, buttons: int) -> None:
-        """Hold exactly these buttons. Sent with the next pump."""
-        self._buttons = int(buttons)
-
     @Slot(bool)
     def _set_paused(self, paused: bool) -> None:
         self._paused = bool(paused)
@@ -414,10 +410,12 @@ class PlayController(SupervisorHost):
         if self._stopped or self._timer is None:
             return
         self._stop_timer()
-        self._buttons = 0
         self._paused = True
+        # Let go of whatever was held: a pad nothing will ever release is a
+        # player who walks off the moment the next run starts.
+        self._supervisor.hold_buttons(0)
         try:
-            self._supervisor.pump(0, self._seen, True)
+            self._supervisor.pump(None, self._seen, True)
         except Exception as error:  # noqa: BLE001 - a thread boundary reports everything
             self.failed.emit(str(error))
 
@@ -446,7 +444,7 @@ class PlayController(SupervisorHost):
             return
         paused, self._paused = self._paused, None
         try:
-            header, pixels = self._supervisor.pump(self._buttons, self._seen, paused)
+            header, pixels = self._supervisor.pump(None, self._seen, paused)
         except Exception as error:  # noqa: BLE001 - a thread boundary reports everything
             self._halt()
             self.failed.emit(str(error))

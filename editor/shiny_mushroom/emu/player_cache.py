@@ -7,12 +7,12 @@ once and keeps him for every level. Asking again next launch buys nothing and
 costs a probe -- a savestate, a couple of frames of emulation and a trace, held
 in front of the first level a person opens.
 
-So a capture is filed under a key that names the cartridge it came from, and a
-later launch over the same bytes reads it back instead. A different cartridge --
-a rebuilt project, another base, another target -- is a different key and a
+So a capture is filed under a key that names the cartridge it came from and
+the core that took it, and a later launch over the same bytes and the same core
+reads it back instead. A different cartridge -- a rebuilt project, another
+base, another target -- or a different core library is a different key and a
 fresh capture, which is what makes this safe to keep: nothing here has to decide
-whether an edit could have changed how he looks, because any edit that reaches
-the ROM changes the key.
+whether an edit or a rebuilt core could have changed how he looks.
 
 Qt-free and standard-library-only, like everything outside
 :mod:`shiny_mushroom.ui`, and it never raises: a cache that cannot be read or
@@ -26,11 +26,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import logging
-import os
 import struct
-from contextlib import suppress
 from pathlib import Path
 
+from shiny_mushroom.emu.disk_cache import prune, touch, write_whole
 from shiny_mushroom.sprite_art import PlayerArt, SpriteTile
 
 _log = logging.getLogger(__name__)
@@ -54,18 +53,21 @@ KEEP = 8
 SUFFIX = ".playerart"
 
 
-def key_for(rom: Path, base_id: str | None, target_id: str | None) -> str:
-    """A name for the capture of ``rom``, as this base and target.
+def key_for(rom: Path, base_id: str | None, target_id: str | None, core: str) -> str:
+    """A name for the capture of ``rom``, as this base and target, taken by
+    the core whose :func:`~shiny_mushroom.emu.disk_cache.library_digest` is
+    ``core``.
 
     The cartridge's own bytes, because that is what decides how the player is
     drawn, plus the two ids, because the same image read through another base's
-    addresses is another cartridge as far as the loader is concerned.
+    addresses is another cartridge as far as the loader is concerned, plus the
+    core, because a capture is what one build of the emulator made of them.
 
     Returns ``""`` when the ROM cannot be read, which the caller treats as "do
     not cache" -- the load itself will fail a moment later and say why.
     """
     digest = hashlib.sha256()
-    digest.update(f"{base_id or ''}/{target_id or ''}\n".encode())
+    digest.update(f"{base_id or ''}/{target_id or ''}/{core}\n".encode())
     try:
         with rom.open("rb") as image:
             for block in iter(lambda: image.read(1 << 20), b""):
@@ -97,11 +99,7 @@ def read(root: Path, key: str) -> PlayerArt | None:
     if art is None:
         _log.debug("player-art cache %s is not a capture this build reads", path)
         return None
-    # Touched on every hit, so the pruning below drops the cartridge nobody has
-    # opened for longest rather than the one captured longest ago. Housekeeping
-    # is never worth an error on a path where the caller has what it came for.
-    with suppress(OSError):
-        os.utime(path)
+    touch(path)
     return art
 
 
@@ -118,16 +116,11 @@ def write(root: Path, key: str, art: PlayerArt) -> None:
         return
     path = root / f"{key}{SUFFIX}"
     try:
-        root.mkdir(parents=True, exist_ok=True)
-        # Written beside and renamed, so a capture interrupted half way through
-        # leaves no half file for the next launch to read.
-        scratch = path.with_suffix(f"{SUFFIX}.part")
-        scratch.write_bytes(gzip.compress(_encode(art)))
-        scratch.replace(path)
+        write_whole(path, gzip.compress(_encode(art)))
     except OSError as error:
         _log.debug("could not file the player capture at %s: %s", path, error)
         return
-    _prune(root)
+    prune(root, SUFFIX, KEEP)
 
 
 def _encode(art: PlayerArt) -> bytes:
@@ -168,14 +161,6 @@ def _decode(raw: bytes) -> PlayerArt | None:
     except struct.error:
         return None
     return PlayerArt(tuple(tiles), memories[0], memories[1])
-
-
-def _prune(root: Path) -> None:
-    """Keep the :data:`KEEP` most recently used captures and no more."""
-    with suppress(OSError):
-        held = sorted(root.glob(f"*{SUFFIX}"), key=lambda path: path.stat().st_mtime)
-        for path in held[:-KEEP]:
-            path.unlink(missing_ok=True)
 
 
 __all__ = ["KEEP", "SUFFIX", "key_for", "read", "write"]

@@ -255,14 +255,6 @@ def find_vendored_tree(
     return find_patch_tree(env, names or [], entry)
 
 
-def find_sa1_pack() -> Path | None:
-    """The SA-1 Pack tree. The declaration that builds against it is
-    :data:`~smw_tools.bases.SA1`'s patch, which finds it the same way."""
-    return find_vendored_tree(
-        SA1_PACK_ENV, SA1_PACK_DIR, SA1_PACK_ENTRY, SA1_PACK_NAMES
-    )
-
-
 def find_mesen() -> Path | None:
     """Locate the Mesen executable.
 

@@ -13,7 +13,7 @@ incsrc "Config/OverworldTableRelocation.asm"
 incsrc "Config/TranslevelRemap.asm"
 incsrc "Config/StringTableRelocation.asm"
 incsrc "Config/CustomTiles.asm"
-incsrc "Config/HeaderBypasses.asm"
+incsrc "Config/LevelAnimations.asm"
 incsrc "Config/ReservedBank.asm"
 ; The features that share the level bank, then the level number stash
 ; three of them read -- it asks which are on, so it is read after all of
@@ -21,7 +21,12 @@ incsrc "Config/ReservedBank.asm"
 incsrc "Config/LevelGraphics.asm"
 incsrc "Config/LevelCode.asm"
 incsrc "Config/LunarMagicLevels.asm"
-incsrc "Config/Layer3Settings.asm"
+incsrc "Config/ExtendedLevelHeader.asm"
+incsrc "Config/LevelDimensions.asm"
+; A stock background's five rows past its twenty-seven, which three of the
+; features above can bring on screen: read after all three, since it asks
+; which are on.
+incsrc "Config/BackgroundRows.asm"
 ; Per-game-mode code, which shares the level bank's tail with the levels'
 ; own but declares no block: its stubs are variable-size and behind the
 ; packed head, and its only cost in the game's own banks is one jump.
@@ -67,6 +72,20 @@ incsrc "Config/GraphicsBank.asm"
 ; last of all. The feature itself is read much earlier -- the frame hook asks
 ; whether it is on.
 incsrc "Config/MusicBank.asm"
+; The banks the custom tiles' pages pack into: they lie above the music and
+; take their default from where the music ends, so they are read after it.
+; The feature itself, and the pages it holds, are read with the reserved
+; run's occupants -- the directory there names the pages.
+incsrc "Config/CustomTilesBank.asm"
+; The banks the level animations pack into: they lie above the custom
+; tiles' and take their default from where those end, so they are read
+; after them. The feature itself is read with the reserved run's
+; occupants -- its index and engine are one.
+incsrc "Config/LevelAnimationsBank.asm"
+; The banks the managed level banks overflow into: they lie above the level
+; animations' and take their default from where those end, so they are read
+; after them. The packing itself is read with the level bank's occupants.
+incsrc "Config/LevelStreamsBank.asm"
 
 ; Note: This file contains all the defines that aren't for the different kinds of RAM.
 

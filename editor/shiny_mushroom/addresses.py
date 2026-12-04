@@ -30,6 +30,8 @@ from smw_tools import asm_regions
 from smw_tools.bases import AddressMap, DrivenPaths, RomBase, TracedCode
 from smw_tools.bases import base as rom_base
 from smw_tools.features import CUSTOM_SPRITES, applied
+from smw_tools.levels import LEVEL_COUNT
+from smw_tools.map16 import DEF_SIZE
 from smw_tools.ram_map import (
     RamMap,
     cpu_address,
@@ -149,7 +151,15 @@ class Addresses:
     layer2_initial_y: int
     l2_vert_scroll_settings: int
 
-    #: Level geometry and the definitions a Layer 2 background is drawn from.
+    #: Level geometry, and the definitions a Layer 2 background is drawn from:
+    #: ``SMW_Map16Data_Backgrounds``, 512 tiles of eight bytes shared by every
+    #: background and every tileset. Read from the cartridge rather than from
+    #: :data:`MAP16_POINTERS`, and the difference is not a shortcut: the
+    #: background loader *does* fill all 512 pointer entries with these, but
+    #: ``BeginLoadingLevelData`` rebuilds the table from the tileset
+    #: immediately afterwards, so by the time a capture happens the pointers
+    #: are the foreground's -- for a background level as much as for any
+    #: other.
     vertical_table: int
     map16_bg_defs: int
 
@@ -157,11 +167,10 @@ class Addresses:
     #: See :data:`PIPE_TILES`.
     pipe_map16_pointers: int
 
-    #: The custom tiles' definitions and acts-like words -- the
-    #: ``custom-tiles`` feature's two tables, and ``None`` on a cartridge
-    #: without it (:mod:`shiny_mushroom.custom_tiles`).
-    custom_tiles_defs: int | None
-    custom_tiles_acts_like: int | None
+    #: The custom tiles' page directory -- the ``custom-tiles`` feature's
+    #: one declared table, which says where every page held is -- and
+    #: ``None`` on a cartridge without it (:mod:`shiny_mushroom.custom_tiles`).
+    custom_tiles_pages: int | None
 
     #: The overworld's per-translevel tables: which event a level's clear
     #: fires, and the walk the player takes afterwards.
@@ -241,8 +250,18 @@ class Addresses:
     overworld_layer2_properties: int
 
     #: The routines a rebuild and a sprite probe are driven through.
+    #: ``SMW_BeginLoadingLevelData`` is the header, the Map16 pointer table
+    #: and both layers' object loops -- the whole of what an object edit
+    #: changes. ``SMW_InitializeLevelLayer3`` is not optional even with no
+    #: Layer 3: ``GenerateInteractiveTideWater`` inside it zeroes part of
+    #: every Layer 2 screen.
     begin_loading_level_data: int
     initialize_level_layer3: int
+    #: The object loop's head, passed once per record, and where
+    #: ``SMW_BeginLoadingLevelData`` resumes after each layer's stream: what a
+    #: CPU-only rebuild marks and stops at to bound each layer's records.
+    object_loop_head: int
+    object_layer_done: int
     process_sprites: int
     init_sprite_tables: int
 
@@ -306,12 +325,12 @@ class Addresses:
         the project's build resolved from its symbol file, which is the record
         of where *that* build put each table rather than where the base
         declares the stock one does. A role absent from it reads through the
-        declaration; see :func:`shiny_mushroom.build.role_addresses`.
+        declaration; see :func:`shiny_mushroom.build_output.role_addresses`.
 
         ``counts`` is the same cartridge's answer for how many entries its
         growable tables hold -- measured off the same symbol file, since a
         table whose scan follows its rows declares its count nowhere; see
-        :func:`shiny_mushroom.build.role_counts`. A role absent from it reads
+        :func:`shiny_mushroom.build_output.role_counts`. A role absent from it reads
         the registry's declared count, which is the stock cartridge's.
         """
 
@@ -386,8 +405,7 @@ class Addresses:
             vertical_table=roles["vertical_table"],
             map16_bg_defs=roles["map16_background_definitions"],
             pipe_map16_pointers=roles["pipe_map16_pointers"],
-            custom_tiles_defs=roles.get("custom_tiles_definitions"),
-            custom_tiles_acts_like=roles.get("custom_tiles_acts_like"),
+            custom_tiles_pages=roles.get("custom_tiles_pages"),
             overworld_level_events=roles["overworld_level_events"],
             overworld_level_names=roles["overworld_level_names"],
             overworld_level_directions=roles["overworld_level_directions"],
@@ -433,6 +451,8 @@ class Addresses:
             overworld_layer2_properties=roles["overworld_layer2_properties"],
             begin_loading_level_data=roles["begin_loading_level_data"],
             initialize_level_layer3=roles["initialize_level_layer3"],
+            object_loop_head=roles["object_loop_head"],
+            object_layer_done=roles["object_layer_done"],
             process_sprites=roles["process_sprites"],
             init_sprite_tables=roles["init_sprite_tables"],
             player_gfx_start=roles["player_gfx_start"],
@@ -637,7 +657,7 @@ INTRO_LEVEL_FLAG = 0x000109
 SUBLEVELS_ENTERED = 0x00141A
 
 #: ``$7E0101``. The graphics upload cache: which file each of the eight VRAM
-#: slots holds -- the four sprite slots, then the four layer slots at
+#: slots holds -- the four sprite graphics slots, then the four layer slots at
 #: ``$7E0105``. ``SMW_UploadGraphicsFiles`` compares a slot's wanted file
 #: against its entry and skips the upload when they agree, which is what makes
 #: a warm load cheap and what would hide a patched file behind the unpatched
@@ -804,6 +824,18 @@ PLAYER_Y = 0x000096
 FRAME_COUNTER_GLOBAL = 0x000013
 FRAME_COUNTER_LOCAL = 0x000014
 
+#: ``$7FC000``-``$7FC0FF``: the level animations' engine RAM, which the
+#: ``level-animations`` feature keeps where Lunar Magic keeps its own
+#: (``docs/smw/level-animations.md``, *The engine*) -- a capture carries it
+#: so a preview carries on from the load (:mod:`shiny_mushroom.animation_preview`).
+ANIMATION_ENGINE_RAM = 0x01C000
+ANIMATION_ENGINE_BYTES = 0x100
+
+#: ``$7E0905``: the palette mirror CGRAM is copied from, 256 colours -- what a
+#: mirrored animation colour and a colour rotation write.
+PALETTE_MIRROR = 0x000905
+PALETTE_MIRROR_BYTES = 0x200
+
 #: What they are pinned to. Any fixed value gives a reproducible pose; this one
 #: is zero because a reader asking "which frame is this sprite drawn on" should
 #: get the first.
@@ -845,14 +877,6 @@ POWERUP = 0x000019
 #: cell it is about to write and ``SMW_StandardObj13_GroundEdgesAndVine`` tests
 #: for this value by name, so the wrong fill changes what objects draw.
 EMPTY_MAP16_TILE = 0x25
-
-#: ``SMW_BeginLoadingLevelData``: the header, the Map16 pointer table, and both
-#: layers' object loops. The whole of what an object edit changes.
-BEGIN_LOADING_LEVEL_DATA = DEFAULT_ADDRESSES.begin_loading_level_data
-
-#: ``SMW_InitializeLevelLayer3``. Not optional even with no Layer 3:
-#: GenerateInteractiveTideWater inside it zeroes part of every Layer 2 screen.
-INITIALIZE_LEVEL_LAYER3 = DEFAULT_ADDRESSES.initialize_level_layer3
 
 #: Where the rebuild's own code goes: bank ``$7E``, inside the graphics
 #: decompression buffer, past the stubs ``MesenCore`` itself uses.
@@ -936,12 +960,11 @@ MAP16_TILE_COUNT = 512
 LEVEL_LAYOUT_FLAGS = 0x00005B
 LAYOUT_LAYER1_VERTICAL = 0x01
 
-#: Where Layer 2's half of the Map16 tilemap starts, by layout: screen ``$10``
-#: across, screen ``$0E`` down. Only meaningful when the level's Layer 2 is a
-#: *level* rather than a background -- otherwise the region holds whatever the
-#: last load left there, plus a tide's collision if the level has one.
-LAYER2_REGION_HORIZONTAL = 0x1B00
-LAYER2_REGION_VERTICAL = 0x1C00
+#: ``$7E00FE``, ``!RAM_SMW_LevelDimensions_Height``: the loaded level's height
+#: in pixels as the ``level-dimensions`` feature's load worked it out --
+#: ``$1B0`` for a level it left at the stock layout, and zero on a cartridge
+#: without the feature, whose game never writes the pair.
+LEVEL_HEIGHT = 0x0000FE
 
 #: ``$7EB900`` / ``$7EBD00``, ``!RAM_SMW_Blocks_Layer2TilesLo`` / ``...Hi``.
 #: Where a Layer 2 *background* is decompressed to: two 16x27 screens of Map16
@@ -950,6 +973,9 @@ LAYER2_REGION_VERTICAL = 0x1C00
 LAYER2_BG_LOW = 0x00B900
 LAYER2_BG_HIGH = 0x00BD00
 LAYER2_BG_SIZE = 2 * 0x1B0
+#: A *paged* background's (``custom-tiles``) two halves of thirty-two rows,
+#: ``$200`` apart: the whole of each buffer.
+LAYER2_BG_PAGED_SIZE = 2 * 0x200
 
 #: ``$05E600``, three bytes per level, immediately after the Layer 1 table --
 #: 512 entries of three bytes each. **A bank byte of ``$FF`` means the level's
@@ -959,23 +985,31 @@ LAYER2_BG_SIZE = 2 * 0x1B0
 LAYER2_POINTERS = DEFAULT_ADDRESSES.layer2_pointers
 LAYER2_IS_BACKGROUND = 0xFF
 
+#: **A bank byte with its top bit set, other than** ``$FF``, names a paged
+#: background -- an added level file's own, drawn from any background page
+#: -- in the bank less that bit, which only a cartridge with the custom
+#: tiles loads (``SMW_CustomTiles_Layer2``). No stream of objects is ever in
+#: a bank that high: the level banks, the level bank and the level streams'
+#: banks past it are all addressed below ``$80`` -- LoROM maps them no
+#: higher than ``$7D`` and SA-1 no higher than ``$3F``.
+LAYER2_PAGED_BACKGROUND = 0x80
+
+
+def layer2_bank_is_background(bank: int) -> bool:
+    """Whether a Layer 2 pointer's bank byte names a background -- the stock
+    ``$FF`` marker or a paged background's bank."""
+    return bank == LAYER2_IS_BACKGROUND or bool(bank & LAYER2_PAGED_BACKGROUND)
+
+
+def layer2_bank_is_paged(bank: int) -> bool:
+    """Whether a Layer 2 pointer's bank byte names a paged background."""
+    return bank != LAYER2_IS_BACKGROUND and bool(bank & LAYER2_PAGED_BACKGROUND)
+
+
 #: Level numbers the cartridge's per-level tables have an entry for. Every one
 #: of them is indexed by the level number and none of them is bounded by
 #: anything else, so this is the stride's companion wherever one is walked.
-LEVEL_SLOTS = 0x200
-
-#: ``$0D9100``, ``SMW_Map16Data_Backgrounds``. The Map16 definitions a Layer 2
-#: background's tile numbers index -- 512 tiles of eight bytes, shared by every
-#: background and every tileset.
-#:
-#: Read from the cartridge at this fixed address rather than from
-#: :data:`MAP16_POINTERS`, and the difference is not a shortcut. The background
-#: loader *does* fill all 512 pointer entries with these, but
-#: BeginLoadingLevelData rebuilds the table from the tileset immediately
-#: afterwards, so by the time a capture happens the pointers are the
-#: foreground's -- for a background level as much as for any other. The address
-#: is the same in all five ROM maps.
-MAP16_BG_DEFS = DEFAULT_ADDRESSES.map16_bg_defs
+LEVEL_SLOTS = LEVEL_COUNT
 
 #: ``$7E1BE3``, ``!RAM_SMW_Misc_LevelLayer3Settings``. ``$00`` no Layer 3,
 #: ``$01`` high and low tide, ``$02`` low tide only, ``$03`` a tileset-specific
@@ -1000,15 +1034,11 @@ SPRITE_LIST_POINTER = 0x0000CE
 #: Bytes per sprite record, after a one-byte stream header.
 SPRITE_RECORD_SIZE = 3
 
-#: Pixels per Map16 block and blocks across a screen, for turning a record's
+#: Pixels per block and blocks across a screen, for turning a record's
 #: position into the pixel one the machine works in. Restated here rather than
 #: imported from :mod:`shiny_mushroom.level`, which imports this module.
 BLOCK_PIXELS = 16
 SCREEN_BLOCKS = 16
-
-#: A bound on the walk, not a format limit. A pointer that leads to no
-#: terminator would otherwise read to the end of the cartridge.
-MAX_SPRITE_RECORDS = 512
 
 #: ``$7E0701``, ``!RAM_SMW_Palettes_BackgroundColorLo``. The PPU *fixed* colour,
 #: 15-bit. What shows through a transparent pixel is this, not CGRAM colour 0 --
@@ -1021,9 +1051,6 @@ MODE_LOAD_SUBLEVEL = 0x11
 MODE_PREPARE_LEVEL = 0x12
 MODE_FADE_IN = 0x13
 MODE_IN_LEVEL = 0x14
-
-#: The Nintendo Presents display -- seconds long, so a boot poll cannot miss it.
-MODE_SHOW_NINTENDO = 0x01
 
 #: The fade out of Nintendo Presents, on the way to the title screen.
 MODE_FADE_TO_TITLE = 0x02
@@ -1163,22 +1190,26 @@ VERTICAL_TABLE = DEFAULT_ADDRESSES.vertical_table
 LEVEL_MODE_COUNT = 0x20
 
 #: A bound on the walk, not a format limit -- the same guard the sprite stream
-#: gets, for the same reason.
-MAX_OBJECT_RECORDS = 2048
+#: gets, for the same reason. A bank's worth of the shortest record, which is
+#: as long as a stream can be: a Lunar Magic level placed tile by tile runs
+#: past four thousand records, as :data:`shiny_mushroom.objects.MAX_RECORDS`
+#: says for the parse.
+MAX_OBJECT_RECORDS = 0x8000 // 3
 
 #: Bank ``$0D`` holds every Map16 definition table. MAP16_POINTERS' entries are
 #: bare 16-bit offsets, so this is the bank they are relative to.
 MAP16_BANK = 0x0D0000
 
 #: Eight bytes per Map16 tile: four 16-bit SNES tilemap entries, in the order
-#: upper-left, lower-left, upper-right, lower-right.
-MAP16_DEF_SIZE = 8
+#: upper-left, lower-left, upper-right, lower-right -- the one definition,
+#: under the name the model has always read it by.
+MAP16_DEF_SIZE = DEF_SIZE
 
 #: The eight Map16 tiles a pipe is built out of, and the one place where the
 #: definitions a level is drawn from are **not** the ones the loader resolved.
 #:
 #: ``SMW_CalculateRowOrColumnOfTilemapToUpdate`` re-points these eight entries
-#: of :data:`MAP16_POINTERS` before every column of Map16 blocks it turns into
+#: of :data:`MAP16_POINTERS` before every column of blocks it turns into
 #: tilemap words, choosing between four tables off the number of the column
 #: being buffered -- ``LDA column : LSR #3 : AND #$0006`` into
 #: ``PipeMap16Ptrs``. So a pipe's colour is a function of *where in the level
@@ -1197,7 +1228,7 @@ PIPE_TILES = range(0x133, 0x13B)
 PIPE_TABLES = 4
 
 
-def _read_word(image, at: int) -> int:
+def read_word(image, at: int) -> int:
     """The 16-bit little-endian value at ``at``, low byte first.
 
     ``image`` is anything indexable by byte -- the cartridge image, or a
@@ -1206,13 +1237,13 @@ def _read_word(image, at: int) -> int:
     return image[at] | (image[at + 1] << 8)
 
 
-def _read_long(image, at: int) -> int:
+def read_long(image, at: int) -> int:
     """The 24-bit little-endian value at ``at``, low byte first.
 
     How the cartridge spells a long address wherever it keeps one: a
     pointer-table entry, and the direct-page copy the loader makes of it.
     """
-    return _read_word(image, at) | (image[at + 2] << 16)
+    return read_word(image, at) | (image[at + 2] << 16)
 
 
 class RamView:

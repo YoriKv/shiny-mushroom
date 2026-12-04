@@ -1745,9 +1745,16 @@ Bank02:
 	LDA.b !RAM_SMW_NorSpr_YPosLo_x
 	CLC
 	ADC.b #$50			; | if the sprite has gone off the bottom of the level...
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteBottom	;\ ...past the level's own height (Config/LevelDimensions.asm)
+	NOP					;|
+	NOP					;|
+	NOP					;/
+else
 	LDA.w !RAM_SMW_NorSpr_YPosHi,x	; | (if adding 0x50 to the sprite y position would make the high byte >= 2)
 	ADC.b #$00
 	CMP.b #$02
+endif
 	BPL.b .EraseSprite		; /    ...erase the sprite
 	LDA.w !RAM_SMW_NorSpr_PropertyBits167A,x	; \ if "process offscreen" flag is set, return
 	AND.b #!Define_SMW_NorSpr_167AProp_TrackWhenOffScreen
@@ -1855,9 +1862,16 @@ ClusterSprites:
 	LDA.w !RAM_SMW_ClusterSpr_YPosLo,x
 	CLC
 	ADC.b #$50
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_ClusterBottom	;\ Past the level's own height (Config/LevelDimensions.asm)
+	NOP					;|
+	NOP					;|
+	NOP					;/
+else
 	LDA.w !RAM_SMW_ClusterSpr_YPosHi,x
 	ADC.b #$00
 	CMP.b #$02
+endif
 	BPL.b ADDR_02FF0E
 	LDA.b !RAM_SMW_Counter_GlobalFrames
 	AND.b #$01
@@ -2340,18 +2354,34 @@ CODE_02A679:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM00
 	LDX.b !RAM_SMW_Misc_ScratchRAM03
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02A6C6
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 CODE_02A6C6:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02A6D7
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 CODE_02A6D7:
 	ADC.b !RAM_SMW_Misc_ScratchRAM02
 	STA.b !RAM_SMW_Misc_ScratchRAM06
@@ -2941,18 +2971,34 @@ CODE_0295AE:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM00
 	LDX.b !RAM_SMW_Misc_ScratchRAM03
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_0295F8
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 CODE_0295F8:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_029609
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 CODE_029609:
 	ADC.b !RAM_SMW_Misc_ScratchRAM02
 	STA.b !RAM_SMW_Misc_ScratchRAM06
@@ -4783,8 +4829,13 @@ CODE_02A817:
 CODE_02A823:
 	ADC.w DATA_02A7F9,y
 #LM300Hijack_UpdatedSpriteListRt1:
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_SpriteWalk	;> The vertical pass first, where the camera moved vertically, then the walk (Config/LevelDimensions.asm)
+else
 	BMI.b Return02A84B
 	STA.b !RAM_SMW_Misc_ScratchRAM01
+endif
+WalkStart:
 if defined("Define_SMW_SA1")
 	LDY.b #$01
 	REP.b #$10
@@ -4796,8 +4847,13 @@ endif
 LoadSpriteLoopStrt:
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo],y	; Byte format: YYYYEEsy
 #LM300Hijack_UpdatedSpriteListRt2:				; LM: Inserts 3 JMLs here. (3.00+)
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_SpriteRecord	;> An $FF is a command under Lunar Magic's list format (Config/LevelDimensions.asm)
+else
 	CMP.b #$FF			; \ Return when we encounter $FF, as it signals the end
 	BEQ.b Return02A84B
+endif
+RecordHead:
 	ASL				; \ If 's' is set, $02 = #$10
 	ASL				; | Else, $02 = #$00
 	ASL
@@ -4834,14 +4890,29 @@ CODE_02A84C:
 	CMP.b !RAM_SMW_Misc_ScratchRAM00
 	BNE.b LoadNextSprite
 if defined("Define_SMW_SA1")
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_SpriteWindow	;> The pack's check, and a record outside the level's vertical window skipped (Config/LevelDimensions.asm)
+else
 	JML.l SpriteLoading_CODE_02A856
+endif
 	NOP #6
+else
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_SpriteWindow	;\ The check and the mark, and a record outside
+	NOP					;| the level's vertical window skipped
+	NOP					;| (Config/LevelDimensions.asm)
+	NOP					;|
+	NOP					;|
+	NOP					;|
+	NOP					;/
 else
 	LDA.w !RAM_SMW_Sprites_LoadStatus,x	; \ This table has a flag for every sprite in the level (not just those onscreen)
 	BNE.b LoadNextSprite		; / Skip sprite if it's already been loaded/permanently killed
 	STX.b !RAM_SMW_Misc_ScratchRAM02	; $02 = Number of sprite in level
 	INC.w !RAM_SMW_Sprites_LoadStatus,x	; Mark sprite as loaded
 endif
+endif
+SpriteWindowLanding:
 	INY				; Next byte
 	LDA.b [!RAM_SMW_Pointer_SpriteListDataLo],y	; Byte format: Sprite number
 	STA.b !RAM_SMW_Misc_ScratchRAM05	; $05 = Sprite number
@@ -5052,6 +5123,10 @@ CODE_02A95B:
 	AND.b #$F0
 	STA.b !RAM_SMW_NorSpr_YPosLo_x
 	PLA				; \ Bits 00001101 are high byte of Y position
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteRow	;\ The high byte, with the list's vertical base over it
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 if !Define_SMW_CustomSprites == !TRUE
 	; The same two bytes, PIXI's mask -- see the vertical twin above.
 	AND.b #$01
@@ -5059,6 +5134,7 @@ else
 	AND.b #$0D			; | (Extra bits are stored in Y position)
 endif
 	STA.w !RAM_SMW_NorSpr_YPosHi,x
+endif
 	LDA.b !RAM_SMW_Misc_ScratchRAM00	; \ X position = adjusted screen boundary
 	STA.b !RAM_SMW_NorSpr_XPosLo_x
 	LDA.b !RAM_SMW_Misc_ScratchRAM01
@@ -7229,18 +7305,34 @@ CODE_02D149:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM00
 	LDX.b !RAM_SMW_Misc_ScratchRAM03
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02D198
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 CODE_02D198:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02D1A9
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 CODE_02D1A9:
 	ADC.b !RAM_SMW_Misc_ScratchRAM02
 	STA.b !RAM_SMW_Misc_ScratchRAM06
@@ -7372,18 +7464,34 @@ CODE_02BA48:
 	ORA.b !RAM_SMW_Misc_ScratchRAM04
 	STA.b !RAM_SMW_Misc_ScratchRAM04
 	LDX.b !RAM_SMW_Misc_ScratchRAM07
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02BA7D
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 CODE_02BA7D:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM04
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_02BA8E
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 CODE_02BA8E:
 	ADC.b !RAM_SMW_Misc_ScratchRAM0D
 	STA.b !RAM_SMW_Misc_ScratchRAM06
@@ -17490,18 +17598,34 @@ CODE_0292CA:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM00
 	LDX.b !RAM_SMW_Misc_ScratchRAM03
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_029305						; Glitch: Same as above
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 CODE_029305:
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM00
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	LDY.b !RAM_SMW_Misc_ScratchRAM0F
 	BEQ.b CODE_029316						; Glitch: Same as above
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 CODE_029316:
 	ADC.b !RAM_SMW_Misc_ScratchRAM02
 	STA.b !RAM_SMW_Misc_ScratchRAM06

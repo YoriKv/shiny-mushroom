@@ -66,6 +66,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import IntEnum
 from pathlib import Path
+from typing import NamedTuple
 
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.memtype import MemoryType, verify
@@ -91,13 +92,13 @@ _PLATFORM_DIRS = {
 
 #: Uncommitted cores for local development, at the repository root. Checked
 #: before the bundled ones so that a freshly built core is what a source
-#: checkout runs, while releases use whatever CI vendored -- without either
+#: checkout runs, while a release runs the one it bundled -- without either
 #: having to know about the other.
 DEV_DIR_NAME = "mesen-cores"
 
 #: Escape hatch for developing against a core built somewhere else. Also how the
 #: build script points the test suite at a freshly compiled library before it is
-#: vendored.
+#: installed.
 LIBRARY_ENV_VAR = "SHINY_MUSHROOM_MESEN_CORE"
 
 #: ``EmulationFlags`` from Mesen's ``Core/Shared/SettingTypes.h``. Only the two
@@ -121,6 +122,14 @@ FLAG_CONSOLE_MODE = 0x10
 #: so :meth:`MesenCore.capture_video` refuses to hand on a frame whose dimensions
 #: are not plausible and says so if none ever arrives.
 NOTIFY_REFRESH_SOFTWARE_RENDERER = 22
+
+#: ``ConsoleNotificationType::PpuFrameDone``, the eighth entry of the same
+#: enum: sent from the emulation thread once per emulated frame, whatever the
+#: renderer then does with it. What :meth:`MesenCore.capture_video` counts for
+#: ``on_frame_done``, because the render thread's own cadence is not the
+#: emulator's -- it re-renders the old picture every 32 ms whenever a frame is
+#: late, so counting *its* calls reads fastest exactly when frames are slipping.
+NOTIFY_PPU_FRAME_DONE = 7
 
 #: ``ConsoleNotificationType::CodeBreak`` and ``DebuggerResumed``, the sixth and
 #: seventh entries of the same enum :data:`NOTIFY_REFRESH_SOFTWARE_RENDERER`
@@ -230,6 +239,14 @@ CALL_ENTRY_STOP_STATE = 0
 #: a SNES cartridge can carry a second processor the debugger treats separately.
 CPU_TYPE_SNES = 0
 
+#: ``CpuType::Spc``, the second entry: the sound chip, which the debugger
+#: keeps a state for as it does every processor. What an audition core asks
+#: about, because in an ``.spc`` file's console the main CPU is halted -- Mesen
+#: stands a stub cartridge in front of it that executes ``STP`` at once, so its
+#: cycle counter never moves and the only clock that says the machine is
+#: running is this chip's.
+CPU_TYPE_SPC = 1
+
 #: ``CpuType::Sa1``, the fourth entry of the enum in
 #: ``Core/Shared/SettingTypes.h`` -- and the one that makes a cartridge with a
 #: coprocessor observable at all. **Measured, not assumed**: tracing two frames
@@ -263,18 +280,34 @@ INTERRUPT_ENABLE = 0x4200
 #: deadline waited out.
 CALL_BUDGET = 10 * 47_000
 
+#: The stub's spin: past the routine's return and the store that raises
+#: :data:`CALL_DONE`. :meth:`MesenCore.calling_cpu_only` stops there, so the
+#: flag is left raised exactly as :meth:`MesenCore.call` leaves it.
+CALL_SPIN = CALL_STUB + 10
+
+#: ``RunCpuOnly``'s mark address for "mark nothing": wider than any bus address.
+NO_MARK = 0xFFFFFFFF
+
+#: ``RunCpuOnly``'s refusals, by return value.
+CPU_ONLY_REFUSALS = {
+    -2: "no SNES game is loaded",
+    -3: "the machine is not stopped in the debugger",
+}
+
 #: How long the core may fail to execute *at all* before it is called dead.
 #: Separate from the budget above, and the reason the pair always terminates:
 #: a core that is running is bounded by cycles, and one that is not is bounded
-#: by this. Generous because a resume takes up to 10 ms to become execution.
+#: by this. Generous because a resume takes up to 10 ms to become execution on
+#: a core without ``0005-short-paused-wait.patch``.
 CALL_STALL = 2.0
 
 #: Between polls. Two things set this floor and neither is the emulator: a
 #: ``time.sleep`` of less than about 0.1 ms does not happen -- measured, a
 #: requested 0.02 ms comes back as 0.12 -- and a call's wall clock is dominated
-#: by the up-to-10 ms it takes a resume to become execution, which no poll rate
-#: touches. Busy-waiting instead costs 13% of the emulator's throughput and buys
-#: less than a tenth of a millisecond per call.
+#: by the time it takes a resume to become execution, which no poll rate
+#: touches: up to 10 ms on a core whose paused thread sleeps 10 ms a pass, a
+#: median 0.2 ms on one with ``0005-short-paused-wait.patch``. Busy-waiting
+#: instead costs 13% of the emulator's throughput.
 CALL_POLL = 0.0001
 
 #: How long :meth:`MesenCore.start` waits for a resume to become execution
@@ -414,8 +447,8 @@ class CpuState(ctypes.Structure):
     Transcribed from ``Core/SNES/SnesCpuTypes.h`` in **the pinned revision** --
     and that qualifier is the whole basis for doing this. A header only
     describes a binary if it is the binary's own source, so this is only sound
-    because ``packaging/mesen-pin.json`` names one commit, every vendored core
-    is built from it, and ``provenance.json`` records which. Mirroring a struct
+    because ``packaging/mesen-pin.json`` names one commit, every core is built
+    from it, and ``provenance.json`` records which. Mirroring a struct
     from whatever version happens to be checked out is how a reader ends up
     confidently reading the wrong bytes.
 
@@ -471,12 +504,74 @@ class CpuState(ctypes.Structure):
         )
 
 
+class SpcTimerState(ctypes.Structure):
+    """One of the SPC700's three timers, as ``SpcTimer<rate>`` lays it out.
+
+    Transcribed from ``Core/SNES/SpcTimer.h`` in the pinned revision: two
+    bools and six bytes, so eight bytes with no padding whatever the rate.
+    """
+
+    _fields_ = (
+        ("enabled", ctypes.c_bool),
+        ("timers_enabled", ctypes.c_bool),
+        ("output", ctypes.c_uint8),
+        ("stage0", ctypes.c_uint8),
+        ("stage1", ctypes.c_uint8),
+        ("prev_stage1", ctypes.c_uint8),
+        ("stage2", ctypes.c_uint8),
+        ("target", ctypes.c_uint8),
+    )
+
+
+class SpcState(ctypes.Structure):
+    """Mesen's ``SpcState``, the sound chip's registers, mirrored field for field.
+
+    Transcribed from ``Core/SNES/SpcTypes.h`` in **the pinned revision**, on the
+    same basis as :class:`CpuState` and with the same two details deciding it:
+    ``BaseState`` is empty, so ``Cycle`` sits at offset 0, and natural
+    alignment reproduces the C++ layout without packing.
+
+    **Only :attr:`cycle` is read**, and only to see it move -- it is the clock
+    :meth:`MesenCore.start` confirms a resume by on an audition core. The rest
+    is modelled so the copy ``GetCpuState`` makes lands in fields rather than
+    off the end of the buffer, and :attr:`headroom` is sixty-four bytes more
+    than the pinned struct fills, so a revision that grew the state overruns
+    nothing here. Nothing is ever written back.
+    """
+
+    _fields_ = (
+        ("cycle", ctypes.c_uint64),
+        ("pc", ctypes.c_uint16),
+        ("a", ctypes.c_uint8),
+        ("x", ctypes.c_uint8),
+        ("y", ctypes.c_uint8),
+        ("sp", ctypes.c_uint8),
+        ("ps", ctypes.c_uint8),
+        ("write_enabled", ctypes.c_bool),
+        ("rom_enabled", ctypes.c_bool),
+        ("internal_speed", ctypes.c_uint8),
+        ("external_speed", ctypes.c_uint8),
+        ("timers_enabled", ctypes.c_bool),
+        ("timers_disabled", ctypes.c_bool),
+        ("stop_state", ctypes.c_uint8),
+        ("dsp_reg", ctypes.c_uint8),
+        ("output_reg", ctypes.c_uint8 * 4),
+        ("ram_reg", ctypes.c_uint8 * 2),
+        ("cpu_regs", ctypes.c_uint8 * 4),
+        ("new_cpu_regs", ctypes.c_uint8 * 4),
+        ("timer0", SpcTimerState),
+        ("timer1", SpcTimerState),
+        ("timer2", SpcTimerState),
+        ("headroom", ctypes.c_uint8 * 64),
+    )
+
+
 class DebugConfig(ctypes.Structure):
     """Mesen's ``DebugConfig``, mirrored field for field.
 
     Transcribed from ``Core/Shared/SettingTypes.h`` in **the pinned revision**,
     on the same basis as :class:`CpuState` and :class:`SnesConfig`: the core is
-    one commit, every vendored build is that commit, and a header only
+    one commit, every build of it is that commit, and a header only
     describes a binary when it is the binary's own source.
 
     Every field is a ``bool`` but one, and the whole struct is passed by value
@@ -634,20 +729,23 @@ class ControllerConfig(ctypes.Structure):
 
 
 class SnesConfig(ctypes.Structure):
-    """Mesen's ``SnesConfig``, mirrored so that a pad can be plugged in.
+    """Mesen's ``SnesConfig``, mirrored for a pad and for power-on memory.
 
-    Bound reluctantly and for exactly one reason: ``ControllerType`` defaults to
+    Bound reluctantly and for two reasons. ``ControllerType`` defaults to
     ``None`` on both ports, so a core that nobody has configured has no
     controller device at all -- and ``SetInputOverrides`` writes to a device.
     Without this the buttons go nowhere, silently, which is what the first
-    working version of the play session did.
+    working version of the play session did. And ``RamPowerOnState`` defaults
+    to ``Random``, which fills work RAM, VRAM, CGRAM, OAM and save RAM from a
+    generator seeded by ``std::random_device`` -- so without this no two
+    workers start from the same machine. :meth:`MesenCore.load_rom` pushes it
+    to every core, before the load that reads it.
 
     Everything else in it is set to the value the pinned header's own member
-    initialisers give, so applying this leaves the core's settings as they were.
-    Three fields are the only ones that are not zero, and each matters:
-    ``ChannelVolumes`` at 100 (zeroed, the game is silent), ``GsuClockSpeed``
-    at 100 and ``BsxCustomDate`` at -1 (neither reached by SMW, both set anyway
-    rather than left as a difference).
+    initialisers give. Three fields are the only ones that are not zero, and
+    each matters: ``ChannelVolumes`` at 100 (zeroed, the game is silent),
+    ``GsuClockSpeed`` at 100 and ``BsxCustomDate`` at -1 (neither reached by
+    SMW, both set anyway rather than left as a difference).
 
     **The layout is checked by what happens, not by reading it back.** After
     this is applied, ``HasControlDevice`` must report a SNES controller: the
@@ -686,15 +784,31 @@ class SnesConfig(ctypes.Structure):
 
     @classmethod
     def defaults(cls) -> SnesConfig:
-        """The struct as the pinned header default-constructs it.
+        """The struct as the pinned header default-constructs it, but for two.
 
-        Zero everywhere the header says zero, which is nearly everywhere, and
-        the three exceptions written out.
+        Zero everywhere the header says zero, which is nearly everywhere, the
+        three exceptions written out -- and two values that are **not** the
+        header's:
+
+        - ``SpcClockSpeedAdjustment`` is 40, which is what Mesen's own front
+          end pushes (``UI/Config/SnesConfig.cs``). It runs the sound CPU at
+          32040 Hz rather than the nominal 32000, which is where real hardware
+          measures, so the game under test keeps time the way Mesen's window
+          shows it rather than the way a header default does.
+        - ``RamPowerOnState`` is ``AllZeros``, not ``Random``. A render is a
+          function of the cartridge -- its captures are cached by the bytes the
+          game read, the player's on disk by the cartridge's -- and a test run
+          is one somebody may need to see go wrong twice; random power-on
+          memory makes both a function of the process as well. Zeros rather
+          than ones because that is what Mesen's own recorded-test runner uses
+          (``Core/Shared/RecordedRomTest.cpp``).
         """
         config = cls()
         config.channel_volumes = (ctypes.c_uint32 * 8)(*([100] * 8))
         config.gsu_clock_speed = 100
         config.bsx_custom_date = -1
+        config.spc_clock_speed_adjustment = 40
+        config.ram_power_on_state = RAM_ALL_ZEROS
         return config
 
     @classmethod
@@ -707,6 +821,10 @@ class SnesConfig(ctypes.Structure):
 
 #: ``ControllerType::SnesController``, the entry after ``None``.
 CONTROLLER_SNES = 1
+
+#: ``RamState::AllZeros`` in ``Core/Shared/SettingTypes.h``, between
+#: ``Random`` (0) and ``AllOnes`` (2).
+RAM_ALL_ZEROS = 1
 
 
 #: The volume a core is built at, and what :meth:`MesenCore.set_volume` puts
@@ -786,6 +904,86 @@ class AudioConfig(ctypes.Structure):
             audio_player_auto_detect_silence=True,
             audio_player_silence_delay=3,
         )
+
+    @classmethod
+    def player(cls, device: bytes = b"") -> AudioConfig:
+        """:meth:`defaults`, with the audio player told to hold its track.
+
+        Given an ``.spc`` to open, Mesen becomes a music player, and a music
+        player has a playlist: every ``.spc`` in the file's folder, sorted,
+        which it moves along **on its own** -- after the track length the file
+        or the config names, or after three seconds of silence. For an
+        audition that is the wrong instinct twice over. The folder beside a
+        built cartridge holds every song and effect auditioned so far, so a
+        song that played out would be followed by whatever sorts next; and a
+        sound effect *is* a second of sound and then silence, which would be
+        heard as a cue to play the next file. Both are off here, so a song
+        loops as its own engine loops and an effect ends in the silence it
+        ends in, until somebody asks for something else.
+        """
+        config = cls.defaults(device)
+        config.audio_player_enable_track_length = False
+        config.audio_player_auto_detect_silence = False
+        return config
+
+
+class PreferencesConfig(ctypes.Structure):
+    """Mesen's ``PreferencesConfig``, mirrored to switch its front end's
+    conveniences off.
+
+    These are defaults chosen for somebody sitting at Mesen's own window, and
+    nothing here ever pushed a config over them -- so every worker carried
+    them: a **rewind history** serialised, XORed and deflated every thirty
+    frames on the emulation thread and again on every savestate load, growing
+    towards 300 MB; an **autosave** of the whole machine to disk every five
+    minutes of emulated time; the **on-screen display** drawn into a surface
+    nobody reads on every render pass; and a recent-games entry written on
+    every stop. :meth:`quiet` is the same struct with all four off. Measured,
+    rewind alone was about a millisecond of every restore and 8 MiB of the
+    worker's memory.
+
+    Bound on the same terms as :class:`SnesConfig`: the pinned header's
+    fields, in order, and ``quiet`` carries the header's own value for
+    everything it does not mean to change. The three folder overrides are
+    left null, which ``EmuSettings::ProcessString`` reads as "no override".
+    """
+
+    _fields_ = (
+        ("show_fps", ctypes.c_bool),
+        ("show_frame_counter", ctypes.c_bool),
+        ("show_game_timer", ctypes.c_bool),
+        ("show_lag_counter", ctypes.c_bool),
+        ("show_debug_info", ctypes.c_bool),
+        ("disable_osd", ctypes.c_bool),
+        ("allow_background_input", ctypes.c_bool),
+        ("pause_on_movie_end", ctypes.c_bool),
+        ("show_movie_icons", ctypes.c_bool),
+        ("show_turbo_rewind_icons", ctypes.c_bool),
+        ("disable_game_selection_screen", ctypes.c_bool),
+        # ``enum class HudDisplaySize``: Fixed is 0.
+        ("hud_size", ctypes.c_int32),
+        ("auto_save_state_delay", ctypes.c_uint32),
+        ("rewind_buffer_size", ctypes.c_uint32),
+        ("save_folder_override", ctypes.c_char_p),
+        ("save_state_folder_override", ctypes.c_char_p),
+        ("screenshot_folder_override", ctypes.c_char_p),
+    )
+
+    @classmethod
+    def defaults(cls) -> PreferencesConfig:
+        """The struct as the pinned header default-constructs it."""
+        return cls(auto_save_state_delay=5, rewind_buffer_size=300)
+
+    @classmethod
+    def quiet(cls) -> PreferencesConfig:
+        """The defaults with rewind, autosave, the OSD and the recent-games
+        list off: a core that does what it is asked and keeps nothing else."""
+        config = cls.defaults()
+        config.disable_osd = True
+        config.disable_game_selection_screen = True
+        config.auto_save_state_delay = 0
+        config.rewind_buffer_size = 0
+        return config
 
 
 class ControllerState(ctypes.Structure):
@@ -870,7 +1068,7 @@ class CoreBroke(RuntimeError):
 
 
 class EmulatorUnavailable(RuntimeError):
-    """No usable emulator core -- not vendored for this platform, or unloadable.
+    """No usable emulator core -- not built for this platform, or unloadable.
 
     Raised rather than returned so that a caller which forgot to check cannot
     proceed with a half-initialised loader; the editor catches it and degrades
@@ -878,8 +1076,31 @@ class EmulatorUnavailable(RuntimeError):
     """
 
 
+class CpuOnlyRun(NamedTuple):
+    """What one leg of a CPU-only call saw -- see
+    :meth:`MesenCore.calling_cpu_only`."""
+
+    #: The address in ``stops`` the 65816 was about to execute, or ``None``
+    #: when the routine returned.
+    stopped_at: int | None
+    #: The master clock at each pass through the leg's ``mark``.
+    marks: list[int]
+    #: ``(bus address, master clock)`` per write into the leg's ``log`` range,
+    #: in order -- the order and units :meth:`MesenCore.write_log` uses, with
+    #: the address on the 65816's bus rather than in one memory.
+    writes: list[tuple[int, int]]
+
+
+class CpuOnlyFailed(EmulatorUnavailable):
+    """A CPU-only call that did not return: it spent its budget, or executed
+    ``STP``. Nothing the debugger would have reported is visible on that path
+    -- a ``BRK`` there is a jump through the vector, not a stop -- so a caller
+    that wants the evidence runs the routine again under :meth:`MesenCore.call`.
+    """
+
+
 def host_platform() -> tuple[str, str]:
-    """This machine as ``(os, arch)`` in the names the vendor layout uses."""
+    """This machine as ``(os, arch)`` in the names the core directories use."""
     system = "linux" if sys.platform.startswith("linux") else sys.platform
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64", "x64"):
@@ -892,7 +1113,7 @@ def host_platform() -> tuple[str, str]:
 
 
 def platform_dir() -> str:
-    """The vendor directory for this machine, e.g. ``linux-x64``."""
+    """The core directory for this machine, e.g. ``linux-x64``."""
     key = host_platform()
     if key not in _PLATFORM_DIRS:
         raise EmulatorUnavailable(
@@ -948,7 +1169,7 @@ def library_path() -> Path:
         path = Path(str(node))
     except TypeError as exc:  # pragma: no cover - depends on the loader
         raise EmulatorUnavailable(
-            f"the vendored core is not a real file: {exc}"
+            f"the bundled core is not a real file: {exc}"
         ) from exc
     if not path.exists():
         raise EmulatorUnavailable(
@@ -1050,10 +1271,19 @@ class MesenCore:
         *,
         video: bool = False,
         audio: bool = False,
+        single_track: bool = False,
     ) -> None:
         if audio and os.environ.get(self.NO_AUDIO_ENV):
             audio = False
+        #: Which shape of audio config this core is given, now and every time
+        #: the volume moves: the header's own, or the one that stops Mesen's
+        #: music player from moving along a playlist -- see
+        #: :meth:`AudioConfig.player`. Decided here because a core that plays
+        #: ``.spc`` files is built for nothing else.
+        self._audio_shape = AudioConfig.player if single_track else AudioConfig.defaults
         path = library_path()
+        #: The library file this core was loaded from.
+        self.library = path
         try:
             # CDLL, not WinDLL, on every platform: the exports are declared
             # __stdcall but that calling convention does not exist on x86-64,
@@ -1098,27 +1328,42 @@ class MesenCore:
         self._video = video
         self._audio = audio
         self._controller = False
+        #: The :class:`SnesConfig` :meth:`load_rom` pushed, which every field of
+        #: the booted machine's power-on and its ports came from -- and so what
+        #: a cache of that machine is keyed by. ``None`` until a load.
+        self.config: SnesConfig | None = None
         if audio:
             self._configure_audio()
-        # Held for as long as the core is: ctypes does not keep a reference to a
-        # callback the library is holding, so letting either of these be
-        # collected leaves the render thread calling freed memory.
-        self._notify_trampoline: object | None = None
-        self._listener: int | None = None
-        # Every trampoline this core has ever registered, kept alive until the
-        # library itself is gone -- see :meth:`_stop_video` for why
-        # unregistering is not enough to make one collectable.
-        self._retired_trampolines: list[object] = []
-        self._video_sink = None
-        # The debugger's half of the same arrangement -- see
-        # :meth:`watch_for_brk`. The break is written by the emulation thread
-        # from inside the notification and read by whichever thread is waiting
-        # for the machine, which is what a single assignment of an immutable
-        # tuple is safe for.
-        self._break_trampoline: object | None = None
-        self._break_listener: int | None = None
+        # Every core, not only one with sound: the loader worker pays for
+        # rewind and autosave exactly as the play worker does.
+        self._lib.SetPreferences(PreferencesConfig.quiet())
+        #: What :meth:`_notified` hands a frame and a frame's end to, or
+        #: ``None`` while nobody is watching -- see :meth:`capture_video`.
+        self._on_frame: Callable[[int, int, bytes], None] | None = None
+        self._on_frame_done: Callable[[], None] | None = None
+        self._first_frame = threading.Event()
+        # The break is written by the emulation thread from inside the
+        # notification and read by whichever thread is waiting for the
+        # machine, which is what a single assignment of an immutable tuple is
+        # safe for -- see :meth:`watch_for_brk`.
         self._break: tuple[int, int] | None = None
         self._watching_brk = False
+        #: Whether ``SnesBreakOnBrk`` is set right now -- what :meth:`load_state`
+        #: puts back after taking it off for the load.
+        self._brk_armed = False
+        # **One listener, for the core's whole life.** Mesen calls every
+        # registered listener for every notification, on whichever thread sends
+        # it -- the emulation thread twice a frame, the render thread once --
+        # and each call into a ctypes callback is a Python entry and a GIL
+        # acquisition. Two listeners, one for frames and one for breaks, was
+        # twice that; one that dispatches on the kind is the floor. Held here
+        # because ctypes does not keep a reference to a callback the library is
+        # holding, and dropped only after ``Release`` has joined every thread
+        # that could still be inside it -- see :meth:`release`.
+        self._trampoline: object | None = NOTIFICATION_CALLBACK(self._notified)
+        self._listener: int | None = self._lib.RegisterNotificationCallback(
+            self._trampoline
+        )
         #: Called with ``(source, cpu)`` while the machine is still stopped at
         #: a break, and whatever it returns is carried on :class:`CoreBroke`.
         #: The core gathers nothing itself: what is worth reading off a stopped
@@ -1163,22 +1408,24 @@ class MesenCore:
             fn.restype = None
             fn.argtypes = []
 
-        for name in ("IsRunning", "IsPaused"):
-            fn = getattr(lib, name)
-            fn.restype = c.c_bool
-            fn.argtypes = []
+        lib.IsPaused.restype = c.c_bool
+        lib.IsPaused.argtypes = []
 
         # Step(cpuType, count, stepType). All three primitives, so this is on
         # the safe side of the line the module docstring draws.
         lib.Step.restype = None
         lib.Step.argtypes = [c.c_int32, c.c_int32, c.c_int32]
 
-        # The one structure-passing pair that is bound, against a struct
-        # mirrored from the pinned revision's own header -- see CpuState.
+        # The one structure-passing pair that is bound, against structs
+        # mirrored from the pinned revision's own headers -- see CpuState and
+        # SpcState. A bare address rather than a typed pointer, because the
+        # export takes a ``BaseState&`` and fills whichever processor's
+        # structure the type names: the callers pass the address of the one
+        # that matches.
         for name in ("GetCpuState", "SetCpuState"):
             fn = getattr(lib, name)
             fn.restype = None
-            fn.argtypes = [c.POINTER(CpuState), c.c_int32]
+            fn.argtypes = [c.c_void_p, c.c_int32]
 
         # The debugger, which is how a BRK is noticed. Three primitives and
         # one by-value struct -- see DebugConfig -- against a debugger the
@@ -1232,6 +1479,28 @@ class MesenCore:
         else:
             self._write_log_capacity = 0
 
+        # The CPU-only run (`0004-cpu-only-run.patch`), probed for the same
+        # way: a library that predates the patch lacks all three exports, and
+        # every caller falls back to `call` -- see `has_cpu_only`.
+        try:
+            lib.RunCpuOnly.restype = c.c_int32
+            lib.RunCpuOnly.argtypes = [
+                c.c_void_p,
+                c.c_uint32,
+                c.c_uint32,
+                c.c_uint64,
+                c.c_uint32,
+                c.c_uint32,
+            ]
+            for name in ("GetCpuOnlyWrites", "GetCpuOnlyMarks"):
+                fn = getattr(lib, name)
+                fn.restype = c.c_uint32
+                fn.argtypes = [c.c_void_p, c.c_uint32]
+        except AttributeError:
+            self._cpu_only = False
+        else:
+            self._cpu_only = True
+
         lib.GetMemorySize.restype = c.c_uint32
         lib.GetMemorySize.argtypes = [c.c_int32]
 
@@ -1246,6 +1515,8 @@ class MesenCore:
 
         lib.SetMemoryValue.restype = None
         lib.SetMemoryValue.argtypes = [c.c_int32, c.c_uint32, c.c_uint8]
+        lib.SetMemoryValues.restype = None
+        lib.SetMemoryValues.argtypes = [c.c_int32, c.c_uint32, c.c_char_p, c.c_int32]
 
         lib.SaveStateFile.restype = None
         lib.SaveStateFile.argtypes = [c.c_char_p]
@@ -1272,6 +1543,9 @@ class MesenCore:
         lib.SetAudioConfig.restype = None
         lib.SetAudioConfig.argtypes = [AudioConfig]
 
+        lib.SetPreferences.restype = None
+        lib.SetPreferences.argtypes = [PreferencesConfig]
+
         lib.HasControlDevice.restype = c.c_bool
         lib.HasControlDevice.argtypes = [c.c_int32]
 
@@ -1283,18 +1557,43 @@ class MesenCore:
         raw = self._lib.GetMesenVersion()
         return ((raw >> 16) & 0xFF, (raw >> 8) & 0xFF, raw & 0xFF)
 
-    def load_rom(self, rom: Path) -> None:
+    def load_rom(self, rom: Path, *, paced: bool = False) -> None:
+        """Open ``rom`` -- a cartridge, or an ``.spc`` -- and let it run.
+
+        Flat out, unless ``paced``: a loader wants the frames between a
+        request and a loaded level over with, and a level for playing is
+        wound forward the same way and slowed down once it is there. An
+        ``.spc`` is the one thing opened to be *heard from the first frame*,
+        and the core starts executing the moment ``LoadRom`` returns -- so
+        for that the limiter is left where the load leaves it, at console
+        speed, rather than switched on here and off again a debugger
+        initialisation later. That gap is tens of milliseconds of wall
+        clock and seconds of console time, which is a sound effect gone by
+        before anybody could hear it.
+
+        The :class:`SnesConfig` goes in first, because the console reads it
+        while ``LoadRom`` constructs it: the control devices, and what memory
+        holds at power-on.
+        """
+        self.config = (
+            SnesConfig.with_controller() if self._controller else SnesConfig.defaults()
+        )
+        self._lib.SetSnesConfig(self.config)
         if not self._lib.LoadRom(str(rom).encode(), b""):
             raise EmulatorUnavailable(f"the core refused to load {rom}")
         self._rom_loaded = True
 
-        # **After** LoadRom, never before. Loading a ROM resets the emulation
-        # flags, so a MaximumSpeed set during construction is silently discarded
-        # and the core paces itself to 60 fps for a display nobody is watching --
-        # which costs 520 ms per level load instead of 170 ms. Nothing reports
-        # this; the only symptom is that everything takes exactly real time.
-        # Mesen's own headless test runner sets these here for the same reason.
-        self.set_maximum_speed(True)
+        # **After** LoadRom, never before. Loading a ROM runs
+        # RewindManager::InitHistory, whose Reset clears exactly two flags,
+        # MaximumSpeed and Rewind -- whatever the rewind buffer's size, so
+        # switching rewind off does not spare this. A MaximumSpeed set during
+        # construction is therefore silently discarded and the core paces
+        # itself to 60 fps for a display nobody is watching -- which costs
+        # 520 ms per level load instead of 170 ms. Nothing reports this; the
+        # only symptom is that everything takes exactly real time. Mesen's own
+        # headless test runner sets these here for the same reason.
+        if not paced:
+            self.set_maximum_speed(True)
         self._lib.SetEmulationFlag(FLAG_CONSOLE_MODE, True)
         # The memory dumper belongs to the debugger, which is created on demand
         # by the first call that needs it -- so the layout check has to come
@@ -1347,15 +1646,29 @@ class MesenCore:
         if self._break is not None:
             self._break = None
             self._lib.ResumeExecution()
-        # Before Release: the render thread is still calling the trampoline
-        # until the listener is taken down.
         self._stop_video()
         self._stop_breaks()
+        # **Unregistering does not mean the trampoline has stopped being
+        # called.** Mesen's notification manager copies its listener list
+        # under a lock and then dispatches without one, so a thread already
+        # inside ``SendNotification`` holds the listener alive across an
+        # unregister -- and the next notification, including the two that
+        # ``Release`` itself sends while stopping, finds it still there and
+        # calls straight through to whatever address the callback holds.
+        # Dropping the ctypes thunk here would make that address freed memory:
+        # an illegal instruction on the thread that got there first, which on
+        # Windows surfaces as ``0xc000001d`` raised out of ``Release`` and
+        # depends entirely on a frame landing in the same millisecond as the
+        # close. So the thunk is kept until Release has returned.
+        if self._listener is not None:
+            # The argtypes declared in _bind do the pointer conversion.
+            self._lib.UnregisterNotificationCallback(self._listener)
+            self._listener = None
         self._lib.Release()
         # Only here, and never before Release has returned. Release stops the
         # emulation and render threads and joins them, so this is the first
-        # moment at which nothing native can still be inside a trampoline.
-        self._retired_trampolines.clear()
+        # moment at which nothing native can still be inside the trampoline.
+        self._trampoline = None
         self._lib = None
         # After ``Release``, which is what takes the sound manager -- and the
         # handle it is still holding -- down.
@@ -1390,40 +1703,17 @@ class MesenCore:
         if self._watching_brk:
             return
         lib = self._lib
-
-        def notified(kind: int, parameter: int) -> None:
-            # On the emulation thread, which then blocks until something calls
-            # ResumeExecution -- so this does as little as a thread that has
-            # stopped a machine mid-instruction should.
-            if kind != NOTIFY_CODE_BREAK or not parameter:
-                return
-            event = ctypes.cast(parameter, ctypes.POINTER(BreakEvent)).contents
-            if event.source == BREAK_SOURCE_BRK:
-                self._break = (event.source, event.source_cpu)
-
-        trampoline = NOTIFICATION_CALLBACK(notified)
-        self._break_trampoline = trampoline
-        self._break_listener = lib.RegisterNotificationCallback(trampoline)
+        # Before the debugger is armed, so the first break has a listener: the
+        # core's one trampoline reports ``CodeBreak`` only while this is set.
+        self._watching_brk = True
         self.arm_brk(True)
         lib.SetDebuggerFlag(DEBUGGER_FLAG_SNES, True)
         lib.SetDebuggerFlag(DEBUGGER_FLAG_SA1, True)
         lib.InitializeDebugger()
         lib.ResumeExecution()
-        self._watching_brk = True
 
     def _stop_breaks(self) -> None:
-        """Take the break listener down, the way :meth:`_stop_video` does.
-
-        Retired rather than dropped: the library holds the pointer until
-        ``Release`` has joined its threads, so a trampoline collected here
-        would be freed memory an emulation thread is still calling.
-        """
-        if self._break_listener is None:
-            return
-        self._lib.UnregisterNotificationCallback(ctypes.c_void_p(self._break_listener))
-        self._break_listener = None
-        self._retired_trampolines.append(self._break_trampoline)
-        self._break_trampoline = None
+        """Stop noticing breaks. The listener stays; it simply reports none."""
         self._watching_brk = False
 
     def arm_brk(self, armed: bool) -> None:
@@ -1437,6 +1727,7 @@ class MesenCore:
         config = DebugConfig()
         config.snes_break_on_brk = bool(armed)
         self._lib.SetDebugConfig(config)
+        self._brk_armed = bool(armed)
 
     @property
     def broke_on_brk(self) -> bool:
@@ -1541,8 +1832,19 @@ class MesenCore:
 
     # -- pictures ----------------------------------------------------------
 
-    def capture_video(self, sink, timeout: float = 5.0) -> None:
+    def capture_video(
+        self,
+        sink,
+        timeout: float = 5.0,
+        *,
+        on_frame_done: Callable[[], None] | None = None,
+    ) -> None:
         """Have ``sink(width, height, pixels)`` called for every frame drawn.
+
+        ``on_frame_done``, if given, is called with nothing for every frame
+        the emulator *finishes* -- ``PpuFrameDone``, on the emulation thread
+        -- which is the honest count of frames the machine produced. The
+        renderer's calls are not: see :data:`NOTIFY_PPU_FRAME_DONE`.
 
         ``pixels`` is ``width * height`` little-endian ``0xAARRGGBB`` words --
         Qt's ``Format_RGB32`` byte for byte. The copy is made inside the
@@ -1564,36 +1866,11 @@ class MesenCore:
             raise EmulatorUnavailable(
                 "this core was created without video; pass video=True to see frames"
             )
-        seen = threading.Event()
-
-        def trampoline(kind: int, parameter: int) -> None:
-            if kind != NOTIFY_REFRESH_SOFTWARE_RENDERER or not parameter:
-                return
-            try:
-                surface = ctypes.cast(
-                    parameter, ctypes.POINTER(SoftwareRendererFrame)
-                ).contents.frame
-                width, height = surface.width, surface.height
-                if (
-                    not surface.buffer
-                    or not 0 < width <= MAX_FRAME_DIMENSION
-                    or not 0 < height <= MAX_FRAME_DIMENSION
-                ):
-                    # Not a frame -- so this is not the notification we think it
-                    # is. Dropping it is the only safe move; the wait below turns
-                    # a run of these into a legible failure.
-                    return
-                pixels = ctypes.string_at(surface.buffer, width * height * 4)
-                seen.set()
-                sink(width, height, pixels)
-            except Exception:  # noqa: BLE001 - there is no caller to raise into
-                pass
-
         self._stop_video()
-        self._video_sink = sink
-        self._notify_trampoline = NOTIFICATION_CALLBACK(trampoline)
-        self._listener = self._lib.RegisterNotificationCallback(self._notify_trampoline)
-        if not seen.wait(timeout):
+        self._first_frame.clear()
+        self._on_frame_done = on_frame_done
+        self._on_frame = sink
+        if not self._first_frame.wait(timeout):
             self._stop_video()
             raise EmulatorUnavailable(
                 f"no frame arrived within {timeout:g}s of asking for video: "
@@ -1603,29 +1880,58 @@ class MesenCore:
             )
 
     def _stop_video(self) -> None:
-        """Take the listener down, but keep the trampoline. Safe with none.
+        """Stop handing frames on. The listener stays; it has nowhere to
+        deliver to and returns at once. Safe with none."""
+        self._on_frame = None
+        self._on_frame_done = None
 
-        **Unregistering does not mean the trampoline has stopped being
-        called.** Mesen's notification manager copies its listener list under a
-        lock and then dispatches without one, so a thread already inside
-        ``SendNotification`` holds the listener alive across an unregister --
-        and the next notification, including the two that ``Release`` itself
-        sends while stopping, finds it still there and calls straight through
-        to whatever address the callback holds. Dropping the ctypes thunk here
-        makes that address freed memory: an illegal instruction on the thread
-        that got there first, which on Windows surfaces as ``0xc000001d``
-        raised out of ``Release`` and depends entirely on a frame landing in
-        the same millisecond as the close. So the thunk is retired rather than
-        released, and :meth:`release` frees the retired ones once the library
-        has joined every thread that could reach them.
+    def _notified(self, kind: int, parameter: int) -> None:
+        """Every notification the core sends, on the thread that sends it.
+
+        Three are acted on and the rest return in two comparisons. A frame's
+        end and a break arrive on the emulation thread -- the break with the
+        machine stopped mid-instruction behind it, so it does as little as
+        such a thread should -- and a picture on the render thread, under a
+        lock the renderer needs. Nothing here may raise: there is no caller
+        to raise into, only C++ that would not survive it.
         """
-        if self._listener is not None:
-            self._lib.UnregisterNotificationCallback(self._listener)
-            self._listener = None
-        if self._notify_trampoline is not None:
-            self._retired_trampolines.append(self._notify_trampoline)
-            self._notify_trampoline = None
-        self._video_sink = None
+        try:
+            if kind == NOTIFY_PPU_FRAME_DONE:
+                done = self._on_frame_done
+                if done is not None:
+                    done()
+            elif kind == NOTIFY_REFRESH_SOFTWARE_RENDERER:
+                sink = self._on_frame
+                if sink is not None and parameter:
+                    self._deliver_frame(sink, parameter)
+            elif kind == NOTIFY_CODE_BREAK:
+                if self._watching_brk and parameter:
+                    event = ctypes.cast(parameter, ctypes.POINTER(BreakEvent)).contents
+                    if event.source == BREAK_SOURCE_BRK:
+                        self._break = (event.source, event.source_cpu)
+        except Exception:  # noqa: BLE001 - there is no caller to raise into
+            pass
+
+    def _deliver_frame(
+        self, sink: Callable[[int, int, bytes], None], parameter: int
+    ) -> None:
+        """Copy the picture out of the renderer's surface and hand it on."""
+        surface = ctypes.cast(
+            parameter, ctypes.POINTER(SoftwareRendererFrame)
+        ).contents.frame
+        width, height = surface.width, surface.height
+        if (
+            not surface.buffer
+            or not 0 < width <= MAX_FRAME_DIMENSION
+            or not 0 < height <= MAX_FRAME_DIMENSION
+        ):
+            # Not a frame -- so this is not the notification we think it is.
+            # Dropping it is the only safe move; capture_video's wait turns a
+            # run of these into a legible failure.
+            return
+        pixels = ctypes.string_at(surface.buffer, width * height * 4)
+        self._first_frame.set()
+        sink(width, height, pixels)
 
     # -- buttons -----------------------------------------------------------
 
@@ -1645,7 +1951,7 @@ class MesenCore:
         """
         self._audio_device = ctypes.create_string_buffer(b"")
         self._lib.SetAudioConfig(
-            AudioConfig.defaults(ctypes.cast(self._audio_device, ctypes.c_char_p))
+            self._audio_shape(ctypes.cast(self._audio_device, ctypes.c_char_p))
         )
 
     def set_volume(self, percent: int) -> None:
@@ -1662,24 +1968,24 @@ class MesenCore:
         """
         if not self._audio:
             return
-        config = AudioConfig.defaults(ctypes.cast(self._audio_device, ctypes.c_char_p))
+        config = self._audio_shape(ctypes.cast(self._audio_device, ctypes.c_char_p))
         config.master_volume = int(percent)
         self._lib.SetAudioConfig(config)
 
     def attach_controller(self) -> None:
         """Plug a SNES pad into port 1.
 
-        **Call this before** :meth:`load_rom`, which checks that it took.
-        Control devices are built from the settings when the console is
-        constructed, and that happens at ROM load -- so configuring afterwards
-        leaves the machine without one until something else rebuilds them.
+        **Call this before** :meth:`load_rom`, which pushes the configuration
+        and checks that the pad took. Control devices are built from the
+        settings when the console is constructed, and that happens at ROM
+        load -- so configuring afterwards leaves the machine without one until
+        something else rebuilds them.
 
         Nothing has a controller by default -- ``ControllerType::None`` on both
         ports -- and ``SetInputOverrides`` writes into a device rather than onto
         the bus, so without this every button press is discarded in silence.
         That is not hypothetical: it is what the first version of this did.
         """
-        self._lib.SetSnesConfig(SnesConfig.with_controller())
         self._controller = True
 
     def set_buttons(self, state: ControllerState, port: int = 0) -> None:
@@ -1698,33 +2004,48 @@ class MesenCore:
         self._lib.Pause()
 
     def halt(self, timeout: float = 2.0) -> None:
-        """Stop the core and wait until it has actually stopped.
+        """Stop the core and wait until it is parked.
 
-        **``Pause`` is a request, not a stop.** It returns immediately while the
-        emulation thread carries on to a convenient boundary, so anything that
-        writes CPU state straight after pausing is racing it -- the write lands
-        and the thread then continues from wherever it already was, which looks
-        exactly like the write having been ignored.
+        **``Pause`` is a request, not a stop** -- and with the debugger
+        attached, which it always is here for the ``BRK`` watch, it is a
+        *one-instruction step*: the machine is let go, runs exactly one
+        instruction, and parks in a break. Anything that writes CPU state
+        before that park has landed is racing it, and the race is not the one
+        it looks like. The registers are written while the step is still
+        pending, so the pending instruction executes **at the new program
+        counter**: :meth:`call` putting the caller's registers back after a
+        routine was running one instruction of the game at the caller's old
+        address, each call, over whatever memory the caller had rewritten.
+        The sprite probe does that for every pass of every sprite, and under
+        load -- when the emulation thread had not been scheduled by the time
+        this returned -- the game's main loop crept forward one instruction
+        per call until a pointer read off the probe's memory sent it into RAM
+        and a ``$00`` there broke as a ``BRK``, reported against the next
+        sprite probed.
 
-        ``IsPaused`` is no help: it reports the debugger's break state, and a
-        plain ``Pause`` leaves it false. The cycle counter is the honest signal.
-        Two consecutive reads agreeing means nothing is executing.
+        So the wait is for the **park flag**, ``IsPaused``: the debugger's
+        ``_waitForBreakResume``, raised by the emulation thread as it goes
+        to sleep inside the break and lowered only by a resume or a step. A
+        stable cycle counter is not that proof -- a thread the host has not
+        run yet has a stable counter too. A machine already parked is asked
+        for nothing, since the request would be an instruction nobody wanted.
         """
-        self.pause()
+        if not self.paused:
+            self.pause()
         deadline = time.monotonic() + timeout
-        previous = self.cpu_state().cycle_count
-        while time.monotonic() < deadline:
-            time.sleep(0.0005)
-            current = self.cpu_state().cycle_count
-            if current == previous:
-                return
-            previous = current
-        raise EmulatorUnavailable(f"the core kept running {timeout:g}s after a pause")
+        while not self.paused:
+            if time.monotonic() >= deadline:
+                raise EmulatorUnavailable(
+                    f"the core kept running {timeout:g}s after a pause"
+                )
+            time.sleep(CALL_POLL)
 
     def resume(self) -> None:
         self._lib.Resume()
 
-    def start(self, timeout: float = 1.0) -> None:
+    def start(
+        self, timeout: float = 1.0, clock: Callable[[], int] | None = None
+    ) -> None:
         """Resume, and make sure the request took.
 
         **``Resume`` is a request too, and one of them can be lost.** ``Pause``
@@ -1742,10 +2063,20 @@ class MesenCore:
 
         Asking again is safe because a resume that was *not* lost has already
         started the machine, which is what the cycle counter is checked for.
-        """
-        self._arm(self.resume, timeout, "a resume")
 
-    def _arm(self, ask: Callable[[], None], timeout: float, what: str) -> None:
+        ``clock`` is which counter says so: the main CPU's unless told
+        otherwise, and the sound chip's on an audition core, where the main
+        CPU is halted and would never move -- see :meth:`spc_cycles`.
+        """
+        self._arm(self.resume, timeout, "a resume", clock)
+
+    def _arm(
+        self,
+        ask: Callable[[], None],
+        timeout: float,
+        what: str,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
         """Ask the core to run, and keep asking until the cycle counter moves.
 
         The one loop behind :meth:`start` and :meth:`step_frame`, which face
@@ -1758,19 +2089,20 @@ class MesenCore:
         against the microseconds a resume takes to show, which is what keeps a
         re-ask from landing on a request that was merely slow to start.
         """
-        base = self.cpu_state().cycle_count
+        read = clock or (lambda: self.cpu_state().cycle_count)
+        base = read()
         deadline = time.monotonic() + timeout
         while True:
             ask()
             settle = time.monotonic() + RESUME_CONFIRM
             while time.monotonic() < settle:
-                if self.cpu_state().cycle_count != base:
+                if read() != base:
                     return
                 time.sleep(CALL_POLL)
             # Read once more, as late as anything can be read before asking
             # again: the settle loop's last look is a poll interval short of
             # the deadline it was waiting on.
-            if self.cpu_state().cycle_count != base:
+            if read() != base:
                 return
             if time.monotonic() >= deadline:
                 raise EmulatorUnavailable(
@@ -1778,13 +2110,9 @@ class MesenCore:
                 )
 
     @property
-    def running(self) -> bool:
-        return bool(self._lib.IsRunning())
-
-    @property
     def paused(self) -> bool:
-        """Whether execution is stopped. Not the same as :attr:`running`, which
-        asks whether a ROM is open at all."""
+        """Whether execution is stopped -- not whether a ROM is open at all,
+        which is a different question and one nothing here asks."""
         return bool(self._lib.IsPaused())
 
     def step_frame(self, count: int = 1, timeout: float = 5.0) -> None:
@@ -1810,10 +2138,12 @@ class MesenCore:
         timing out means the machine is not where the caller thinks, which is
         worth an exception rather than a plausible wrong answer.
 
-        **One step armed for ``count`` frames, not ``count`` steps of one.** The
-        handshake costs about 10 ms and a frame costs about 6, so stepping one
-        at a time triples the price of every multi-frame wait: two frames
-        measured 32 ms as a loop and 22 ms as one step. Verified equivalent --
+        **One step armed for ``count`` frames, not ``count`` steps of one.** On
+        a core without ``0005-short-paused-wait.patch`` the handshake costs
+        about 10 ms and a frame about 6, so stepping one at a time triples the
+        price of every multi-frame wait: two frames measured 32 ms as a loop
+        and 22 ms as one step. With the patch the handshake is well under a
+        millisecond and the saving is that much smaller. Verified equivalent --
         the frame counter advances by exactly ``count`` either way, and work RAM
         and VRAM come out byte-identical (smw/tmp/step_equivalence_probe.py).
 
@@ -1854,7 +2184,7 @@ class MesenCore:
         the main CPU, which is the one this package drives.
         """
         state = CpuState()
-        self._lib.GetCpuState(ctypes.byref(state), cpu)
+        self._lib.GetCpuState(ctypes.addressof(state), cpu)
         return state
 
     def set_cpu_state(self, state: CpuState, cpu: int = CPU_TYPE_SNES) -> None:
@@ -1865,7 +2195,27 @@ class MesenCore:
         skipped. Read one, change what you mean to, write it back, and nothing
         else moves.
         """
-        self._lib.SetCpuState(ctypes.byref(state), cpu)
+        self._lib.SetCpuState(ctypes.addressof(state), cpu)
+
+    def cycles(self) -> int:
+        """The main CPU's cycle counter: the clock every wait here reads."""
+        return int(self.cpu_state().cycle_count)
+
+    def spc_state(self) -> SpcState:
+        """The sound chip's registers, through the same export as the CPU's.
+
+        A different structure for a different processor -- ``GetCpuState``
+        copies ``sizeof(SpcState)`` bytes for ``CpuType::Spc`` -- and read
+        for one field of it: see :class:`SpcState`.
+        """
+        state = SpcState()
+        self._lib.GetCpuState(ctypes.addressof(state), CPU_TYPE_SPC)
+        return state
+
+    def spc_cycles(self) -> int:
+        """The sound chip's cycle counter: the one clock that moves while an
+        ``.spc`` plays, since that console's main CPU is halted."""
+        return int(self.spc_state().cycle)
 
     # -- calling a cartridge routine ---------------------------------------
 
@@ -1951,34 +2301,7 @@ class MesenCore:
         Whatever the routine did to memory stays, which is the entire point;
         restore a savestate to undo that.
         """
-        self.halt()
-        self._write_bytes(
-            MemoryType.SNES_WORK_RAM, CALL_STUB & 0xFFFF, call_stub(address)
-        )
-        self.write(MemoryType.SNES_WORK_RAM, CALL_DONE & 0xFFFF, 0x00)
-
-        saved = self.cpu_state()
-        entry = CpuState.from_buffer_copy(bytes(saved))
-        entry.address = CALL_STUB
-        entry.ps = CALL_ENTRY_PS
-        entry.sp = CALL_ENTRY_SP
-        entry.d = direct_page
-        entry.dbr = 0x00
-        entry.emulation_mode = False
-        entry.stop_state = CALL_ENTRY_STOP_STATE
-        entry.a = entry.x = entry.y = 0x0000
-        # A halt that landed on a frame boundary -- which is where step_frame
-        # always stops -- leaves the VBlank NMI latched, and an entry that
-        # inherits the latch takes the interrupt before the stub's first
-        # instruction. This game runs its whole frame from the NMI handler, so
-        # that is a frame of the game over whatever half-written state the
-        # caller has staged. The latch is the machine's, not the routine's:
-        # cleared here, and put back with the rest of the saved state after.
-        entry.nmi_flag_counter = 0
-        entry.need_nmi = False
-        entry.irq_source = 0
-        self.set_cpu_state(entry)
-
+        saved = self._enter_call(address, direct_page)
         started = time.monotonic()
         checked = started
         last_count, last_moved = saved.cycle_count, started
@@ -2028,15 +2351,150 @@ class MesenCore:
                         )
                 time.sleep(CALL_POLL)
         finally:
-            # Halted rather than paused: `Pause` returns while the emulation
-            # thread runs on to a boundary, so the registers below would be
-            # written under a machine that is still executing and the clock
-            # they are stamped with sampled off one. See :meth:`halt`.
-            self.halt()
-            # The registers as they were, on the clock as it now is.
-            restored = CpuState.from_buffer_copy(bytes(saved))
-            restored.cycle_count = self.cpu_state().cycle_count
-            self.set_cpu_state(restored)
+            self._leave_call(saved)
+
+    def _enter_call(self, address: int, direct_page: int) -> CpuState:
+        """Halt, write the call stub for ``address`` and point the CPU at it
+        with the pinned entry state; return the registers to put back."""
+        self.halt()
+        self._write_bytes(
+            MemoryType.SNES_WORK_RAM, CALL_STUB & 0xFFFF, call_stub(address)
+        )
+        self.write(MemoryType.SNES_WORK_RAM, CALL_DONE & 0xFFFF, 0x00)
+
+        saved = self.cpu_state()
+        entry = CpuState.from_buffer_copy(bytes(saved))
+        entry.address = CALL_STUB
+        entry.ps = CALL_ENTRY_PS
+        entry.sp = CALL_ENTRY_SP
+        entry.d = direct_page
+        entry.dbr = 0x00
+        entry.emulation_mode = False
+        entry.stop_state = CALL_ENTRY_STOP_STATE
+        entry.a = entry.x = entry.y = 0x0000
+        # A halt that landed on a frame boundary -- which is where step_frame
+        # always stops -- leaves the VBlank NMI latched, and an entry that
+        # inherits the latch takes the interrupt before the stub's first
+        # instruction. This game runs its whole frame from the NMI handler, so
+        # that is a frame of the game over whatever half-written state the
+        # caller has staged. The latch is the machine's, not the routine's:
+        # cleared here, and put back with the rest of the saved state after.
+        entry.nmi_flag_counter = 0
+        entry.need_nmi = False
+        entry.irq_source = 0
+        self.set_cpu_state(entry)
+        return saved
+
+    def _leave_call(self, saved: CpuState) -> None:
+        """Put the registers ``_enter_call`` saved back, on today's clock."""
+        # Halted rather than paused: `Pause` returns while the emulation
+        # thread runs on to a boundary, so the registers below would be
+        # written under a machine that is still executing and the clock
+        # they are stamped with sampled off one. See :meth:`halt`.
+        self.halt()
+        # The registers as they were, on the clock as it now is.
+        restored = CpuState.from_buffer_copy(bytes(saved))
+        restored.cycle_count = self.cpu_state().cycle_count
+        self.set_cpu_state(restored)
+
+    @property
+    def has_cpu_only(self) -> bool:
+        """Whether this core carries the CPU-only run's exports."""
+        return self._cpu_only
+
+    @contextmanager
+    def calling_cpu_only(
+        self,
+        address: int,
+        budget: int = CALL_BUDGET,
+        direct_page: int = 0x0000,
+    ) -> Iterator[Callable[..., CpuOnlyRun]]:
+        """:meth:`call`, with the 65816 run alone on this thread and the
+        debugger detached (``packaging/mesen-patches/0004-cpu-only-run``).
+
+        The entry state, the registers put back afterwards and ``budget`` are
+        :meth:`call`'s. What is yielded runs the routine:
+        ``run(stops=(), mark=None, log=None)`` executes until the routine
+        returns or the 65816 is about to execute one of ``stops``, and says
+        which (:class:`CpuOnlyRun`). Run it again to go on from a stop -- with
+        different ``stops``, since a leg that starts on one of its own stops
+        ends at once -- until a leg returns. ``mark`` is an address whose
+        every pass the leg's ``marks`` record, and ``log`` a range
+        ``(start, end)`` of the 65816's bus whose every write its ``writes``
+        record; they are what the debugger's access counters and write log are
+        on :meth:`call`, which this path does not feed.
+
+        **Only the 65816 and its memory run.** The PPU, the H-clock events
+        (HDMA, DRAM refresh), the IRQ counters and the coprocessor do not
+        advance, so no interrupt fires except one the routine raises itself --
+        enabling NMI over a latched VBlank flag does -- and the sound CPU
+        catches up only when the routine touches its ports. Afterwards the
+        master clock has moved and the rest of the machine has not: read
+        memory, restore a savestate. It is several times faster than
+        :meth:`call` on a long routine because the console it skips is most of
+        what emulating a cycle costs, and because nothing waits on the
+        emulation thread.
+
+        Raises :class:`CpuOnlyFailed` for a routine that spends the budget or
+        executes ``STP`` -- which is also what a ``BRK`` comes to here, since
+        with the debugger detached it is an ordinary jump through the vector.
+        """
+        if not self._cpu_only:
+            raise EmulatorUnavailable("this core does not carry the CPU-only run")
+        saved = self._enter_call(address, direct_page)
+        spent = 0
+        returned = False
+
+        def run(
+            stops: Sequence[int] = (),
+            mark: int | None = None,
+            log: tuple[int, int] | None = None,
+        ) -> CpuOnlyRun:
+            nonlocal spent, returned
+            if returned:
+                raise RuntimeError("the routine has already returned")
+            addresses = (CALL_SPIN, *stops)
+            start, end = log or (0, 0)
+            before = self.cpu_state().cycle_count
+            reached = self._lib.RunCpuOnly(
+                (ctypes.c_uint32 * len(addresses))(*addresses),
+                len(addresses),
+                NO_MARK if mark is None else mark,
+                max(0, budget - spent),
+                start,
+                end,
+            )
+            spent += self.cpu_state().cycle_count - before
+            if reached in CPU_ONLY_REFUSALS:
+                raise EmulatorUnavailable(
+                    f"the core refused a CPU-only run: {CPU_ONLY_REFUSALS[reached]}"
+                )
+            if reached < 0:
+                raise CpuOnlyFailed(
+                    f"{hexnum(address, 6)} did not return within {budget} cycles"
+                    " of a CPU-only run"
+                )
+            flat = self._cpu_only_log(self._lib.GetCpuOnlyWrites, 2)
+            returned = reached == 0
+            return CpuOnlyRun(
+                None if returned else addresses[reached],
+                self._cpu_only_log(self._lib.GetCpuOnlyMarks, 1),
+                list(zip(flat[1::2], flat[::2], strict=True)),
+            )
+
+        try:
+            yield run
+        finally:
+            self._leave_call(saved)
+
+    @staticmethod
+    def _cpu_only_log(read: Callable[..., int], width: int) -> list[int]:
+        """One of ``RunCpuOnly``'s logs: asked for its count, then copied."""
+        count = read(None, 0)
+        values = (ctypes.c_uint64 * (count * width))()
+        if count:
+            read(values, count)
+        return list(values)
 
     def finished(self, flag: int) -> bool:
         """Whether the stub has raised ``flag`` -- one byte, read while running."""
@@ -2096,8 +2554,20 @@ class MesenCore:
         self.call(INTERRUPT_STUB)
 
     def _await(self, condition, timeout: float, what: str) -> None:
+        """Wait for ``condition``, noticing a ``BRK`` on the way.
+
+        A machine stopped at a ``BRK`` is paused too, so a wait that only
+        looked for "paused" would hand a stopped-at-an-exception machine back
+        as a finished step, and the break would be found -- and reported --
+        by whatever asked the machine to run next. Raised here instead, with
+        the evidence, the way :meth:`call` does.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self.broke_on_brk:
+                raise CoreBroke(
+                    "the cartridge hit a BRK during a frame step", self.take_break()
+                )
             if condition():
                 return
             time.sleep(0.0002)
@@ -2227,10 +2697,18 @@ class MesenCore:
     def _write_bytes(
         self, memory: MemoryType, offset: int, data: Sequence[int]
     ) -> None:
-        """Write consecutive bytes, one debugger call each -- there is no bulk
-        write below a whole memory."""
-        for n, byte in enumerate(data):
-            self.write(memory, offset + n, byte)
+        """Write consecutive bytes in one debugger call.
+
+        ``SetMemoryValues`` is the memory dumper's bulk write: one break of
+        the machine, one undo batch, one pass over the bytes. The per-byte
+        ``SetMemoryValue`` is the same routine with a length of one, so a run
+        written through it paid the break and the batch per byte -- a level's
+        object stream is thousands of them, on every test run and every
+        preview. Same side-effect handling either way.
+        """
+        if not data:
+            return
+        self._lib.SetMemoryValues(int(memory), offset, bytes(data), len(data))
 
     # -- savestates --------------------------------------------------------
 
@@ -2238,7 +2716,28 @@ class MesenCore:
         self._lib.SaveStateFile(str(path).encode())
 
     def load_state(self, path: Path) -> None:
-        self._lib.LoadStateFile(str(path).encode())
+        """Put the machine back to ``path``, with the ``BRK`` watch off for it.
+
+        A savestate loads at a frame boundary: ``Emulator::Lock`` suspends the
+        debugger and lets a machine parked in a break **run on to the end of
+        its frame first**, breaking at nothing on the way. A machine that is
+        being restored is usually one nobody wants to see more of -- the
+        aftermath of a ``BRK``, a routine that never returned -- and if what
+        it runs through on the way out executes a ``$00``, the debugger still
+        flags it on the current step request; the flag is honoured at the
+        first instruction of the *restored* machine, and comes back as a
+        ``BRK`` at an address that holds no ``BRK``. Taking the watch off for
+        the load means nothing is flagged; putting it back after means the
+        restored machine is watched from its first instruction.
+        """
+        armed = self._brk_armed
+        if armed:
+            self.arm_brk(False)
+        try:
+            self._lib.LoadStateFile(str(path).encode())
+        finally:
+            if armed:
+                self.arm_brk(True)
 
     # -- tracing -----------------------------------------------------------
 

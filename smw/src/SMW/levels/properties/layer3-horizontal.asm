@@ -3,7 +3,7 @@
 ; tileset loads, C Layer 3 drawn through the colour maths, hhhhh the
 ; horizontal scroll setting. $00 is a level that says nothing, which is
 ; every level the game shipped. Only assembled under
-; !Define_SMW_Layer3Settings, into the level bank.
+; !Define_SMW_ExtendedLevelHeader, into the level bank.
 Horizontal:
 	db $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00 ; 000-00F
 	db $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00 ; 010-01F

@@ -29,9 +29,9 @@ from collections.abc import Mapping
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QComboBox, QLabel, QWidget
 
+from shiny_mushroom.cart_image import REQUESTABLE_LEVELS, needs_direct_request
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.level_files import ContainerNames
-from shiny_mushroom.rom_patches import REQUESTABLE_LEVELS, needs_direct_request
 from shiny_mushroom.ui.icons import Icon
 from shiny_mushroom.ui.searchable_combo import SearchableComboBox, fill_sections
 from shiny_mushroom.ui.toolbars import IconBar

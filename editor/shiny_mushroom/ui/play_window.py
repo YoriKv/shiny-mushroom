@@ -49,8 +49,13 @@ from shiny_mushroom.ui.controls_dialog import bindings as stored_bindings
 from shiny_mushroom.ui.controls_dialog import deadzone as stored_deadzone
 from shiny_mushroom.ui.dialogs import warn
 from shiny_mushroom.ui.play import PlayController
+from shiny_mushroom.ui.play_picture import (
+    DEFAULT_SCALE,
+    FRAME_HEIGHT,
+    FRAME_WIDTH,
+    PlayPicture,
+)
 from shiny_mushroom.ui.qt_keys import mesen_codes
-from shiny_mushroom.ui.screen import DEFAULT_SCALE, FRAME_HEIGHT, FRAME_WIDTH, Screen
 
 #: How often the gamepads are read while a run is on screen. Half a frame, so
 #: a tap shorter than one still lands: the pad is asked what is held rather
@@ -72,6 +77,12 @@ YOSHIS = (("No Yoshi", 0), ("Green Yoshi", 4), ("Yellow", 5), ("Blue", 6), ("Red
 #: run is *playable*, and a fade is not: anything else -- the death fade, the
 #: overworld, a bonus game -- is said rather than quietly carried on through.
 PLAYING_MODE = MODE_IN_LEVEL
+
+
+def _keyed(tip: str, action: QAction) -> str:
+    """``tip`` with ``action``'s key after it, in the platform's spelling."""
+    native = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+    return f"{tip} ({native})"
 
 
 @dataclass(frozen=True)
@@ -137,8 +148,8 @@ class PlayWindow(QMainWindow):
         self._paused = False
         self._closing = False
 
-        self.screen = Screen()
-        self.setCentralWidget(self.screen)
+        self.picture = PlayPicture()
+        self.setCentralWidget(self.picture)
 
         self._build_toolbar()
         # Both permanent, so neither is covered by the loading and completion
@@ -153,11 +164,11 @@ class PlayWindow(QMainWindow):
 
         self.setWindowTitle(self._title())
         self.resize(FRAME_WIDTH * DEFAULT_SCALE + 24, FRAME_HEIGHT * DEFAULT_SCALE + 96)
-        # The screen takes the keyboard, so arrows and Z do not go to the
+        # The picture takes the keyboard, so arrows and Z do not go to the
         # toolbar's combo boxes -- which would step through powerups instead of
         # moving the player.
-        self.screen.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.screen.setFocus()
+        self.picture.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.picture.setFocus()
 
         # Built here rather than started here: it belongs to this thread,
         # and it runs only between :meth:`_sync_pads`' two answers.
@@ -168,7 +179,7 @@ class PlayWindow(QMainWindow):
         self._apply_run_chrome()
         self._controller = session
         self._controller.entered.connect(self._entered)
-        self._controller.frame.connect(self.screen.set_frame)
+        self._controller.frame.connect(self.picture.set_frame)
         self._controller.status.connect(self._show_status)
         self._controller.beaten.connect(self._beaten)
         self._controller.failed.connect(self._failed)
@@ -198,13 +209,18 @@ class PlayWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
 
+        # Each button's tooltip names its key, the way the editor's own bars
+        # do (``IconBar.wear``): a toolbar has no shortcut column, so the
+        # tooltip is the one place this window can say what it answers to.
         self._restart_action = QAction("&Restart", self)
         self._restart_action.setShortcut(QKeySequence("Ctrl+R"))
+        self._restart_action.setToolTip(_keyed("Restart the run", self._restart_action))
         self._restart_action.triggered.connect(self.restart)
         bar.addAction(self._restart_action)
 
         self._pause_action = QAction("&Pause", self)
         self._pause_action.setShortcut(QKeySequence("F6"))
+        self._pause_action.setToolTip(_keyed("Pause the run", self._pause_action))
         self._pause_action.setCheckable(True)
         self._pause_action.toggled.connect(self._set_paused)
         bar.addAction(self._pause_action)
@@ -219,10 +235,16 @@ class PlayWindow(QMainWindow):
 
         self._complete_action = QAction("Complete &Level", self)
         self._complete_action.setShortcut(QKeySequence("F7"))
+        self._complete_action.setToolTip(
+            _keyed("Complete the level", self._complete_action)
+        )
         self._complete_action.triggered.connect(lambda: self._complete(False))
         bar.addAction(self._complete_action)
         self._secret_action = QAction("Secret E&xit", self)
         self._secret_action.setShortcut(QKeySequence("Shift+F7"))
+        self._secret_action.setToolTip(
+            _keyed("Take the secret exit", self._secret_action)
+        )
         self._secret_action.triggered.connect(lambda: self._complete(True))
         bar.addAction(self._secret_action)
 
@@ -361,12 +383,12 @@ class PlayWindow(QMainWindow):
             f"{what} {how} in {entry.get('duration', 0.0) * 1000:.0f} ms",
             4000,
         )
-        self.screen.setFocus()
+        self.picture.setFocus()
 
     def _complete(self, secret: bool) -> None:
         """Beat the level the player stands on, so its map event plays."""
         self._controller.beat_level(secret)
-        self.screen.setFocus()
+        self.picture.setFocus()
 
     def _beaten(self, result: dict) -> None:
         if not result.get("done"):
@@ -382,7 +404,17 @@ class PlayWindow(QMainWindow):
 
     def _send_loadout(self) -> None:
         self._controller.set_loadout(vars(self.player))
-        self.screen.setFocus()
+        self.picture.setFocus()
+
+    def pause(self) -> None:
+        """Pause the run, as the toolbar's Pause does, from outside the window.
+
+        What the Audio window asks for before it plays a song, so the two are
+        not heard at once. Through the action rather than the controller so
+        the toolbar says the run is paused and the same button resumes it;
+        nothing happens to a run already paused.
+        """
+        self._pause_action.setChecked(True)
 
     def _set_paused(self, paused: bool) -> None:
         self._paused = paused
@@ -393,7 +425,7 @@ class PlayWindow(QMainWindow):
             self._release_keys()
         self._sync_pads()
         self._controller.set_paused(paused)
-        self.screen.setFocus()
+        self.picture.setFocus()
 
     def _show_status(self, status: dict) -> None:
         mode = int(status.get("game_mode", 0))
@@ -423,7 +455,14 @@ class PlayWindow(QMainWindow):
         Not a failure: the window stays open either way. What has stopped is
         the cartridge, and closing the window over it would take away the
         report and the choice at once.
+
+        Nothing once the window is closing: a report that lands in the gap
+        between the close and the disconnect would otherwise open a modal on
+        a window on its way out, and a "Continue" there would restart the pump
+        with no window to deliver to.
         """
+        if self._closing:
+            return
         self.statusBar().showMessage(
             f"BRK {hexnum(report.signature)} at {hexnum(report.address, 6)}"
         )
@@ -609,10 +648,11 @@ class PlayWindow(QMainWindow):
         self._closing = True
         self._set_pad_polling(False)
         self._controller.entered.disconnect(self._entered)
-        self._controller.frame.disconnect(self.screen.set_frame)
+        self._controller.frame.disconnect(self.picture.set_frame)
         self._controller.status.disconnect(self._show_status)
         self._controller.beaten.disconnect(self._beaten)
         self._controller.failed.disconnect(self._failed)
+        self._controller.broke.disconnect(self._broke)
         self._controller.idle()
         self.closed.emit()
         super().closeEvent(event)

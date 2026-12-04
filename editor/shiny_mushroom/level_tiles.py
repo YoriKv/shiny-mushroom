@@ -6,7 +6,7 @@ The canvas draws a level out of the loader's answers: a Map16 tilemap, the
 definitions its numbers index, and the VRAM the game uploaded. Every block
 is four tilemap words, and every word names a VRAM tile, a palette row and
 two flips. This module walks that chain **backwards** for a rectangle of
-blocks: the word's tile number is a byte offset into VRAM, the offset falls
+blocks: the word's char is a byte offset into VRAM, the offset falls
 in one of the four layer slots, the slot holds a file the level's graphics
 row (or its tileset) names, and the tile's place in the slot is its index in
 that file. So a picture of the area, pixel-edited and handed back, is a set
@@ -17,8 +17,10 @@ reached through what the level shows instead of through the file's own sheet.
 Three things break the chain, and a cell that hits one is shown but never
 written (:attr:`Cell.editable`):
 
-- **A tile past the four slots.** A word can name tiles ``$000``-``$3FF``;
-  the layer slots hold ``$000``-``$1FF``. Above that is not a file's.
+- **A tile past the layer slots.** A word can name tiles ``$000``-``$3FF``;
+  the four layer slots hold ``$000``-``$1FF``, and a compact level's BG2 and
+  BG3 ``$200``-``$2FF`` (``docs/smw/compact-levels.md``). Above that is a
+  tilemap, not a file's tiles.
 - **A slot whose file the cartridge could not say**, or one the animated
   tiles own (:data:`shiny_mushroom.level_graphics.ANIMATED_TILES`): what
   VRAM holds there is `GFX33`'s, whatever file the slot names.
@@ -39,24 +41,40 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from shiny_mushroom.cart_image import COMPACT_SLOT_VRAM, SLOT_VRAM
 from shiny_mushroom.graphics import (
     KEYWORD,
     Colour,
     GraphicsError,
+    nearest_index,
     read_png,
-    redmean,
     rgba_line,
     write_png,
 )
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.level import BLOCK, TILE, Geometry, Raster, palette, snes_color
+from shiny_mushroom.level_geometry import BLOCK, TILE, Geometry
 from shiny_mushroom.level_graphics import ANIMATED_TILES
+from shiny_mushroom.palettes import snes_color
 from shiny_mushroom.pixel_edit import Cell as SurfaceCell
-from shiny_mushroom.pixel_edit import Surface, flip_tile
-from shiny_mushroom.rom_patches import SLOT_VRAM
+from shiny_mushroom.pixel_edit import Surface
+from shiny_mushroom.raster import Raster, flip_tile, palette
+from shiny_mushroom.tilemap_word import (
+    CHAR_MASK,
+    PALETTE_MASK,
+    PALETTE_SHIFT,
+    X_FLIP_MASK,
+    Y_FLIP_MASK,
+)
 from smw_tools import graphics as codec
 from smw_tools.graphics import SLOT_BYTES, TILE_PIXELS, TILE_SIDE, TileFormat
-from smw_tools.level_graphics import LAYER_SLOTS, SLOTS
+from smw_tools.level_graphics import COMPACT_SLOTS, LAYER_SLOTS, UPLOADED_SLOTS
+
+#: The slots a Layer 1 or 2 tile can be in, in the order of the tiles they
+#: hold, and where each is in VRAM: the four layer slots, then a compact
+#: level's BG2 and BG3. A caller hands :func:`read_area` the first four's
+#: files for a level laid out the stock way and all six for a compact one.
+SLOTS: tuple[str, ...] = (*UPLOADED_SLOTS[:LAYER_SLOTS], *COMPACT_SLOTS)
+SLOTS_VRAM: tuple[int, ...] = (*SLOT_VRAM[:LAYER_SLOTS], *COMPACT_SLOT_VRAM)
 
 __all__ = [
     "AREA_KIND",
@@ -86,11 +104,11 @@ class LevelTilesError(GraphicsError):
     written as one set of tiles."""
 
 
-#: Cells across and down a block: a Map16 block is four 8x8 tiles.
+#: Cells across and down a block: a Map16 tile is four 8x8 tiles.
 CELLS_PER_BLOCK = BLOCK // TILE
 
-#: The bytes one 4bpp VRAM tile takes, which is how a word's tile number
-#: indexes VRAM.
+#: The bytes one 4bpp VRAM tile takes, which is how a word's char indexes
+#: VRAM.
 TILE_BYTES = TileFormat.PLANAR_4BPP.tile_bytes
 
 #: Palette rows a layer word can name, and the colours in one.
@@ -114,8 +132,8 @@ class Area:
     rows: int
     #: Which layer the blocks are on, 1 or 2. Layer 2's words come out of
     #: the other tilemap and the other definitions, and its shape is that
-    #: layer's own -- a 32x27 pattern for a background
-    #: (:func:`shiny_mushroom.level.layer2_shape`) -- which is whoever
+    #: layer's own -- a 32x27 pattern for a background, 32x32 for a paged one
+    #: (:func:`shiny_mushroom.level_geometry.layer2_shape`) -- which is whoever
     #: answers :attr:`~shiny_mushroom.ui.level_tiles_pane.TilesHost.words`
     #: to know. Both layers draw their tiles from the same four layer
     #: slots, so the chain back from a word is the same.
@@ -170,11 +188,11 @@ class Cell:
 
     #: The tilemap word, ``YXPCCCTT TTTTTTTT``.
     word: int
-    #: Which of the four layer slots the tile is in, or ``None`` for a tile
-    #: number past them.
+    #: Which of :data:`SLOTS` the tile is in, or ``None`` for a char past
+    #: them.
     slot: int | None
     #: The tile's index within its slot -- and so within its file -- or the
-    #: whole tile number when it is in no slot.
+    #: whole char when it is in no slot.
     index: int
     #: The file the slot holds, or ``None`` where the cartridge could not
     #: say or the tile is in no slot.
@@ -186,21 +204,22 @@ class Cell:
     pixels: bytes
 
     @property
-    def tile(self) -> int:
-        return self.word & 0x03FF
+    def char(self) -> int:
+        """The word's char: the VRAM tile it names."""
+        return self.word & CHAR_MASK
 
     @property
     def palette(self) -> int:
         """The word's palette row, 0-7."""
-        return (self.word >> 10) & 0x07
+        return (self.word & PALETTE_MASK) >> PALETTE_SHIFT
 
     @property
     def x_flip(self) -> bool:
-        return bool(self.word & 0x4000)
+        return bool(self.word & X_FLIP_MASK)
 
     @property
     def y_flip(self) -> bool:
-        return bool(self.word & 0x8000)
+        return bool(self.word & Y_FLIP_MASK)
 
     @property
     def source(self) -> tuple[int, int] | None:
@@ -217,7 +236,7 @@ class Cell:
             for name, on in (("X flip", self.x_flip), ("Y flip", self.y_flip))
             if on
         )
-        held = f"tile {hexnum(self.tile, 3)}"
+        held = f"tile {hexnum(self.char, 3)}"
         if self.slot is None:
             where = "past the layer slots"
         elif self.file is None:
@@ -239,8 +258,9 @@ class LevelTiles:
     area: Area
     #: The area's cells, :attr:`columns` to a row.
     cells: tuple[Cell, ...]
-    #: The four layer slots' files as the row has them, ``None`` where the
-    #: cartridge could not say.
+    #: The layer slots' files as the row has them -- four, or six for a
+    #: compact level (:data:`SLOTS`) -- ``None`` where the cartridge could
+    #: not say.
     files: tuple[int | None, ...]
     #: The level's backdrop, 15-bit BGR -- what colour 0 shows.
     backdrop: int
@@ -316,7 +336,8 @@ def read_area(
     """The area's cells from its blocks' ``words`` -- four per block in
     storage order, upper-left, lower-left, upper-right, lower-right, block
     after block across each row of the area -- read out of ``vram`` under
-    the slots' ``files`` (the row's four layer entries, in slot order).
+    the slots' ``files`` (the row's four layer entries, in slot order, and
+    for a compact level BG2's and BG3's after them, :data:`SLOTS`).
 
     The words come from whoever holds the level
     (:meth:`shiny_mushroom.level.Blocks.words`), since which definition a
@@ -344,31 +365,29 @@ def read_area(
             y = row * CELLS_PER_BLOCK + dy
             grid[y * across + x] = _cell(word, vram, files)
     cells = tuple(cell for cell in grid if cell is not None)
-    return LevelTiles(area, cells, tuple(files[:LAYER_SLOTS]), backdrop, bytes(cgram))
+    return LevelTiles(area, cells, tuple(files[: len(SLOTS)]), backdrop, bytes(cgram))
 
 
 def _cell(word: int, vram: bytes, files: Sequence[int | None]) -> Cell:
-    tile = word & 0x03FF
+    tile = word & CHAR_MASK
     at = tile * TILE_BYTES
     held = vram[at : at + TILE_BYTES].ljust(TILE_BYTES, b"\x00")
     pixels = flip_tile(
         codec.decode_tiles(TileFormat.PLANAR_4BPP, held)[0],
-        bool(word & 0x4000),
-        bool(word & 0x8000),
+        bool(word & X_FLIP_MASK),
+        bool(word & Y_FLIP_MASK),
     )
+    held_slots = SLOTS_VRAM[: max(LAYER_SLOTS, min(len(files), len(SLOTS)))]
     slot = next(
-        (
-            n
-            for n, base in enumerate(SLOT_VRAM[:LAYER_SLOTS])
-            if base <= at < base + SLOT_BYTES
-        ),
+        (n for n, base in enumerate(held_slots) if base <= at < base + SLOT_BYTES),
         None,
     )
     if slot is None:
         return Cell(word, None, tile, None, False, pixels)
-    index = (at - SLOT_VRAM[slot]) // TILE_BYTES
+    index = (at - SLOTS_VRAM[slot]) // TILE_BYTES
     file = files[slot] if slot < len(files) else None
-    editable = file is not None and index not in ANIMATED_TILES[slot]
+    animated = ANIMATED_TILES[slot] if slot < LAYER_SLOTS else frozenset()
+    editable = file is not None and index not in animated
     return Cell(word, slot, index, file, editable, pixels)
 
 
@@ -706,11 +725,8 @@ def _match(
         return base_index
     found = nearest.get((row, colour))
     if found is None:
-        found = min(
-            range(ROW_COLOURS),
-            key=lambda index: redmean(colour, tiles.colour(row, index)),
-        )
-        nearest[(row, colour)] = found
+        entries = [tiles.colour(row, index) for index in range(ROW_COLOURS)]
+        found = nearest[(row, colour)] = nearest_index(colour, entries)
     return found
 
 
@@ -753,6 +769,7 @@ def settle(
     if len(allowed) == ROW_COLOURS:
         return pixels
     keep = set(allowed)
+    entries = [tiles.colour(cell.palette, index) for index in range(ROW_COLOURS)]
     moved: dict[int, int] = {}
     out = bytearray(pixels)
     for at, index in enumerate(pixels):
@@ -760,12 +777,7 @@ def settle(
             continue
         found = moved.get(index)
         if found is None:
-            colour = tiles.colour(cell.palette, index)
-            found = min(
-                allowed,
-                key=lambda other: redmean(colour, tiles.colour(cell.palette, other)),
-            )
-            moved[index] = found
+            found = moved[index] = nearest_index(entries[index], entries, among=allowed)
         out[at] = found
     return bytes(out)
 

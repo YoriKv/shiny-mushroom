@@ -49,7 +49,7 @@ disassembly's own dispatch tables and are bundled with the app -- see
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -67,21 +67,26 @@ from shiny_mushroom.fields import (
     screen_row,
 )
 from shiny_mushroom.hexnum import hexnum, hexspot
-from shiny_mushroom.level import ANY_SHAPE, SCREEN_COLUMNS, Geometry
+from shiny_mushroom.level_geometry import ANY_SHAPE, SCREEN_COLUMNS, Geometry
 from shiny_mushroom.metadata import OBJECTS
-from smw_tools import custom_tiles, header_bypasses
+from smw_tools import custom_tiles
 
-#: Bytes per record, and the one exception. The screen exit's fourth byte is the
-#: destination level's low byte.
+#: Bytes per record, and the exceptions. The screen exit's fourth byte is the
+#: destination level's low byte; Lunar Magic's expanded screen exit carries a
+#: fifth (:data:`EXPANDED_EXIT`).
 RECORD_SIZE = 3
 SCREEN_EXIT_SIZE = 4
+EXPANDED_EXIT_SIZE = 5
 
 #: Ends the stream, in place of a record's first byte.
 TERMINATOR = 0xFF
 
 #: A sanity bound, not a format limit: the stream is walked until a terminator,
 #: and a pointer that does not lead to one would otherwise walk the cartridge.
-MAX_RECORDS = 2048
+#: A bank's worth of the shortest record, which is as long as a stream can be
+#: -- a Lunar Magic hack's biggest levels run past four thousand records, with
+#: their screen exits and their music at the very end.
+MAX_RECORDS = 0x8000 // 3
 
 #: Object number 0 is not an object -- the settings byte is a second opcode.
 EXTENDED_OBJECT = 0x00
@@ -91,6 +96,25 @@ EXTENDED_OBJECT = 0x00
 #: screen number and a destination.
 SCREEN_EXIT = 0x00
 SCREEN_JUMP = 0x01
+#: Lunar Magic's expanded screen exit, five bytes: ``000ppppp 0000----
+#: 00000010 dddddddd HHHHw11h`` -- the stock exit with its flag nibble moved
+#: to a fifth byte whose high nibble widens the destination to a secondary
+#: entrance numbered to ``$1FFF``. The flag nibble is the stock exit's
+#: ``wush``, ``u`` and ``s`` always set. Dispatched only by a cartridge with
+#: the ``lunar-magic-levels`` feature; a stock one has no routine for it.
+EXPANDED_EXIT = 0x02
+#: Bit positions of the expanded exit's fifth byte: the flag nibble, and the
+#: destination's four bits past the ninth.
+EXPANDED_EXIT_FLAGS = 0x0F
+EXPANDED_EXIT_HIGH_SHIFT = 4
+#: Lunar Magic's swapped screen jump: the five bits of byte 0 are the
+#: vertical jump and byte 1's nibble the screen -- for the one-screen-wide
+#: heights whose vertical jumps need five bits. Dispatched only by a
+#: cartridge with the ``level-dimensions`` feature; a command either way.
+SWAPPED_JUMP = 0x03
+#: A vertical screen jump moves the loader's cursor down the level in
+#: units of thirty-two rows: the rows an object's own five bits can name.
+JUMP_ROWS = 32
 
 #: The key a screen exit's Open Level button arrives on -- an
 #: :class:`~shiny_mushroom.fields.Action` the window dispatches on, since the
@@ -147,14 +171,30 @@ class ObjectKind(Enum):
 
     STANDARD = "standard"  # a tileset object: number $01-$3F
     EXTENDED = "extended"  # number $00, settings $02 and up: one fixed tile
-    COMMAND = "command"  # number $00, settings $00-$01: exit and screen jump
-    BYPASS = "bypass"  # number $26 or $28: the music and time limit settings
+    COMMAND = "command"  # number $00, settings $00, $01 and $03: exit and jumps
 
     @classmethod
     def of(cls, number: int, settings: int) -> ObjectKind:
         if number != EXTENDED_OBJECT:
-            return cls.BYPASS if header_bypasses.is_bypass(number) else cls.STANDARD
-        return cls.COMMAND if settings in (SCREEN_EXIT, SCREEN_JUMP) else cls.EXTENDED
+            return cls.STANDARD
+        return cls.COMMAND if settings in COMMANDS else cls.EXTENDED
+
+
+#: The extended objects that are commands rather than tiles.
+COMMANDS = (SCREEN_EXIT, SCREEN_JUMP, EXPANDED_EXIT, SWAPPED_JUMP)
+
+#: Each extended object's record length where it is not three bytes.
+EXTENDED_SIZES = {SCREEN_EXIT: SCREEN_EXIT_SIZE, EXPANDED_EXIT: EXPANDED_EXIT_SIZE}
+
+
+def record_size(number: int, settings: int, fourth: int | None) -> int:
+    """How long a record is, from its object number, its settings byte and
+    -- for the direct-tile objects -- its fourth byte: the stride the
+    cartridge's loader takes over it, so every walk of a stream agrees on
+    where each record starts."""
+    if number == EXTENDED_OBJECT:
+        return EXTENDED_SIZES.get(settings, RECORD_SIZE)
+    return custom_tiles.record_size(number, settings, fourth)
 
 
 @dataclass(frozen=True)
@@ -248,10 +288,9 @@ class LevelObject:
 
         A command has none: the bits a position would sit in are the screen it
         acts on, so dragging one would silently retarget a screen exit rather
-        than move anything. Nor has a bypass: the same bits are its payload,
-        and dragging one would retune the level's music or reset its clock.
+        than move anything.
         """
-        return self.kind not in (ObjectKind.COMMAND, ObjectKind.BYPASS)
+        return self.kind is not ObjectKind.COMMAND
 
     def placed_at(self, column: int, row: int, shape: Geometry) -> LevelObject:
         """This object with its origin moved to ``(column, row)``.
@@ -335,13 +374,10 @@ class LevelObject:
           above. The record's own bytes are on the last row either way, so the
           byte is never out of sight.
         - **A command's own fields replace the position**, which it does not
-          have: a screen exit is a destination and a screen. So do a bypass's,
-          for the same reason -- the bits are its track or its clock.
+          have: a screen exit is a destination and a screen.
         """
         if self.kind is ObjectKind.COMMAND:
             return self._command_fields()
-        if self.kind is ObjectKind.BYPASS:
-            return self._bypass_fields(tileset)
         rows: list[Field] = [
             self._number_field(tileset),
             readout("Kind", lambda obj: obj.kind.value.capitalize()),
@@ -394,22 +430,28 @@ class LevelObject:
         ]
         form = direct_form_of(whole)
         if form is not None and form.wide:
+            # The height as the rows drawn, less one: a byte past
+            # WIDE_TALLEST_BYTE draws one row and reads as the zero that does.
             reads = (
-                (metadata.WIDTH, lambda obj: obj.settings & 0x7F, _write_wide_width),
+                (
+                    metadata.WIDTH,
+                    lambda obj: obj.settings & 0x7F,
+                    _write_wide_width,
+                    custom_tiles.WIDE_MAX_WIDTH,
+                ),
                 (
                     metadata.HEIGHT,
-                    lambda obj: whole_direct(obj).data[6],
+                    lambda obj: custom_tiles.wide_rows(whole_direct(obj).data[6]) - 1,
                     _write_wide_height,
+                    custom_tiles.WIDE_MAX_HEIGHT,
                 ),
             )
-            maximum = custom_tiles.WIDE_MAX_WIDTH
         else:
             reads = (
-                (metadata.WIDTH, _low_nibble, _write_low),
-                (metadata.HEIGHT, _high_nibble, _write_high),
+                (metadata.WIDTH, _low_nibble, _write_low, MAX_EXTENT),
+                (metadata.HEIGHT, _high_nibble, _write_high, MAX_EXTENT),
             )
-            maximum = MAX_EXTENT
-        for role, read, write in reads:
+        for role, read, write, maximum in reads:
             rows.append(
                 _extent_field(
                     role=role,
@@ -602,7 +644,7 @@ class LevelObject:
         -- it is a field of the record rather than a consequence of where the
         record sits.
         """
-        jump = self.settings == SCREEN_JUMP
+        jump = self.settings in (SCREEN_JUMP, SWAPPED_JUMP)
         rows: list[Field] = [
             # Read-only, unlike every other object's identity: a screen exit is
             # four bytes and a screen jump three, so turning one into the other
@@ -619,9 +661,9 @@ class LevelObject:
             Field(
                 key="command-screen",
                 label="Jumps to screen" if jump else "Exit from screen",
-                kind=Number(0x00, 0x1F, hexadecimal=True),
-                read=lambda obj: obj.data[0] & 0x1F,
-                write=_write_command_screen,
+                kind=Number(0x00, COMMAND_SCREEN_MASK, hexadecimal=True),
+                read=jump_screen if jump else command_screen,
+                write=_write_jump_screen if jump else with_command_screen,
                 hint=(
                     "The screen the loader carries on from, so later records "
                     "are placed there."
@@ -631,22 +673,37 @@ class LevelObject:
                 ),
             ),
         ]
+        if jump:
+            rows.append(
+                Field(
+                    key="command-rows",
+                    label="Rows down",
+                    kind=Number(0x00, 0x1F, hexadecimal=True),
+                    read=lambda obj: jump_rows(obj) // JUMP_ROWS,
+                    write=_write_jump_rows,
+                    hint="How many units of thirty-two rows down the level the "
+                    "loader carries on from, for a level taller than the "
+                    "thirty-two rows an object's own record can name. Read "
+                    "only by a cartridge with the level dimensions feature; "
+                    "the stock game ignores it.",
+                )
+            )
         if self.settings == SCREEN_EXIT:
             rows += [
                 Field(
                     key="destination",
                     label="Destination",
                     kind=Number(0x000, 0x1FF, hexadecimal=True, digits=3),
-                    read=_read_destination,
-                    write=_write_destination,
+                    read=exit_destination,
+                    write=with_exit_destination,
                     hint="The level this exit leads to.",
                 ),
                 Field(
                     key="secondary",
                     label="Secondary entrance",
                     kind=Switch(),
-                    read=lambda obj: (obj.data[1] >> 1) & 0x01,
-                    write=_write_secondary,
+                    read=exit_secondary,
+                    write=with_exit_secondary,
                     hint="Arrive through the destination's secondary entrance "
                     "instead of its main one.",
                 ),
@@ -660,74 +717,6 @@ class LevelObject:
         rows += record_rows("Object")
         return rows
 
-    def _bypass_fields(self, tileset: int) -> list[Field]:
-        """A music or time limit bypass's fields, which are not a position.
-
-        Both records keep their payload in the bits a placed object spends on
-        one (:mod:`smw_tools.header_bypasses`), so what is offered here is the
-        setting the record *is*: the track, or the time limit and whether it is
-        forced. The object number is shown and not picked -- the two numbers
-        read the same three bytes as different things, so switching between
-        them would reinterpret a track as a pair of digits rather than convert
-        anything.
-        """
-        rows: list[Field] = [
-            readout(
-                "Object",
-                lambda obj: obj.name(tileset),
-                "Which bypass this is. The two spell their payloads "
-                "differently, so an edit cannot switch between them.",
-            ),
-            readout("Kind", lambda obj: obj.kind.value.capitalize()),
-            screen_row(
-                "Which screen the loader has reached when it reads this "
-                "record. A bypass acts on the level and not on a screen; it "
-                "is in the stream's order like anything else."
-            ),
-        ]
-        if self.number == header_bypasses.MUSIC:
-            rows.append(
-                Field(
-                    key="track",
-                    label="Track",
-                    kind=Number(
-                        0x00, header_bypasses.MAX_TRACK, hexadecimal=True, digits=2
-                    ),
-                    read=_bypass_track,
-                    write=_write_bypass_track,
-                    hint="The music value this level plays, in place of the "
-                    "eight its header can name. $00 is silence; the tracks "
-                    "the game ships are $01-$1D.",
-                )
-            )
-        else:
-            rows += [
-                Field(
-                    key="time-limit",
-                    label="Time limit",
-                    kind=Number(
-                        0x000, header_bypasses.MAX_TIME, hexadecimal=True, digits=3
-                    ),
-                    read=lambda obj: header_bypasses.time_limit(_bypass_record(obj)),
-                    write=_write_bypass_time,
-                    hint="What the clock starts at, three digits as the "
-                    "status bar shows them. Zero is no bypass at all unless "
-                    "the reset is forced, which is what leaves a level with "
-                    "no time limit reachable.",
-                ),
-                Field(
-                    key="force-reset",
-                    label="Reset on every entry",
-                    kind=Switch(),
-                    read=lambda obj: int(header_bypasses.forced(_bypass_record(obj))),
-                    write=_write_bypass_force,
-                    hint="Start the clock again whenever the level is "
-                    "entered, rather than only on the way in from the map.",
-                ),
-            ]
-        rows += record_rows("Object")
-        return rows
-
     @property
     def _number_text(self) -> str:
         if self.number == EXTENDED_OBJECT:
@@ -736,10 +725,9 @@ class LevelObject:
 
     @property
     def _position_text(self) -> str:
-        # Neither a command nor a bypass has a position of its own -- the bits
-        # one would sit in are the screen a command acts on and the payload a
-        # bypass carries -- so the screen is the whole answer.
-        if self.kind in (ObjectKind.COMMAND, ObjectKind.BYPASS):
+        # A command has no position of its own -- the bits one would sit in
+        # are the screen it acts on -- so the screen is the whole answer.
+        if self.kind is ObjectKind.COMMAND:
             return f"screen {hexnum(self.screen)}"
         return hexspot(self.column, self.row)
 
@@ -988,50 +976,6 @@ def _selection_text(obj: LevelObject) -> str:
     return f"{(byte & 0x0F) + 1} x {(byte >> 4) + 1}"
 
 
-def _bypass_record(obj: LevelObject) -> bytes:
-    """A bypass's three bytes, made whole.
-
-    A record the catalog has just handed out carries none -- everything a
-    stream computes is left at zero there -- and its payload is the whole of
-    what the encoder writes for it, so a short one is filled in with the fresh
-    record for its number rather than with zeros, which would name no object
-    at all.
-    """
-    if len(obj.data) < RECORD_SIZE:
-        return header_bypasses.blank(obj.number)
-    return bytes(obj.data[:RECORD_SIZE])
-
-
-def _bypass_track(obj: LevelObject) -> int:
-    """The track a music bypass names. A record naming none -- which this
-    editor never writes, and an imported one may -- reads as ``$00``."""
-    return header_bypasses.track(_bypass_record(obj)) or 0
-
-
-def _write_bypass_track(obj: LevelObject, value: int) -> LevelObject:
-    return replace(obj, data=header_bypasses.with_track(_bypass_record(obj), value))
-
-
-def _write_bypass_time(obj: LevelObject, value: int) -> LevelObject:
-    record = _bypass_record(obj)
-    return replace(
-        obj,
-        data=header_bypasses.with_time_limit(
-            record, value, header_bypasses.forced(record)
-        ),
-    )
-
-
-def _write_bypass_force(obj: LevelObject, value: int) -> LevelObject:
-    record = _bypass_record(obj)
-    return replace(
-        obj,
-        data=header_bypasses.with_time_limit(
-            record, header_bypasses.time_limit(record), bool(value)
-        ),
-    )
-
-
 def _command_byte(obj: LevelObject, index: int, value: int) -> LevelObject:
     """The record with one of its raw bytes replaced.
 
@@ -1045,31 +989,101 @@ def _command_byte(obj: LevelObject, index: int, value: int) -> LevelObject:
     return replace(obj, data=bytes(data))
 
 
-def _write_command_screen(obj: LevelObject, value: int) -> LevelObject:
-    """The screen a command acts on, in the low five bits of its first byte.
+#: A command's screen: the low five bits of its first byte.
+COMMAND_SCREEN_MASK = 0x1F
 
-    :attr:`screen` is set alongside it because for a command that attribute is
-    read out of these same bits rather than counted up to, so the two are one
-    fact and must move together.
+#: A screen exit's second byte: bit 0 is the destination's ninth bit, bit 1
+#: whether the destination is entered through its secondary entrance.
+EXIT_HIGH_BIT = 0x01
+EXIT_SECONDARY_BIT = 0x02
+EXIT_OWN_HALF_BIT = 0x04
+
+
+def with_command_screen(obj: LevelObject, value: int) -> LevelObject:
+    """``obj`` -- a command -- acting on screen ``value``, in the low five bits
+    of its first byte.
+
+    :attr:`LevelObject.screen` is set alongside it because for a command that
+    attribute is read out of these same bits rather than counted up to, so the
+    two are one fact and must move together.
     """
-    first = (obj.data[0] & ~0x1F) | (value & 0x1F)
-    return replace(_command_byte(obj, 0, first), screen=value & 0x1F)
+    first = (obj.data[0] & ~COMMAND_SCREEN_MASK) | (value & COMMAND_SCREEN_MASK)
+    return replace(_command_byte(obj, 0, first), screen=value & COMMAND_SCREEN_MASK)
 
 
-def _read_destination(obj: LevelObject) -> int:
-    """A screen exit's destination level: nine bits, split across two bytes."""
-    return obj.data[3] | ((obj.data[1] & 0x01) << 8)
+def exit_destination(obj: LevelObject) -> int:
+    """A screen exit's destination level: nine bits, the fourth byte under the
+    flag nibble's bit 0 -- and for the expanded exit four more above them,
+    from its fifth byte's high nibble."""
+    low = obj.data[3] | ((_exit_flags(obj) & EXIT_HIGH_BIT) << 8)
+    if is_expanded_exit(obj):
+        return low | (obj.data[4] >> EXPANDED_EXIT_HIGH_SHIFT) << 9
+    return low
 
 
-def _write_destination(obj: LevelObject, value: int) -> LevelObject:
-    edited = _command_byte(obj, 3, value & 0xFF)
-    second = (edited.data[1] & ~0x01) | ((value >> 8) & 0x01)
+def with_exit_destination(obj: LevelObject, value: int) -> LevelObject:
+    """``obj`` -- a screen exit -- leading to level ``value``, the two bytes
+    :func:`exit_destination` reads written back; an expanded exit is
+    written as the stock one first (:func:`as_stock_exit`)."""
+    edited = _command_byte(as_stock_exit(obj), 3, value & 0xFF)
+    second = (edited.data[1] & ~EXIT_HIGH_BIT) | ((value >> 8) & EXIT_HIGH_BIT)
     return _command_byte(edited, 1, second)
 
 
-def _write_secondary(obj: LevelObject, value: int) -> LevelObject:
-    second = (obj.data[1] & ~0x02) | ((value & 0x01) << 1)
+def exit_names_its_half(obj: LevelObject) -> bool:
+    """Whether a screen exit says for itself which half of the level table
+    it reaches: the second byte's bit 2, Lunar Magic's ``u``. Set, the
+    second byte's bit 0 is the ninth bit of what the exit names -- the
+    level, or the secondary entrance -- on a cartridge that reads it (the
+    ``lunar-magic-levels`` feature); clear, or on a stock cartridge, the
+    overworld map the player is on decides."""
+    return bool(_exit_flags(obj) & EXIT_OWN_HALF_BIT)
+
+
+def exit_secondary(obj: LevelObject) -> int:
+    """Whether a screen exit arrives through its destination's secondary
+    entrance: the flag nibble's bit 1."""
+    return (_exit_flags(obj) & EXIT_SECONDARY_BIT) >> 1
+
+
+def with_exit_secondary(obj: LevelObject, value: int) -> LevelObject:
+    """``obj`` -- a screen exit -- with its secondary-entrance flag set to
+    ``value``, the destination bytes left exactly as they were."""
+    obj = as_stock_exit(obj)
+    second = (obj.data[1] & ~EXIT_SECONDARY_BIT) | ((value & 0x01) << 1)
     return _command_byte(obj, 1, second)
+
+
+def command_screen(obj: LevelObject) -> int:
+    """The screen a command acts on: byte 0's five bits."""
+    return obj.data[0] & COMMAND_SCREEN_MASK
+
+
+def jump_screen(obj: LevelObject) -> int:
+    """The screen a screen jump puts the cursor on: byte 0's five bits, or
+    byte 1's nibble for the swapped form."""
+    if obj.settings == SWAPPED_JUMP:
+        return obj.data[1] & 0x0F
+    return obj.data[0] & 0x1F
+
+
+def jump_rows(obj: LevelObject) -> int:
+    """The rows a screen jump puts the cursor down the level: byte 1's
+    nibble, or byte 0's five bits for the swapped form, in units of
+    :data:`JUMP_ROWS`. Zero for the stock jump, whose nibble is clear."""
+    if obj.settings == SWAPPED_JUMP:
+        return (obj.data[0] & 0x1F) * JUMP_ROWS
+    return (obj.data[1] & 0x0F) * JUMP_ROWS
+
+
+def _write_jump_screen(obj: LevelObject, value: int) -> LevelObject:
+    edited = replace(obj, data=screen_jump(value, jump_rows(obj)))
+    return replace(edited, settings=edited.data[2], screen=value & 0x1F)
+
+
+def _write_jump_rows(obj: LevelObject, value: int) -> LevelObject:
+    edited = replace(obj, data=screen_jump(jump_screen(obj), value * JUMP_ROWS))
+    return replace(edited, settings=edited.data[2])
 
 
 def parse_objects(stream: bytes, shape: Geometry) -> list[LevelObject]:
@@ -1083,19 +1097,17 @@ def parse_objects(stream: bytes, shape: Geometry) -> list[LevelObject]:
     objects: list[LevelObject] = []
     cursor = 0
     screen = 0  # the loader zeroes it before the first record
+    rows_down = 0  # and the vertical screen jump, cleared per layer
     while cursor + RECORD_SIZE <= len(stream) and len(objects) < MAX_RECORDS:
         first, second, settings = stream[cursor : cursor + RECORD_SIZE]
         if first == TERMINATOR:
             break
 
         number = ((first & 0x60) >> 1) | (second >> 4)
-        if number == EXTENDED_OBJECT:
-            size = SCREEN_EXIT_SIZE if settings == SCREEN_EXIT else RECORD_SIZE
-        else:
-            # Lunar Magic's direct-tile objects and its reserved one are
-            # longer, and a 27's length is in its fourth byte.
-            fourth = stream[cursor + 3] if cursor + 3 < len(stream) else None
-            size = custom_tiles.record_size(number, settings, fourth)
+        # The two exits, Lunar Magic's direct-tile objects and its reserved
+        # one are longer, and a 27's length is in its fourth byte.
+        fourth = stream[cursor + 3] if cursor + 3 < len(stream) else None
+        size = record_size(number, settings, fourth)
         record = stream[cursor : cursor + size]
         if len(record) < size:
             # A stream that ends inside its last record. Reading the missing
@@ -1106,16 +1118,17 @@ def parse_objects(stream: bytes, shape: Geometry) -> list[LevelObject]:
         # object carrying it belongs to the screen it opens rather than to the
         # one before.
         screen += first >> 7
-        command = number == EXTENDED_OBJECT and settings in (SCREEN_EXIT, SCREEN_JUMP)
-        # A bypass spends the same low bits on its payload, and acts on the
-        # level rather than on a screen -- so it is placed where the cursor
-        # has got to and reads no position out of its record.
-        bypass = header_bypasses.is_bypass(number)
+        command = number == EXTENDED_OBJECT and settings in COMMANDS
         # A command names its own screen in the same low bits a normal object
         # would use for a position, and it applies to that screen whatever the
-        # cursor is.
-        placed_on = (first & 0x1F) if command else screen
-        positioned = not (command or bypass)
+        # cursor is -- the swapped jump in the other byte's nibble.
+        if command and settings == SWAPPED_JUMP:
+            placed_on = second & 0x0F
+        elif command:
+            placed_on = first & 0x1F
+        else:
+            placed_on = screen
+        positioned = not command
 
         # Across the screen and along the level, whichever axes those are. Both
         # fields sit in the same bits either way: what a vertical level changes
@@ -1127,6 +1140,10 @@ def parse_objects(stream: bytes, shape: Geometry) -> list[LevelObject]:
         # either way.
         far_half = SCREEN_COLUMNS if first & 0x10 else 0
         across = ((first & 0x0F) + far_half) if positioned else 0
+        # A horizontal level's rows past the thirty-two a record can name
+        # are reached by the vertical screen jump in force.
+        if positioned and not shape.vertical:
+            across += rows_down
         column, row = (across, along) if shape.vertical else (along, across)
 
         objects.append(
@@ -1141,10 +1158,17 @@ def parse_objects(stream: bytes, shape: Geometry) -> list[LevelObject]:
                 data=record,
             )
         )
-        if number == EXTENDED_OBJECT and settings == SCREEN_JUMP:
+        if number == EXTENDED_OBJECT and settings in (SCREEN_JUMP, SWAPPED_JUMP):
             # The cursor moves outright, and every later record is placed from
-            # there. This is what lets level data skip empty screens.
-            screen = first & 0x1F
+            # there. This is what lets level data skip empty screens -- and,
+            # in a horizontal level, reach the rows below the thirty-second.
+            # A vertical level reads the stock jump's five bits and nothing
+            # else, so the swapped form is the stock jump there.
+            if shape.vertical:
+                screen = first & 0x1F
+            else:
+                screen = placed_on
+                rows_down = jump_rows(objects[-1])
         cursor += size
     return objects
 
@@ -1187,45 +1211,167 @@ def encode_objects(
     Commands keep their own bytes. A screen exit's destination and its secondary
     entrance flag are fields nothing above understands, and a command names its
     screen outright rather than counting to it, so re-deriving either would be
-    inventing data. A bypass keeps its own two payload bytes for the same
-    reason and takes the cursor's handling like any other record, since the
-    one bit of byte 0 it does not spend on payload is the new-screen flag.
+    inventing data.
     """
     stream = bytearray()
     uids: list[int] = []
     cursor = 0
+    rows_down = 0
     for obj in objects:
         if obj.kind is ObjectKind.COMMAND:
             stream += obj.data
             uids.append(obj.uid)
             cursor += obj.data[0] >> 7
-            if obj.settings == SCREEN_JUMP:
-                cursor = obj.data[0] & 0x1F
+            if obj.settings in (SCREEN_JUMP, SWAPPED_JUMP):
+                if shape.vertical:
+                    cursor = obj.data[0] & 0x1F
+                else:
+                    cursor = jump_screen(obj)
+                    rows_down = jump_rows(obj)
             continue
         screen = shape.screen_of(obj.column, obj.row)
+        # A horizontal level's record names its row within the thirty-two
+        # the vertical screen jump in force reaches; a row outside them
+        # needs a jump to the unit it is in, as a screen elsewhere does.
+        wanted_rows = 0 if shape.vertical else (obj.row // JUMP_ROWS) * JUMP_ROWS
         new_screen = (
-            screen == cursor + 1 and _first_byte(obj, shape, True) != TERMINATOR
+            screen == cursor + 1
+            and wanted_rows == rows_down
+            and _first_byte(obj, shape, True) != TERMINATOR
         )
         if new_screen:
             cursor += 1
-        elif screen != cursor:
-            stream += screen_jump(screen)
+        elif screen != cursor or wanted_rows != rows_down:
+            stream += screen_jump(screen, wanted_rows)
             uids.append(0)
-            cursor = screen
+            cursor, rows_down = screen, wanted_rows
         stream += _record_bytes(obj, shape, new_screen)
         uids.append(obj.uid)
     stream.append(TERMINATOR)
     return bytes(stream), tuple(uids)
 
 
-def screen_jump(screen: int) -> bytes:
-    """A screen-jump command that puts the loader's cursor on ``screen``.
+def without_records(
+    stream: bytes,
+    shape: Geometry,
+    drop: Callable[[LevelObject], bool],
+    instead: Callable[[LevelObject], bytes | None] | None = None,
+) -> bytes:
+    """``stream`` with every record ``drop`` picks taken out, and every other
+    record as it was, on the screen it was on -- :func:`rewritten`, for a
+    reader of the vertical jump that can always be written a jump back."""
+    return rewritten(stream, shape, drop, instead)[0]
 
-    Extended object ``$01``: the screen in the low five bits of byte 0, byte 1
-    zero so the object number reads as ``$00``, and the new-screen bit clear
-    because the jump is absolute and does not want to be counted from as well.
+
+#: Writes the screen jump that puts the loader's cursor on a screen and a
+#: vertical jump, or ``None`` where the reader has no jump that says it.
+JumpWriter = Callable[[int, int], "bytes | None"]
+
+
+def any_jump(screen: int, rows_down: int) -> bytes | None:
+    """The jump :func:`screen_jump` writes, where its fields can hold
+    ``screen`` and ``rows_down``: five bits of screen for the stock jump,
+    four beside the swapped one's five bits of vertical jump."""
+    units = rows_down // JUMP_ROWS
+    if screen > COMMAND_SCREEN_MASK or units > COMMAND_SCREEN_MASK:
+        return None
+    if units >= 0x10 and screen > 0x0F:
+        return None
+    return screen_jump(screen, rows_down)
+
+
+def rewritten(
+    stream: bytes,
+    shape: Geometry,
+    drop: Callable[[LevelObject], bool],
+    instead: Callable[[LevelObject], bytes | None] | None = None,
+    jump: JumpWriter = any_jump,
+    rows_read: bool = True,
+) -> tuple[bytes, list[LevelObject]]:
+    """``stream`` with every record ``drop`` picks taken out, and every
+    other record placed exactly where it was -- and the records that could
+    not be, which are left out too.
+
+    ``instead`` may hand a dropped record's replacement bytes -- a
+    translation the cartridge does run -- and ``None`` to drop it after all.
+
+    **The loader's cursor is carried, not patched.** A record's screen is
+    the count of new-screen bits and the last jump before it, and its rows
+    past the thirty-second the vertical jump in force, so taking a record
+    out can move every one after it: one that carried a new-screen bit, a
+    jump, a command whose bit opened a screen. So the walk keeps the cursor
+    the input stream gives each record and the cursor the output has
+    reached, and ahead of every positioned record where the two differ it
+    writes a jump to the input's -- :func:`jump` decides the bytes, and a
+    cursor it cannot say leaves that record out. A command keeps its own
+    bytes: it names its own screen, and its new-screen bit moves the output
+    cursor as it moved the input's. ``rows_read`` is whether the reader
+    reads the vertical jump at all; without it only the screen is compared.
+
+    A dropped record of three bytes or more is replaced by at most one jump
+    of three, so the stream never grows. ``stream`` starts at the first
+    record and ends where :func:`parse_objects` stops, the terminator and
+    anything after it kept.
     """
-    return bytes((screen & 0x1F, 0x00, SCREEN_JUMP))
+    records = parse_objects(stream, shape)
+    end = records[-1].offset + len(records[-1].data) if records else 0
+    out = bytearray()
+    unplaced: list[LevelObject] = []
+    cursor = (0, 0)  # the input's screen and vertical jump before the record
+    reached = (0, 0)  # the output's
+
+    def same(one: tuple[int, int], two: tuple[int, int]) -> bool:
+        return one == two if rows_read else one[0] == two[0]
+
+    for obj in records:
+        first = obj.data[0]
+        moves = obj.number == EXTENDED_OBJECT and obj.settings in (
+            SCREEN_JUMP,
+            SWAPPED_JUMP,
+        )
+        after = (cursor[0] + (first >> 7), cursor[1])
+        if moves:
+            after = (
+                (first & COMMAND_SCREEN_MASK, cursor[1])
+                if shape.vertical
+                else (jump_screen(obj), jump_rows(obj))
+            )
+        data: bytes | None = obj.data
+        if drop(obj):
+            data = instead(obj) if instead is not None else None
+        if data:
+            if obj.movable and not same(reached, cursor):
+                written = jump(*cursor)
+                if written is None:
+                    unplaced.append(obj)
+                    cursor = after
+                    continue
+                out += written
+                reached = cursor
+            out += data
+            reached = (reached[0] + (data[0] >> 7), reached[1])
+            if moves and data == obj.data:
+                reached = after
+        cursor = after
+    out += stream[end:]
+    return bytes(out), unplaced
+
+
+def screen_jump(screen: int, rows_down: int = 0) -> bytes:
+    """A screen-jump command that puts the loader's cursor on ``screen``,
+    and ``rows_down`` rows -- a multiple of thirty-two -- down the level.
+
+    Extended object ``$01``: the screen in the low five bits of byte 0, the
+    vertical jump in byte 1's low nibble -- zero for the stock jump, so the
+    object number reads as ``$00`` -- and the new-screen bit clear because
+    the jump is absolute and does not want to be counted from as well. A
+    vertical jump past fifteen units, which only the one-screen-wide
+    heights reach, is the swapped form, extended object ``$03``.
+    """
+    units = rows_down // JUMP_ROWS
+    if units < 0x10:
+        return bytes((screen & 0x1F, units, SCREEN_JUMP))
+    return bytes((units & 0x1F, screen & 0x0F, SWAPPED_JUMP))
 
 
 def _record_bytes(obj: LevelObject, shape: Geometry, new_screen: bool) -> bytes:
@@ -1235,13 +1381,7 @@ def _record_bytes(obj: LevelObject, shape: Geometry, new_screen: bool) -> bytes:
     the object number split across both bytes, the across axis in byte 0's low
     five bits -- the fifth being the ``+$100`` half-screen step -- and the along
     axis's position within its screen in byte 1's low nibble.
-
-    A bypass has no position in those bits: they are its track or its clock, so
-    its own two bytes come through and only the new-screen flag is written.
     """
-    if obj.kind is ObjectKind.BYPASS:
-        payload = _bypass_record(obj)
-        return bytes((_first_byte(obj, shape, new_screen), payload[1], payload[2]))
     along = obj.row if shape.vertical else obj.column
     second = ((obj.number & 0x0F) << 4) | (along % SCREEN_COLUMNS)
     head = bytes((_first_byte(obj, shape, new_screen), second, obj.settings))
@@ -1258,13 +1398,7 @@ def _first_byte(obj: LevelObject, shape: Geometry, new_screen: bool) -> int:
     Its own function because :func:`encode_objects` has to ask what the byte
     would be before it commits to the new-screen bit -- the one combination
     that reads as :data:`TERMINATOR` is refused there.
-
-    A bypass's low bits are payload rather than a position, so the byte is its
-    own with the flag laid over it.
     """
-    if obj.kind is ObjectKind.BYPASS:
-        payload = _bypass_record(obj)[0] & (header_bypasses.NEW_SCREEN - 1)
-        return (0x80 if new_screen else 0x00) | payload
     across = obj.column if shape.vertical else obj.row
     return (0x80 if new_screen else 0x00) | ((obj.number & 0x30) << 1) | (across & 0x1F)
 
@@ -1274,20 +1408,62 @@ def _footprint(number: int, settings: int, data: bytes = b"") -> tuple[int, int]
 
     A direct-tile object states its extent in the record: the settings byte's
     nibbles in every form but the multi-screen one, whose width is seven bits
-    of the settings byte and whose height is the record's sixth byte."""
+    of the settings byte and whose height is the record's sixth byte --
+    counted down through a signed byte, so ``$80`` draws 129 rows and
+    ``$81``-``$FF`` one (:func:`~smw_tools.custom_tiles.wide_rows`)."""
     if number in SIZED_OBJECTS or number in _PAGE01:
         return (settings & 0x0F) + 1, (settings >> 4) + 1
     if number in (custom_tiles.DIRECT_LOW_PAGES, custom_tiles.DIRECT_HIGH_PAGES):
         if len(data) > 3 and custom_tiles.form_of(data[3]).wide:
-            height = data[6] if len(data) > 6 else 0
-            return (settings & custom_tiles.WIDE_WIDTH_MASK) + 1, height + 1
+            height = custom_tiles.wide_rows(data[6] if len(data) > 6 else 0)
+            return (settings & custom_tiles.WIDE_WIDTH_MASK) + 1, height
         return (settings & 0x0F) + 1, (settings >> 4) + 1
     return 1, 1
 
 
 def is_screen_exit(record: LevelObject) -> bool:
-    """Whether this record is a screen exit rather than an object."""
-    return record.number == EXTENDED_OBJECT and record.settings == SCREEN_EXIT
+    """Whether this record is a screen exit rather than an object: the
+    stock four-byte one or Lunar Magic's expanded five-byte one."""
+    return record.number == EXTENDED_OBJECT and record.settings in (
+        SCREEN_EXIT,
+        EXPANDED_EXIT,
+    )
+
+
+def is_expanded_exit(record: LevelObject) -> bool:
+    """Whether this record is Lunar Magic's five-byte screen exit."""
+    return record.number == EXTENDED_OBJECT and record.settings == EXPANDED_EXIT
+
+
+def stock_exit_bytes(data: bytes) -> bytes | None:
+    """An expanded screen exit's five bytes as the stock exit's four, which
+    every cartridge dispatches -- the screen, the flag nibble in the second
+    byte, the destination's low byte in the fourth -- or ``None`` where its
+    destination is past ``$1FF``, which four bytes cannot name."""
+    if data[4] >> EXPANDED_EXIT_HIGH_SHIFT:
+        return None
+    return bytes((data[0], data[4] & EXPANDED_EXIT_FLAGS, SCREEN_EXIT, data[3]))
+
+
+def as_stock_exit(obj: LevelObject) -> LevelObject:
+    """``obj`` as the stock four-byte exit where it is an expanded one, any
+    other record as it is: what an edit to an exit's fields writes into, so
+    every field reads and writes the same bytes. The fields name nine bits,
+    so a destination past ``$1FF`` loses the four above them here -- the
+    edit is about to replace it."""
+    if not is_expanded_exit(obj):
+        return obj
+    data = obj.data
+    stock = bytes((data[0], data[4] & EXPANDED_EXIT_FLAGS, SCREEN_EXIT, data[3]))
+    return replace(obj, settings=SCREEN_EXIT, data=stock)
+
+
+def _exit_flags(obj: LevelObject) -> int:
+    """A screen exit's flag nibble, ``wush``: the second byte of the stock
+    exit, the fifth's low nibble of the expanded one."""
+    if is_expanded_exit(obj):
+        return obj.data[4] & EXPANDED_EXIT_FLAGS
+    return obj.data[1]
 
 
 def screen_exits(objects: Iterable[LevelObject]) -> dict[int, int]:
@@ -1297,11 +1473,7 @@ def screen_exits(objects: Iterable[LevelObject]) -> dict[int, int]:
     second exit on the same screen overwrites the first rather than adding to
     it, and the last record is the one that takes effect.
     """
-    return {
-        obj.screen: obj.data[3] | ((obj.data[1] & 0x01) << 8)
-        for obj in objects
-        if is_screen_exit(obj)
-    }
+    return {obj.screen: exit_destination(obj) for obj in objects if is_screen_exit(obj)}
 
 
 def screen_exit_on(objects: Iterable[LevelObject], screen: int) -> LevelObject | None:

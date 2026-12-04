@@ -18,15 +18,23 @@ from pathlib import Path
 from . import annotate, map16
 from .address_index import (
     ADDRESS_SPACES,
-    SPACE_FOR_MEMORY,
     AddressIndex,
     IndexedSymbol,
-    _memory_label_locations,
-    _stored_spelling,
     build_address_index,
     format_addr,
     lookup_containing,
+    memory_label_locations,
     parse_address,
+    stored_spelling,
+)
+from .address_lookup import (
+    inner_labels_named,
+    mapping_summary,
+    owner_of,
+    plausible_spaces,
+    relocated_to,
+    relocation_of,
+    spills_of,
 )
 from .annotations import (
     ENTRY_LABEL,
@@ -48,14 +56,14 @@ from .codegraph import (
     routine_source,
     spilling_accesses,
 )
+from .errors import SmwToolsError
 from .features import FEATURES, build_defines, feature
 from .memory_layout import MemoryLayout, build_memory_layout
 from .paths import BUILD_DIR, GAME_DIR, WORK_ROOT
-from .ram_map import RamMapError, cpu_address, window_address
 from .rom_image import read_rom
 from .rom_sizes import ROM_SIZES, RomSize, bytes_label, rom_size
 from .run import close_emulator, run_in_emulator
-from .symbols import Symbol, SymbolTable, load_symbols, stale_sources
+from .symbols import Symbol, load_symbols, stale_sources
 from .verify_static import print_report, run_static_verification
 
 #: Everything the analysis commands derive from a tree, cached **per base**.
@@ -103,7 +111,7 @@ def _memory_locations(base: RomBase | None = None) -> dict[str, tuple[str, int]]
     if found.id not in _mem_locs:
         _mem_locs[found.id] = {
             name: (file, line)
-            for name, (file, line, _space, _addr) in _memory_label_locations(
+            for name, (file, line, _space, _addr) in memory_label_locations(
                 found
             ).items()
         }
@@ -458,82 +466,6 @@ def cmd_verify_static(args: argparse.Namespace) -> int:
     return 1 if report.error_count else 0
 
 
-def _ram_spaces(base: RomBase) -> list[str]:
-    """The RAM spaces this base has, in the order they should be searched.
-
-    Read off the base's own RAM map rather than listed, so a base with a
-    coprocessor offers its memories and one without is not asked about spaces it
-    has none of.
-    """
-    probes = (0x7E0000, base.ram_map.direct_page, 0x006000, 0x400000)
-    found: list[str] = []
-    for probe in probes:
-        memory = base.ram_map.space_at(probe)
-        space = SPACE_FOR_MEMORY[memory] if memory else None
-        if space and space not in found:
-            found.append(space)
-    return found
-
-
-def _rom_bound(base: RomBase) -> int:
-    """One past the last ROM address this base's stock cartridge maps."""
-    return base.address_map.address(ROM_SIZES[base.stock_size].size - 1) + 1
-
-
-def _plausible_spaces(base: RomBase, addr: int, had_bank: bool) -> list[str]:
-    """Which of ``base``'s address spaces a bare number could belong to.
-
-    ARAM, VRAM and DSP are 16-bit spaces that overlap everything, so a 24-bit
-    address is never offered against them -- doing so answers "$00A6C0" with an
-    ARAM sample table, which is noise dressed up as a result. Ask for them
-    explicitly with --space, or give a bare 16-bit address.
-
-    **The base decides the RAM half.** ``$6100`` is unmapped on ``vanilla`` and
-    the game's low RAM on ``sa1``; asking the base's own map is what keeps the
-    second from being reported as the first.
-    """
-    ram = _ram_spaces(base)
-    if not had_bank:
-        return [*ram, "mmio", "aram", "vram", "dsp"]
-    memory = base.ram_map.space_at(addr)
-    if memory:
-        return [SPACE_FOR_MEMORY[memory]]
-    bank = addr >> 16
-    off = addr & 0xFFFF
-    if bank == 0x70:
-        return ["sram"]
-    if off >= 0x8000:
-        # Through the base's own map, so a LoROM mirror resolves and a bank the
-        # base stopped mirroring at does not. Bounded by the stock cartridge:
-        # past that there is no ROM to have put anything in.
-        try:
-            in_rom = base.address_map.offset(addr)
-        except ValueError:
-            return []
-        return ["rom"] if in_rom < ROM_SIZES[base.stock_size].size else []
-    if bank <= 0x3F and 0x2100 <= off <= 0x43FF:
-        return ["mmio"]
-    return []
-
-
-def _mapping_summary(base: RomBase) -> str:
-    """What ``base`` maps where, for the message an unmapped address gets."""
-    rom = (
-        f"ROM ${base.address_map.address(0):06X}-${_rom_bound(base) - 1:06X} "
-        f"(upper halves of banks)"
-    )
-    ram = ", ".join(
-        f"{space} {where}"
-        for space, where in (
-            ("wram", "$7E-$7F"),
-            ("iram", "$3000-$37FF"),
-            ("bwram", "$40-$4F, window $6000-$7FFF"),
-        )
-        if space in _ram_spaces(base)
-    )
-    return f"{base.address_map.id}: {rom}, {ram}, SRAM $70:0000, registers $2100-$43FF"
-
-
 def _symbols_for(base: RomBase) -> Path:
     """This base's symbol file, built or rebuilt if it is missing or stale.
 
@@ -561,71 +493,20 @@ def _symbols_for(base: RomBase) -> Path:
     return build_symbols(base, on_progress=lambda m: print(f"> {m}"))
 
 
-def _relocated_to(base: RomBase, ix: AddressIndex, addr: int) -> list[IndexedSymbol]:
-    """Entries a **post-build patch** put at ``addr``, which the source did not.
-
-    The index holds what the assembler resolved, and on a patched base that is
-    only half the story: a patch moves memory again afterwards, so an address
-    read off a running cartridge -- a trace, a watch, a crash -- can name a byte
-    that appears nowhere in the assembled map. Those moves were measured rather
-    than derived (see :mod:`~smw_tools.ram_map`), so this asks the map forwards
-    for every entry instead of trying to invert it, which is both exact and
-    cheap enough at two thousand entries.
-
-    Entries the map refuses are skipped in silence here: an unmeasured table is
-    reported when someone asks for it by name, not guessed at from an address
-    that might belong to something else entirely.
-    """
-    found: list[IndexedSymbol] = []
-    for s in ix.symbols:
-        if s.vanilla_offset is None or s.name in base.ram_map.role_names:
-            continue
-        try:
-            at = base.ram_map.place(s.vanilla_offset)
-        except RamMapError:
-            continue
-        if addr in ({cpu_address(at)} | ({w} if (w := window_address(at)) else set())):
-            # Already the source's own answer, so not a relocation at all.
-            if s.addr != addr:
-                found.append(s)
-    return found
-
-
 def _print_relocation(base: RomBase, s: IndexedSymbol) -> None:
-    """What else is true about where a relocated entry lives.
-
-    Two different moves reach the same byte and only one of them is in the
-    source. The map file resolves against the base's defines, so a base that set
-    them assembles the entry somewhere other than vanilla's ``$7E`` address --
-    that is the first line, and the vanilla number is worth printing because it
-    is what the comments, the community maps and every trace of a stock
-    cartridge call this byte.
-
-    The second is the one no reading of the source can find: a post-build patch
-    moves things again, after the assembler is done. :mod:`ram_map` holds what
-    was measured on the running cartridge, so where it disagrees with what the
-    source assembled, the source is not the answer -- and where it refuses,
-    nothing here knows and saying so is the only honest reply.
-    """
-    if s.kind != "memory" or s.vanilla_offset is None:
+    """What else is true about where a relocated entry lives --
+    :func:`~smw_tools.address_lookup.relocation_of`, printed."""
+    found = relocation_of(base, s)
+    if found is None:
         return
-    vanilla = 0x7E0000 + s.vanilla_offset
-    if s.addr != vanilla:
-        print(f"  {'':5} {format_addr(vanilla)} on {DEFAULT_BASE}")
-    if s.name in base.ram_map.role_names:
-        # A bound, not a byte: the relocation of the page it points into says
-        # nothing about it, and the source's value is the measured one.
-        return
-    try:
-        at = base.ram_map.place(s.vanilla_offset)
-    except RamMapError as error:
-        print(f"  note: {error}")
-        return
-    spellings = {cpu_address(at)} | ({w} if (w := window_address(at)) else set())
-    if s.addr not in spellings:
+    if found.vanilla is not None:
+        print(f"  {'':5} {format_addr(found.vanilla)} on {DEFAULT_BASE}")
+    if found.refused is not None:
+        print(f"  note: {found.refused}")
+    if found.running is not None:
         print(
             f"  note: on a running {base.id} cartridge this byte is at "
-            f"{format_addr(cpu_address(at))} -- the address above is what the "
+            f"{format_addr(found.running)} -- the address above is what the "
             f"source assembled, and the patch moves it after that"
         )
 
@@ -666,7 +547,7 @@ def cmd_symbol(args: argparse.Namespace) -> int:
             # A label inside a routine -- a data table, a branch target --
             # which the index does not key but the symbol file spells as
             # `<namespace>_<label>`. Asked for by either spelling.
-            inner = _inner_labels_named(load_symbols(sym_path), query)
+            inner = inner_labels_named(load_symbols(sym_path), query)
             if _print_inner_labels(inner, g):
                 return 0
             print(
@@ -676,22 +557,22 @@ def cmd_symbol(args: argparse.Namespace) -> int:
             )
             return 1
         had_bank = len(query.lstrip("$")) > 4
-        spaces = [want_space] if want_space else _plausible_spaces(base, addr, had_bank)
+        spaces = [want_space] if want_space else plausible_spaces(base, addr, had_bank)
         if not spaces:
             print(
                 f"error: {format_addr(addr)} is not a mapped address on a "
-                f"{base.id} cartridge\n  ({_mapping_summary(base)})",
+                f"{base.id} cartridge\n  ({mapping_summary(base)})",
                 file=sys.stderr,
             )
             return 1
         in_spaces = set(spaces)
         # Fold the query onto the spelling the index stores per space
         # ($40:0100 -> the $6100 window), the way lookup() does.
-        want = {sp: _stored_spelling(sp, addr) for sp in in_spaces}
+        want = {sp: stored_spelling(sp, addr) for sp in in_spaces}
         hits = [
             s for s in ix.symbols if s.space in in_spaces and s.addr == want[s.space]
         ]
-        if not hits and (relocated := _relocated_to(base, ix, addr)):
+        if not hits and (relocated := relocated_to(base, ix, addr)):
             hits = relocated
             print(
                 f"  nothing the source assembles to {format_addr(addr)} -- "
@@ -766,34 +647,13 @@ def cmd_symbol(args: argparse.Namespace) -> int:
     return 0
 
 
-def _inner_labels_named(table: SymbolTable, query: str) -> list[Symbol]:
-    """The symbol-file labels ``query`` names: the flattened spelling
-    exactly, or the bare label as its file spells it, `_<label>`-suffixed by
-    whichever namespaces hold one."""
-    if found := table.by_name.get(query):
-        return [found]
-    suffix = f"_{query}"
-    return sorted(
-        (s for s in table.by_name.values() if s.name.endswith(suffix)),
-        key=lambda s: s.addr,
-    )
-
-
 def _print_inner_labels(found: list[Symbol], g: CodeGraph) -> bool:
     """Print the labels the index does not key -- the ones inside a routine
     -- naming the routine each sits in. False when there are none."""
     if not found:
         return False
     for s in found:
-        owner = max(
-            (
-                name
-                for name, r in g.routines.items()
-                if r.namespace and s.name.startswith(f"{r.namespace}_")
-            ),
-            key=len,
-            default=None,
-        )
+        owner = owner_of(g, s.name)
         print(f"  {s.name}")
         inside = f"   a label inside {owner}" if owner else ""
         print(f"  rom   {format_addr(s.addr)}{inside}")
@@ -896,15 +756,7 @@ def cmd_xref(args: argparse.Namespace) -> int:
                 )
         # A 16-bit store to a one-byte entry writes the next entry too, and this
         # is the only place the routine's own view of that is shown.
-        spills = sorted(
-            {
-                f"{a.symbol} -> {victim}"
-                for a in accs
-                if a.kind == "write" and a.width == 16 and a.addressing == "direct"
-                for victim, entry in memory_layout(base).covered_by.items()
-                if entry == a.symbol
-            }
-        )
+        spills = spills_of(g, memory_layout(base), name)
         if spills:
             print(f"  writes 16-bit over a one-byte entry ({len(spills)})")
             for s in spills:
@@ -1066,7 +918,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument(
         "--rom-size",
         choices=list(ROM_SIZES),
-        help="assemble a larger cartridge (default 512kb, the stock size)",
+        help="assemble a larger cartridge (default: the base's stock size)",
     )
     b.add_argument(
         "--feature",
@@ -1175,7 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         return args.func(args)
-    except (ValueError, FileNotFoundError) as exc:
+    except (SmwToolsError, ValueError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -1,27 +1,30 @@
-"""Lunar Magic level compatibility: the four bytes Lunar Magic adds to a
-level's secondary header, and the Layer 2 scroll settings they carry.
+"""Lunar Magic level compatibility: a level's own Lunar Magic settings, the
+Layer 2 scroll settings they carry, and the cartridge's arrival table.
 
 Under the ``lunar-magic-levels`` feature (``Config/LunarMagicLevels.asm``)
-the cartridge holds the four ``$200``-byte tables Lunar Magic keeps beyond
-the stock secondary header -- one fragment per byte under
-``levels/properties/``, the editor's asm regions
-:data:`REGION_IDS` -- and gives their Layer 2 scroll settings Lunar Magic's
-meaning: a level whose scroll byte has :data:`SEPARATE_SCROLL` set takes the
-header's nibble whole as its horizontal setting and the byte's low five
-bits as its vertical one, and either setting is one of the thirty-two
-:data:`SCROLL_SETTINGS` rather than the stock game's four.
+the cartridge places the player by one row of an **arrival table** at every
+load -- :mod:`smw_tools.arrivals` has the row, and the three packings Lunar
+Magic spreads the same fields across -- and holds three ``$200``-byte tables
+of what is the level's own rather than an arrival's: the scroll byte, the
+background byte and the sprite spawn byte, one fragment each under
+``levels/properties/``, the editor's asm regions :data:`REGION_IDS`. A level
+whose scroll byte has :data:`SEPARATE_SCROLL` set takes the header's nibble
+whole as its horizontal setting and the byte's low five bits as its vertical
+one, and either setting is one of the thirty-two :data:`SCROLL_SETTINGS`
+rather than the stock game's four.
 
 This module carries the tables' shape and defaults, where a level container
-keeps the four bytes, the settings' names and the scaling the cartridge
-applies, so the editor can read a container, write the tables and say what
-a setting does without a build. The layout the config fixes is restated
-here and held against the config's own literals by a test.
+keeps the bytes, the settings' names and the scaling the cartridge applies,
+so the editor can read a container, write the tables and say what a setting
+does without a build. The layout the config fixes is restated here and held
+against the config's own literals by a test.
 
-**The bytes live in the cartridge's tables, and a container carries a
-copy.** A Lunar Magic ``.mwl`` of format 3 keeps them in its
-level-information slot beside the stock four (:func:`container_settings`),
-which is what an imported container is read for; the tables are what the
-build assembles, exactly as the stock secondary header's are.
+**The bytes live in the cartridge's tables, and a container carries Lunar
+Magic's packing of them.** A ``.mwl`` of format 3 keeps four bytes in its
+level-information slot beside the stock four -- Lunar Magic's own, which mix
+the level's settings with its main entrance's bits. :func:`slot_settings`
+reads the level's three out of them and :func:`slot_main` the main entrance;
+the tables are what the build assembles.
 """
 
 from __future__ import annotations
@@ -30,8 +33,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import arrivals
+from .arrivals import Arrival
 from .asm_defines import block
 from .bases import RomBase
+from .levels import LEVEL_COUNT
+from .lunar_magic_container import (
+    INFO_BYTES,  # noqa: F401 -- the slot's format, for what imports it here
+    INFO_FORMAT,  # noqa: F401
+    INFO_SLOT,
+    info_bytes,
+    info_with_bytes,
+    slot,
+)
 
 #: The feature under which the tables exist, by id -- the same string
 #: :data:`smw_tools.features.LUNAR_MAGIC_LEVELS` declares, spelled here so
@@ -41,97 +55,92 @@ FEATURE = "lunar-magic-levels"
 #: The asar define the config guards.
 DEFINE = "Define_SMW_LunarMagicLevels"
 
-#: The four bytes, in the order Lunar Magic keeps its tables: the entrance
-#: flags, the scroll byte, the entrance's high Y bits, the background.
-SIZE = 4
-ENTRANCE, SCROLL, ENTRANCE_Y, BACKGROUND = range(SIZE)
+#: A level's three bytes, in the order the config places their tables: the
+#: scroll byte, the background byte, the sprite spawn byte.
+SIZE = 3
+SCROLL, BACKGROUND, SPAWN = range(SIZE)
 
-#: The editor's asm regions holding the tables, in byte order -- one
-#: fragment per table under ``levels/properties/``.
+#: The editor's asm regions holding the per-level tables, in byte order --
+#: one fragment per table under ``levels/properties/`` -- and the arrival
+#: table's, behind them.
 REGION_IDS: tuple[str, ...] = (
-    "levels.lunar_magic_entrance",
     "levels.lunar_magic_scroll",
-    "levels.lunar_magic_entrance_y",
     "levels.lunar_magic_background",
+    "levels.lunar_magic_spawn",
 )
+ARRIVALS_REGION_ID = "levels.arrivals"
 
 #: The roles the feature declares each table under, in the same order, and
 #: the fragment each is emitted from.
 ROLES: tuple[str, ...] = (
-    "lunar_magic_entrance",
     "lunar_magic_scroll",
-    "lunar_magic_entrance_y",
     "lunar_magic_background",
+    "lunar_magic_spawn",
 )
+ARRIVALS_ROLE = "arrivals"
 FRAGMENTS: tuple[Path, ...] = (
-    Path("levels/properties/lunar-magic-entrance.asm"),
     Path("levels/properties/lunar-magic-scroll.asm"),
-    Path("levels/properties/lunar-magic-entrance-y.asm"),
     Path("levels/properties/lunar-magic-background.asm"),
+    Path("levels/properties/lunar-magic-spawn.asm"),
 )
+ARRIVALS_FRAGMENT = Path("levels/properties/arrivals.asm")
 
-#: The four labels the fragments carry, without the ``SMW_LunarMagicLevels``
+#: The labels the fragments carry, without the ``SMW_LunarMagicLevels``
 #: namespace the placement wraps them in.
-LABELS: tuple[str, ...] = ("Entrance", "Scroll", "EntranceY", "Background")
+LABELS: tuple[str, ...] = ("Scroll", "Background", "Spawn")
+ARRIVALS_LABEL = "Arrivals"
 NAMESPACE = "SMW_LunarMagicLevels"
 
 #: The first stub behind the tables, which is where the block stops being
 #: rows and starts being code -- the label the memory map cuts the block
-#: at. The config's placement lays it directly after the fourth table.
-STUBS_LABEL = f"{NAMESPACE}_ScrollSettings"
+#: at. The config's placement lays it directly after the arrival table.
+STUBS_LABEL = f"{NAMESPACE}_SecondaryArrival"
 
-#: How many levels each table holds a byte for, and the tables' size.
-LEVELS = 0x200
+#: How many levels each per-level table holds a byte for, the tables' size,
+#: and the whole of the block's rows: the three tables and the arrival
+#: table behind them.
+LEVELS = LEVEL_COUNT
 TABLE_BYTES = LEVELS
-TABLES_BYTES = SIZE * TABLE_BYTES
+TABLES_BYTES = SIZE * TABLE_BYTES + arrivals.TABLE_BYTES
 
-#: What Lunar Magic writes for a level it has not touched -- and what every
-#: row of the shipped fragments holds: no entrance flags, the scroll byte's
-#: auto-set-screens flag alone, no high Y bits, and the stock background's
-#: twenty-seven rows less one.
-DEFAULT = bytes((0x00, 0x20, 0x00, 0x1A))
+#: What a level Lunar Magic has not touched holds -- and what every row of
+#: the shipped fragments does: the scroll byte's auto-set-screens flag
+#: alone, the stock background's twenty-seven rows less one, and no spawn
+#: settings.
+DEFAULT = bytes((0x20, 0x1A, 0x00))
 
 #: The scroll byte's bits: ``S``, the level scrolls Layer 2 by the two
-#: settings of its own; ``C``, the tool's auto-set-screens flag, which the
-#: game never reads; and the five bits of the vertical setting.
+#: settings of its own; ``H``, the horizontal one's fifth bit, over the
+#: header's nibble; ``C``, the tool's auto-set-screens flag, which the game
+#: never reads; and the five bits of the vertical setting.
 SEPARATE_SCROLL = 0x80
+HORIZONTAL_HIGH = 0x40
 AUTO_SCREENS = 0x20
 VERTICAL_SCROLL_MASK = 0x1F
 
-#: The entrance byte's bits: ``I`` slippery, ``W`` water, ``P`` the main
-#: entrance placed at a tile by the second method, ``XX`` that tile column's
-#: high two bits over the header's three. The low three bits, ``t`` and
-#: ``TT``, are the sprite spawn settings the cartridge does not read yet.
-SLIPPERY = 0x80
-WATER = 0x40
-SECOND_METHOD = 0x20
-HIGH_X_MASK = 0x18
-HIGH_X_SHIFT = 3
-SPAWN_MASK = 0x07
-
-#: The entrance Y byte's bits: ``O`` Layer 2 placed from Layer 1 rather than
-#: from its own height, ``F`` the sign of a relative entrance's camera
-#: offset, ``YYYYYY`` the tile row's high six bits over the header's four.
+#: The background byte's bits: ``O`` Layer 2 placed from Layer 1 rather than
+#: from its own height, and ``ooooo`` the background's rows less one -- or,
+#: with ``O`` set, its offset from the camera in rows: ``$00``-``$0F`` that
+#: many down, ``$11``-``$1F`` counting back from ``$20``, and ``$10`` the
+#: layer at the level's top outright, the wiki's "absolute 0" -- measured so
+#: against Lunar Magic 3.63. Read where an arrival places the camera from
+#: the player.
 BACKGROUND_RELATIVE = 0x80
-OFFSET_HIGH = 0x40
-HIGH_Y_MASK = 0x3F
-
-#: The background byte's bits: ``R`` the camera placed from the player,
-#: ``L`` the player facing left, ``ooooo`` the background's rows less one --
-#: or, with ``O`` set, its offset from the camera in rows: ``$00``-``$0F``
-#: that many down, ``$11``-``$1F`` counting back from ``$20``, and ``$10``
-#: the layer at the level's top outright, the wiki's "absolute 0" --
-#: measured so against Lunar Magic 3.63.
-RELATIVE = 0x80
-FACE_LEFT = 0x40
 BACKGROUND_ROWS_MASK = 0x1F
 BACKGROUND_TOP = 0x10
 
-#: The tables' offset from the level bank's base -- the packed head, past
-#: the RATS tag and the level number stash -- and the block's whole size,
-#: the four tables and the stubs, from ``Config/PackedRuns.asm`` where the
-#: placement asserts it. One size on every cartridge.
-TABLES_OFFSET = 0x8011
+#: The spawn byte's bits: ``TT``, which vertical spawn window the level's
+#: sprites keep to under Lunar Magic's list format, and ``t``, the
+#: smart-spawn flag the cartridge does not read.
+SPAWN_WINDOW_MASK = 0x03
+SMART_SPAWN = 0x04
+SPAWN_MASK = SPAWN_WINDOW_MASK | SMART_SPAWN
+
+#: The block's whole size, the tables and the stubs, from
+#: ``Config/PackedRuns.asm`` where the placement asserts it. One size on every
+#: cartridge. The tables are declared at the level bank's packed head
+#: (:data:`smw_tools.levels.PACKED_HEAD`), as though the feature led the bank;
+#: ``applied()`` moves them.
 BLOCK_BYTES = block("LunarMagicLevels")
 STUB_BYTES = BLOCK_BYTES - TABLES_BYTES
 
@@ -244,12 +253,14 @@ def scroll_settings(scroll: int, header1: int) -> tuple[int, int]:
     """The horizontal and vertical setting a level runs with: from its
     scroll byte and its first secondary-header byte, both as the tables
     hold them. With :data:`SEPARATE_SCROLL` set the header's high nibble is
-    the horizontal setting whole and the byte's low five bits the vertical;
+    the horizontal setting, under :data:`HORIZONTAL_HIGH` as its fifth bit,
+    and the byte's low five bits the vertical;
     clear, that nibble picks a pair out of the cartridge's two pair tables,
     which is the stock game's reading and :func:`paired_settings`'s."""
     nibble = (header1 >> 4) & 0x0F
     if scroll & SEPARATE_SCROLL:
-        return nibble, scroll & VERTICAL_SCROLL_MASK
+        high = 0x10 if scroll & HORIZONTAL_HIGH else 0x00
+        return high | nibble, scroll & VERTICAL_SCROLL_MASK
     return paired_settings(nibble)
 
 
@@ -271,64 +282,130 @@ def paired_settings(nibble: int) -> tuple[int, int]:
 
 # -- the bytes in a container ----------------------------------------------------
 
-#: Where a container of format 3 keeps the four bytes in its
-#: level-information slot: the entrance byte after the level number and the
-#: stock four, then -- past eight bytes the tool keeps for itself -- the
-#: entrance's high Y bits, the background, the tool's horizontal level mode,
-#: and the scroll byte. In byte order, as offsets into the slot.
-INFO_SLOT = 0
-INFO_OFFSETS: tuple[int, ...] = (0x06, 0x11, 0x0E, 0x0F)
-INFO_BYTES = 0x40
+#: Lunar Magic's own four bytes, as a container holds them and as its ROM
+#: tables do: ``IWPXXtTT``, ``SHCvvvvv``, ``OFYYYYYY`` and ``RL-ooooo`` --
+#: the level's three and the main entrance's flags and high position bits,
+#: mixed.
+CONTAINER_BYTES = 4
 
-#: The container format that carries the bytes: the fourth byte of the file.
-#: Format 2 -- every container the disassembly ships, written by Lunar Magic
-#: 2.53 -- keeps zeros there, which read as no settings at all.
-INFO_FORMAT = 3
-_TABLE_START = 0x40
-_ENTRY_SIZE = 8
+#: Where a container of format 3 keeps those four in its level-information
+#: slot (:data:`smw_tools.lunar_magic_container.INFO_SLOT`): the first after
+#: the level number and the stock four, then -- past the midway bytes and
+#: one the tool keeps for itself -- the third and fourth, the tool's
+#: horizontal level mode, and the second. In byte order, as offsets into
+#: the slot.
+INFO_OFFSETS: tuple[int, ...] = (0x06, 0x11, 0x0E, 0x0F)
+
+#: Where the slot keeps the stock secondary header's four bytes.
+HEADER_INFO_OFFSETS: tuple[int, ...] = (0x02, 0x03, 0x04, 0x05)
+
+
+def settings_of(held: Sequence[int]) -> bytes:
+    """A level's three bytes out of Lunar Magic's four: the scroll byte
+    whole, ``O`` and the background's rows, and the spawn bits."""
+    entrance, scroll, entrance_y, background = _four(held)
+    return bytes(
+        (
+            scroll,
+            (entrance_y & BACKGROUND_RELATIVE) | (background & BACKGROUND_ROWS_MASK),
+            entrance & SPAWN_MASK,
+        )
+    )
+
+
+def onto_container_bytes(held: Sequence[int], settings: Sequence[int]) -> bytes:
+    """Lunar Magic's four bytes with a level's three written over their own
+    bits, and the main entrance's left as they were."""
+    entrance, _scroll, entrance_y, background = _four(held)
+    scroll, level_background, spawn = check(settings)
+    return bytes(
+        (
+            (entrance & ~SPAWN_MASK & 0xFF) | (spawn & SPAWN_MASK),
+            scroll,
+            (entrance_y & ~BACKGROUND_RELATIVE & 0xFF)
+            | (level_background & BACKGROUND_RELATIVE),
+            (background & ~BACKGROUND_ROWS_MASK & 0xFF)
+            | (level_background & BACKGROUND_ROWS_MASK),
+        )
+    )
+
+
+def slot_bytes(format: int, info: bytes) -> bytes | None:
+    """Lunar Magic's four bytes as a container's level-information slot
+    carries them, given the file's format byte and the slot whole, or
+    ``None`` for a container that carries none: a format before 3, a slot
+    that is not the tool's sixty-four bytes, or four bytes all zero -- which
+    no format-3 file writes, an untouched level's being ``00 20 00 1A``."""
+    found = info_bytes(format, info, INFO_OFFSETS)
+    return None if found == bytes(CONTAINER_BYTES) else found
 
 
 def container_settings(container: Path | bytes) -> bytes | None:
-    """The four bytes a ``.mwl`` carries for its level, or ``None`` for a
-    container that carries none: one of a format before 3, one whose
-    level-information slot is not the tool's sixty-four bytes, or one whose
-    four bytes are all zero -- which no format-3 file writes, the untouched
-    level being :data:`DEFAULT`."""
+    """The three bytes a ``.mwl`` carries for its level, or ``None`` for a
+    file that is not a container or carries none (:func:`slot_bytes`)."""
     data = container.read_bytes() if isinstance(container, Path) else bytes(container)
-    if len(data) < _TABLE_START + _ENTRY_SIZE or data[:2] != b"LM":
-        return None
-    offset = int.from_bytes(data[_TABLE_START : _TABLE_START + 4], "little")
-    size = int.from_bytes(data[_TABLE_START + 4 : _TABLE_START + 8], "little")
-    if offset + size > len(data):
-        return None
-    return slot_settings(data[3], data[offset : offset + size])
+    info = slot(data, INFO_SLOT)
+    return None if info is None else slot_settings(data[3], info)
 
 
 def slot_settings(format: int, info: bytes) -> bytes | None:
-    """The four bytes a container's level-information slot carries, given
-    the file's format byte and the slot whole -- what
-    :func:`container_settings` reads once it has found the slot, for a
-    caller that already holds the pieces. ``None`` on the same terms."""
-    if format < INFO_FORMAT or len(info) != INFO_BYTES:
-        return None
-    found = bytes(info[at] for at in INFO_OFFSETS)
-    return None if found == bytes(SIZE) else found
+    """The three bytes a container's level-information slot carries for its
+    level -- what :func:`container_settings` reads once it has found the
+    slot, for a caller that already holds the pieces. ``None`` on the same
+    terms."""
+    found = slot_bytes(format, info)
+    return None if found is None else settings_of(found)
 
 
-def with_container_settings(info: bytes, settings: bytes) -> bytes:
+def with_container_settings(info: bytes, settings: Sequence[int]) -> bytes:
     """``info`` -- a container's sixty-four-byte level-information slot --
-    with the four bytes written where a format-3 file keeps them; every
-    other byte as it was."""
+    with a level's three bytes written into Lunar Magic's four where a
+    format-3 file keeps them; the main entrance's bits there, and every
+    other byte, as they were."""
+    held = check(settings)
+    current = bytes(info[at] for at in INFO_OFFSETS) if len(info) == INFO_BYTES else b""
+    if len(current) != CONTAINER_BYTES:
+        return info_with_bytes(info, INFO_OFFSETS, bytes(CONTAINER_BYTES))
+    return info_with_bytes(info, INFO_OFFSETS, onto_container_bytes(current, held))
+
+
+def slot_main(format: int, info: bytes) -> Arrival | None:
+    """The main entrance a container's level-information slot spells: the
+    stock secondary header's four bytes with Lunar Magic's four over them,
+    or ``None`` on :func:`slot_bytes`' terms -- a format-2 file's header
+    bytes are the stock entrance, which the cartridge's own rows already
+    hold for the level it was saved from."""
+    found = slot_bytes(format, info)
+    if found is None:
+        return None
+    return arrivals.from_main(bytes(info[at] for at in HEADER_INFO_OFFSETS), found)
+
+
+def with_container_main(info: bytes, arrival: Arrival) -> bytes:
+    """``info`` with ``arrival`` written as the level's main entrance: over
+    the entrance bits of the stock four and of Lunar Magic's four, the
+    level's own bits in both as they were."""
     if len(info) != INFO_BYTES:
         raise ValueError(
             f"a level-information slot is {INFO_BYTES} bytes, not {len(info)}"
         )
-    if len(settings) != SIZE:
-        raise ValueError(f"the settings are {SIZE} bytes, not {len(settings)}")
-    out = bytearray(info)
-    for at, value in zip(INFO_OFFSETS, settings, strict=True):
-        out[at] = value
-    return bytes(out)
+    header, held = arrivals.onto_main(
+        arrival,
+        bytes(info[at] for at in HEADER_INFO_OFFSETS),
+        bytes(info[at] for at in INFO_OFFSETS),
+    )
+    return info_with_bytes(
+        info_with_bytes(info, HEADER_INFO_OFFSETS, header), INFO_OFFSETS, held
+    )
+
+
+def _four(held: Sequence[int]) -> tuple[int, int, int, int]:
+    values = tuple(held)
+    if len(values) != CONTAINER_BYTES:
+        raise ValueError(
+            f"Lunar Magic's bytes are {CONTAINER_BYTES}, not {len(values)}"
+        )
+    return values  # type: ignore[return-value]
 
 
 def check(settings: Sequence[int]) -> bytes:

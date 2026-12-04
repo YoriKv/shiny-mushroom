@@ -68,7 +68,6 @@ if !Define_SMW_Pixi == !TRUE
 ; The sprite library, in the sprite bank with the code that calls it.
 SMW_Pixi_Library:
 	incsrc "code/pixi/lib.asm"
-	assert (pc()>>$10) == !Define_SMW_SpriteBank, "A library file left the sprite bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/sprites/lib/."
-	assert pc() <= !Loc_SMW_SpriteBank_End, "The sprite library has outgrown the sprite bank: less fits in it than the editor was told. Check code/sprites/lib/."
+	%SMW_AssertCodeInBank(!Define_SMW_SpriteBank, !Loc_SMW_SpriteBank_End, sprite, "A library file", "The sprite library", code/sprites/lib/)
 endif
 endmacro

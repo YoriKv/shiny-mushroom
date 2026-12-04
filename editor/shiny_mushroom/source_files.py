@@ -52,11 +52,13 @@ these rows and decides nothing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from shiny_mushroom import custom_tiles, map16, palettes
-from shiny_mushroom.build import BuildError, asm_room, built_symbols, features_wanted
+from shiny_mushroom import custom_tiles, level_graphics, map16, palettes
+from shiny_mushroom.build import asm_room, features_wanted, level_stream_problems
+from shiny_mushroom.build_output import BuildError, built_symbols
+from shiny_mushroom.cart_patches import CARRIED_REGIONS
 from shiny_mushroom.project import RAW_NAME, Project, ProjectError, scanning_once
 from shiny_mushroom.project_music import MUSIC_DIR, MUSIC_SUFFIXES
 from shiny_mushroom.project_overworld import (
@@ -76,7 +78,7 @@ from smw_tools.features import (
     UBERASM_SUPPORT,
     FeatureError,
 )
-from smw_tools.levels import LEVELS_DIR
+from smw_tools.levels import LAYER2_TABLE, LEVELS_DIR
 
 #: What owns a row, which is the whole of what a viewer has to decide about it:
 #: whether to offer it for hand editing, and which door reverts it.
@@ -322,12 +324,121 @@ def rows(project: Project) -> list[SourceFileRow]:
         priced = _rooms(project)
         wanted = features_wanted(project)
         usage: dict[str, tuple[int, int] | None] = {}
-        return [
+        listed = [
             _raw_row(project, relative, usage)
             if relative.parts[0] == RAW_NAME
             else _row(project, relative, owners, priced, wanted)
             for relative in project.changed
         ]
+        graphics = level_graphics_problems(project)
+        streams = level_stream_notes(project)
+        tiles = level_tile_notes(project)
+    for said in (graphics, streams, tiles):
+        listed = [
+            _with_problem(row, said[row.relative]) if row.relative in said else row
+            for row in listed
+        ]
+    return listed
+
+
+#: How many of one container's graphics problems a row spells out before it
+#: counts the rest.
+GRAPHICS_PROBLEMS_SAID = 2
+
+
+def level_graphics_problems(project: Project) -> dict[Path, str]:
+    """What each level container's graphics row asks for that the cartridge
+    will not load, by the container's overlay spelling -- a slot naming a
+    file the project has not got or cannot load there, or a tilemap larger
+    than its file (:func:`shiny_mushroom.level_graphics.unloadable`). The
+    build says the same of the same rows; this is where it stays listed
+    against the file that holds them, the convention every other row the
+    build reads but will not do as written follows."""
+    try:
+        rows = project.level_graphics()
+        if not rows:
+            return {}
+        places = project.level_map()
+        modes = level_graphics.modes_from_containers(
+            {
+                level: project.source(places[level].layer1)
+                for level in rows
+                if level in places
+            }
+        )
+        found = level_graphics.unloadable(project, rows, modes)
+    except (ProjectError, OSError, ValueError):
+        return {}
+    said: dict[Path, list[str]] = {}
+    for one in found:
+        where = places.get(one.level)
+        if where is None:
+            continue
+        held = project.source(where.layer1)
+        try:
+            relative = held.relative_to(project.overlay)
+        except ValueError:
+            continue
+        said.setdefault(relative, []).append(str(one))
+    out = {}
+    for relative, lines in said.items():
+        shown = "; ".join(lines[:GRAPHICS_PROBLEMS_SAID])
+        more = len(lines) - GRAPHICS_PROBLEMS_SAID
+        out[relative] = shown + (f" (and {more} more)" if more > 0 else "")
+    return out
+
+
+def level_stream_notes(project: Project) -> dict[Path, str]:
+    """What each level container the overlay holds carries that the next
+    build's cartridge cannot run, by the container's overlay spelling: the
+    records the build takes out of it
+    (:func:`shiny_mushroom.build.level_stream_problems`), counted past the
+    first few as :func:`level_graphics_problems` counts."""
+    try:
+        found = level_stream_problems(project)
+    except (ProjectError, OSError, ValueError):
+        return {}
+    out = {}
+    for path, (_safe, lines) in found.items():
+        if not lines:
+            continue
+        try:
+            relative = project.overlaid(path).relative_to(project.overlay)
+        except (ProjectError, ValueError):
+            continue
+        shown = "; ".join(lines[:GRAPHICS_PROBLEMS_SAID])
+        more = len(lines) - GRAPHICS_PROBLEMS_SAID
+        counted = f" (and {more} more)" if more > 0 else ""
+        out[relative] = f"the build leaves out {shown}{counted}"
+    return out
+
+
+def level_tile_notes(project: Project) -> dict[Path, str]:
+    """What each level container the overlay holds places that the next
+    build's cartridge draws otherwise, by the container's overlay spelling
+    (:func:`shiny_mushroom.placed_tiles.level_tile_problems`), counted past the
+    first few as :func:`level_graphics_problems` counts."""
+    from shiny_mushroom.placed_tiles import level_tile_problems
+
+    try:
+        found = level_tile_problems(project)
+    except (ProjectError, OSError, ValueError):
+        return {}
+    out = {}
+    for path, lines in found.items():
+        try:
+            relative = project.overlaid(path).relative_to(project.overlay)
+        except (ProjectError, ValueError):
+            continue
+        shown = "; ".join(lines[:GRAPHICS_PROBLEMS_SAID])
+        more = len(lines) - GRAPHICS_PROBLEMS_SAID
+        out[relative] = shown + (f" (and {more} more)" if more > 0 else "")
+    return out
+
+
+def _with_problem(row: SourceFileRow, note: str) -> SourceFileRow:
+    """``row`` with ``note`` said as a problem, after whatever it said."""
+    return replace(row, note="; ".join(filter(None, (row.note, note))), problem=True)
 
 
 def feature_off(project: Project, feature_id: str) -> str:
@@ -403,18 +514,41 @@ def overlay_stamps(project: Project) -> dict[Path, tuple[int, int]]:
     return found
 
 
-def carried_by_a_run(relative: Path) -> bool:
-    """Whether a hand edit to this overlay file reaches a test run with no
-    build in between.
+def carried_by_a_run(project: Project, relative: Path) -> bool:
+    """Whether an edit to this overlay file reaches a test run with no build
+    in between -- whoever wrote it, the editor's own save or a hand edit.
 
-    The raw area is the one part of the overlay a run *patches* rather than
-    waits on: every load re-encodes the project's raw files into the image the
-    emulator boots, in place or relocated
-    (:func:`~shiny_mushroom.cart_patches.saved_graphics_patch`), so a repainted
-    graphics file is on the canvas and in the run alike, whoever wrote it. Every
-    other hand-editable file is assembler text, and only a build carries that.
+    Three parts of the overlay are ones a run *patches* rather than waits on.
+    Every load re-encodes the project's raw files into the image the emulator
+    boots, in place or relocated
+    (:func:`~shiny_mushroom.cart_patches.saved_graphics_patch`). The Layer 2
+    pointer table is read and its entry patched over the image's own
+    (:func:`~shiny_mushroom.cart_patches.layer2_pointer_patch`). And the asm
+    regions in :data:`~shiny_mushroom.cart_patches.CARRIED_REGIONS` -- the
+    level tables and the overworld's -- are patched whole from their saved
+    fragments; a feature's table counts only on a base carrying the feature,
+    since on any other there is no table in the image to patch. Everything
+    else that may be edited by hand is assembler text only a build carries,
+    the strings regions among it.
+
+    ``relative`` is overlay-relative, as :func:`stamps` and
+    :attr:`~shiny_mushroom.project.Project.changed` spell a file: the raw
+    area is at the overlay's root, and a fragment is under the game folder,
+    which the registries name their own files without
+    (:meth:`~shiny_mushroom.project.Project.in_game_folder`).
     """
-    return relative.parts[0] == RAW_NAME
+    if relative.parts[:1] == (RAW_NAME,):
+        return True
+    inner = project.in_game_folder(relative)
+    if inner is None:
+        return False
+    if inner == LAYER2_TABLE:
+        return True
+    return any(
+        region.owns(inner)
+        for region_id, region in asm_regions.regions(_base(project)).items()
+        if region_id in CARRIED_REGIONS
+    )
 
 
 def _editable(shadows: Path | None, kind: str) -> bool:
@@ -533,8 +667,8 @@ def _source_file(
     # so only an entry in that tree can match one -- an asset is nobody's but
     # the graphics editor's, and reaches the overlay through ``raw/`` anyway.
     kind, region_id = SOURCE, None
-    if relative.parts[0] == project.base.name:
-        inner = Path(*relative.parts[1:])
+    inner = project.in_game_folder(relative)
+    if inner is not None:
         kind, region_id = owners.get(inner, (SOURCE, None))
         if region_id is None:
             # A file no declaration lists but a region's shape claims -- an
@@ -559,9 +693,9 @@ def _project_asm(project: Project, relative: Path) -> tuple[Path | None, str]:
     assembled, and saying "the build ignores it" would be a lie the moment
     somebody dropped one in.
     """
-    if relative.parts[:1] != (project.base.name,):
+    inner = project.in_game_folder(relative)
+    if inner is None:
         return None, SOURCE
-    inner = Path(*relative.parts[1:])
     for folder, kind, fragment, _entries, _reader in _CODE_FOLDERS:
         if inner.parent == folder and inner.suffix == ".asm":
             return Path(project.base.name) / fragment, kind
@@ -646,7 +780,10 @@ def _code_row(
     if kind == SPRITE_META:
         note = _meta_note(text)
     else:
-        inner = Path(*relative.parts[1:])
+        # A code kind is answered only for a file under the game folder
+        # (:func:`_project_asm`), which is what names the folder below.
+        inner = project.in_game_folder(relative)
+        assert inner is not None
         entries, reader = next(
             (held, held_reader)
             for folder, held_kind, _r, held, held_reader in _CODE_FOLDERS
@@ -770,8 +907,8 @@ class _RawFile:
 def _raw_file(project: Project, relative: Path) -> _RawFile | None:
     """The raw area's classification, and ``None`` for a path under ``raw/``
     the registry does not know -- a stray by the same rule
-    :func:`smw_tools.packed.budget` prices by: not in the build, so the build
-    ignores it.
+    :meth:`~shiny_mushroom.project.Project.region_usage` prices by: not in the
+    build, so the build ignores it.
 
     A registry lookup, made over one already read for the gather
     (:meth:`~shiny_mushroom.project_graphics.GraphicsFiles.resource_for`), and
@@ -926,12 +1063,8 @@ def _added_row(
             note=f"compiles to {compiled}, but could not be read: {error}",
             problem=True,
         )
-    fmt = packed.format_for_size(resource.raw_size or 0)
-    what = (
-        f"an added {fmt.name.replace('PLANAR_', '').lower()} file"
-        if fmt
-        else "an added file"
-    )
+    shape = project.added_graphics_shapes().get(int(resource.relative.stem[3:], 16))
+    what = f"an added {shape.label} file" if shape is not None else "an added file"
     if not project.graphics_managed:
         return SourceFileRow(
             relative=relative,

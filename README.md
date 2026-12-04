@@ -17,14 +17,14 @@ Shiny Mushroom is built on Python + Qt (PySide6) and runs on Windows, macOS, and
 ## Features
 
 - **Built from source** - ROMs are built from ASM source and binary files which
-  can be overriden via each project's individual overlay. Level, ASM, graphics, etc
+  can be overridden via each project's individual overlay. Level, ASM, graphics, etc
   changes are all stored as overridden or additional files local to the project.
 - **Rendered via emulator** - The editor runs an emulator under the hood for all
   rendering. Changes in the editor are immediately applied and previewed.
 - **Level editing** - full support for object, sprite, exits, and background editing.
 - **Level metadata** - level header, secondary entrances, graphics/tilemaps/anim
   overrides, and more.
-- **World map** - Layer 1 and Layer 2 tiles, events, walking paths, warps, exits, 
+- **World map** - Layer 1 and Layer 2 tiles, events, walking paths, warps, exits,
   and sprites, all editable.
 - **Graphics and palettes** - edit graphics via PNG and clipboard, edit palettes,
   and add custom graphics files.
@@ -43,6 +43,8 @@ Shiny Mushroom is built on Python + Qt (PySide6) and runs on Windows, macOS, and
 ### Install
 
 Grab the build for your platform from the [Releases page](https://github.com/YoriKv/shiny-mushroom/releases), unpack and run, no installer.
+On Linux, `shiny-mushroom-x86_64.AppImage` is a single file instead: mark it
+executable (`chmod +x shiny-mushroom-x86_64.AppImage`) and run it.
 
 ### First steps
 
@@ -57,14 +59,22 @@ Grab the build for your platform from the [Releases page](https://github.com/Yor
 
 Help -> Shortcuts (`F1`) to view a list of keyboard shortcuts.
 
+### Command line
+
+```
+shiny-mushroom              # open the editor; setup offers the last project
+shiny-mushroom rom.sfc      # also open a cartridge image over the project's build
+shiny-mushroom --help       # every option
+```
+
 ## Thank You
 
 Thanks to the following projects and people, for what this editor is built on
 and for the accumulated community knowledge it represents.
 
 
-- **[Yoshifanatic's SNES framework](https://github.com/Yoshifanatic1/SNES-ROM-Framework)** - the
-  disassembly this tool is based on
+- **[Yoshifanatic's SMW-SMAS-SMASW-Disassembly](https://github.com/Yoshifanatic1/SMW-SMAS-SMASW-Disassembly)** - the
+  disassembly this tool is based on, and the SNES ROM framework it is built on
 - **[SMWDisX](https://github.com/IsoFrieze/SMWDisX)** by IsoFrieze and
   contributors - additional disassembly used for reference
 - **[asar](https://github.com/RPGHacker/asar)** by Alcaro and the asar

@@ -1,22 +1,22 @@
 """A small picture of one thing that could be placed.
 
 What the create panel shows when the pointer rests on a row. Qt-free like the
-rest of the model: a preview is a :class:`~shiny_mushroom.level.Raster`, and
+rest of the model: a preview is a :class:`~shiny_mushroom.raster.Raster`, and
 turning one into a ``QImage`` is the ``ui`` side's job -- the same split
 :mod:`shiny_mushroom.level` already makes for the level itself.
 
 **Both kinds are drawn out of the level's own memories**, which is the whole
 reason a preview is worth having rather than a bundled icon: the picture is
 this cartridge's graphics under this level's header, so a hack that redrew its
-tiles gets previews of what it drew. An object comes from the Map16 blocks it
-was observed writing (:func:`object_preview`), a sprite from the tiles its own
+tiles gets previews of what it drew. An object comes from the blocks it was
+observed writing (:func:`object_preview`), a sprite from the tiles its own
 drawing code was captured emitting (:func:`sprite_preview`).
 
 Neither invents anything. An **object** the loader was seen drawing nothing for
 has no preview at all, and the answer is ``None``. A **sprite** always has one,
 because the canvas always draws it something: its artwork, its revealed form
 stippled, or a numbered glyph -- and the preview goes through the same
-:func:`~shiny_mushroom.sprites.plane` the level does, so the two cannot
+:func:`~shiny_mushroom.sprite_plane.plane` the level does, so the two cannot
 disagree.
 """
 
@@ -25,17 +25,14 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
-from shiny_mushroom.level import (
-    BLOCK,
-    Blocks,
-    Raster,
-    geometry,
-    pipe_tables,
-    snes_color,
-)
+from shiny_mushroom.level import Blocks, pipe_tables
+from shiny_mushroom.level_geometry import BLOCK, geometry
 from shiny_mushroom.level_snapshot import LevelSnapshot
+from shiny_mushroom.palettes import snes_color
+from shiny_mushroom.raster import Raster
 from shiny_mushroom.sprite_art import SpriteTile
-from shiny_mushroom.sprites import Sprite, bounds, paint_into, plane
+from shiny_mushroom.sprite_plane import paint_into, plane
+from shiny_mushroom.sprites import Sprite, bounds
 
 
 @dataclass(frozen=True)
@@ -107,7 +104,7 @@ def object_preview(
 
     ``painter`` is a :class:`~shiny_mushroom.level.Blocks` to decode through,
     for a caller drawing many previews out of one snapshot: it caches per
-    *distinct* 8x8 tile and Map16 block, and a whole catalogue shares far more
+    *distinct* 8x8 tile and Map16 tile, and a whole catalogue shares far more
     of both than it does not. One is made per call without it.
     """
     if not blocks:
@@ -153,7 +150,7 @@ def sprite_preview(
     """What a sprite looks like on the canvas, as a picture.
 
     **The level's own answer, not a second one.** It goes through
-    :func:`~shiny_mushroom.sprites.plane` -- the same function that draws the
+    :func:`~shiny_mushroom.sprite_plane.plane` -- the same function that draws the
     sprites in the level -- so the three things it can produce here are the three
     it produces there, and a preview cannot disagree with what the canvas will
     show once the sprite is placed:

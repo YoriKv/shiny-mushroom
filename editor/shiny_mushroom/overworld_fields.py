@@ -18,17 +18,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 
 from shiny_mushroom.fields import (
     Action,
     Choice,
     Choices,
+    EditableWordCells,
     Field,
     Flags,
     Number,
-    Switch,
     choices,
+    mixed_hex,
     readout,
+    word_attribute_fields,
 )
 from shiny_mushroom.hexnum import hexnum, hexspot
 from shiny_mushroom.level_files import numbered_levels
@@ -39,64 +42,48 @@ from shiny_mushroom.level_names import (
     part_options,
     word_for,
 )
-from shiny_mushroom.overworld import (
+from shiny_mushroom.overworld import WorldMap
+from shiny_mushroom.overworld_checks import event_conflicts, event_summary
+from shiny_mushroom.overworld_geometry import (
     COLUMNS,
-    DESTROY_TILES,
-    DESTROY_TWO_CELL,
     LAYER2_ENTRY_COUNT,
-    LAYER2_TILES,
-    MAP_EXIT_TILES,
+    LAYER2_SIDE,
     NO_EVENT,
     PAGE_ROWS,
     ROWS,
-    SPRITE_NAMES,
-    SPRITE_SLOTS,
     SUBMAP_NAMES,
-    SWAP_DOUBLED_PAIR,
     TILEMAP_SIZE,
     WALK_DIRECTIONS,
     WALK_REGULAR_SHIFT,
     WALK_SECRET_SHIFT,
-    TileFunction,
-    WorldMap,
     cell_at,
     cell_index,
-    event_conflicts,
-    event_summary,
-    exit_entry_at,
-    exit_landing_place,
-    exit_trigger,
-    exit_trigger_submap,
     layer2_at,
     layer2_index,
-    level_number,
     sheet_block_count,
     sheet_offset,
-    sprite_disabled_on,
     tile_function,
-    warp_entry_at,
-    warp_landing_place,
-    warp_trigger,
-    warp_trigger_submap,
 )
-
-#: What a mixed attribute reads as across a multi-selection.
-MIXED = -1
-
-
-#: The Layer 2 entry's bit layout -- ``YXPCCCTT TTTTTTTT``. Spelled once,
-#: here: the palette dock composes words with its own copy of these masks and
-#: nothing else in the editor reads the bits directly.
-CHAR_MASK = 0x03FF
-PALETTE_MASK = 0x1C00
-PRIORITY_MASK = 0x2000
-X_FLIP_MASK = 0x4000
-Y_FLIP_MASK = 0x8000
+from shiny_mushroom.overworld_regions import (
+    DESTROY_TILES,
+    DESTROY_TWO_CELL,
+    EXITS,
+    SWAP_DOUBLED_PAIR,
+    TRANSFERS,
+    WARPS,
+    Transfer,
+)
+from shiny_mushroom.overworld_sprite_table import (
+    SPRITE_NAMES,
+    WORLD_SPRITE_SLOTS,
+    sprite_disabled_on,
+)
+from shiny_mushroom.tilemap_word import CHAR_MASK
 
 
 @dataclass(frozen=True)
-class Layer2Entry:
-    """One or many Layer 2 tiles under edit: the document, and their keys."""
+class Layer2Entry(EditableWordCells):
+    """One or many Layer 2 words under edit: the document, and their keys."""
 
     document: WorldMap
     keys: frozenset[int]
@@ -107,112 +94,56 @@ class Layer2Entry:
     def _placed(self, changes: dict[int, int]) -> WorldMap:
         return self.document.layer2_placed(changes)
 
-    def uniform(self, extract: Callable[[int], int]) -> int:
-        """What ``extract`` answers over every key, or :data:`MIXED`."""
-        values = {extract(self._word(key)) for key in self.keys}
-        return values.pop() if len(values) == 1 else MIXED
+    def _with_words(self, changes: dict[int, int]) -> Layer2Entry:
+        return replace(self, document=self._placed(changes))
 
 
 @dataclass(frozen=True)
-class StampEntry(Layer2Entry):
-    """One or many event stamp bytes under edit, keyed by sheet offset.
+class SheetEntry(Layer2Entry):
+    """One or many stamp sheet entries under edit, keyed by sheet offset.
 
-    A stamp pairs a tile byte with a ``YXPCCCTT`` byte -- exactly a Layer 2
+    A sheet entry pairs a tile byte with a ``YXPCCCTT`` byte -- exactly a Layer 2
     entry's two halves -- so it reads and edits as the same word and
     :func:`layer2_fields` describes it unchanged; only where the word lives
     differs.
     """
 
     def _word(self, key: int) -> int:
-        return self.document.stamp_word(key)
+        return self.document.sheet_word(key)
 
     def _placed(self, changes: dict[int, int]) -> WorldMap:
-        return self.document.stamp_words_placed(changes)
-
-
-def _with_bits(entry: Layer2Entry, mask: int, bits: int) -> Layer2Entry:
-    """``entry`` with ``mask``'s bits set to ``bits`` on every key."""
-    changes = {key: (entry._word(key) & ~mask & 0xFFFF) | bits for key in entry.keys}
-    return replace(entry, document=entry._placed(changes))
-
-
-def _flag(entry: Layer2Entry, key: str, label: str, mask: int, hint: str) -> Field:
-    return Field(
-        key=key,
-        label=label,
-        kind=Switch(),
-        read=lambda e, mask=mask: e.uniform(lambda word: 1 if word & mask else 0),
-        write=lambda e, value, mask=mask: _with_bits(e, mask, mask if value else 0),
-        hint=hint,
-    )
+        return self.document.sheet_words_placed(changes)
 
 
 def layer2_fields(entry: Layer2Entry) -> list[Field]:
-    """What one or many Layer 2 tiles offer for editing.
+    """What one or many Layer 2 words offer for editing.
 
-    The char itself is a readout -- changing which tile is drawn is a
-    placement, from the palette -- and the attributes are the editable half,
+    The char itself is a readout -- changing which char is drawn is a pick
+    from the palette -- and the attributes are the editable half,
     because recolouring or flipping a region in place is what a selection is
     *for*.
     """
     return [
         readout(
             "Tile",
-            lambda e: _mixed_hex(e.uniform(lambda word: word & CHAR_MASK), 3),
+            lambda e: mixed_hex(e.uniform(lambda word: word & CHAR_MASK), 3),
             hint="The 8x8 char the entry names. Place from the palette to change it.",
         ),
-        Field(
-            key="palette-row",
-            label="Palette row",
-            kind=Number(0, 7),
-            read=lambda e: e.uniform(lambda word: (word >> 10) & 7),
-            write=lambda e, value: _with_bits(e, PALETTE_MASK, (value & 7) << 10),
-            hint="Which sixteen-colour row the char's pixels index.",
-        ),
-        _flag(
-            entry,
-            "x-flip",
-            "X flip",
-            X_FLIP_MASK,
-            "Mirror the char left to right.",
-        ),
-        _flag(
-            entry,
-            "y-flip",
-            "Y flip",
-            Y_FLIP_MASK,
-            "Mirror the char top to bottom.",
-        ),
-        _flag(
-            entry,
-            "priority",
-            "Priority",
-            PRIORITY_MASK,
-            "Draw this char in front of lower-priority layers.",
-        ),
-        readout(
-            "Entry",
-            lambda e: _mixed_hex(e.uniform(lambda word: word), 4),
-            hint="The raw tilemap word, attributes included.",
-        ),
+        *word_attribute_fields(),
     ]
-
-
-def _mixed_hex(value: int, digits: int) -> str:
-    return "mixed" if value == MIXED else hexnum(value, digits)
 
 
 #: The placement fields' keys the mode commits itself rather than through
 #: the generic field path: a reorder renumbers the row the closures were
 #: built over, a delete takes it away entirely, and a move to another event
 #: re-homes it -- each one changes which row the canvas selection stands on.
-STAMP_ORDER = "stamp-order"
-STAMP_DELETE = "stamp-delete"
-STAMP_EVENT = "stamp-event"
+PLACEMENT_ORDER = "placement-order"
+PLACEMENT_DELETE = "placement-delete"
+PLACEMENT_EVENT = "placement-event"
 
-#: Every block the stamp sheets hold, by its first byte -- the palette
-#: tabs' own libraries as one picker, the 6x6 blocks below ``$900`` and
-#: the 2x2 blocks above.
+#: Every sheet block the stamp sheets hold, by its first byte -- the
+#: palette tabs' own libraries as one picker, the 6x6 sheet blocks below
+#: ``$900`` and the 2x2 ones above.
 _BLOCK_CHOICES = tuple(
     Choice(sheet_offset(block, 0, 0, small=False), f"6x6 {hexnum(block)}")
     for block in range(sheet_block_count(small=False))
@@ -234,7 +165,7 @@ def placement_fields[T](at: Callable[[T], tuple[int, int]]) -> list[Field]:
 
     ``at`` says which row a record stands for -- ``(event, entry)`` -- so the
     same three fields serve the event table, whose record *is* the row, and
-    the properties panel, whose record is the selected stamp bytes with the
+    the properties panel, whose record is the selected sheet bytes with the
     row the click resolved beside them. The write goes through the
     document's own row operations either way, so the record keeps whatever
     else it carries.
@@ -247,23 +178,23 @@ def placement_fields[T](at: Callable[[T], tuple[int, int]]) -> list[Field]:
         event, entry = at(r)
         _sheet, destination = r.document.events[event][entry]
         tx, ty, submap_area = layer2_at(destination // 2)
-        return tx, ty + (LAYER2_TILES if submap_area else 0)
+        return tx, ty + (LAYER2_SIDE if submap_area else 0)
 
     def moved(r: T, x: int, y: int) -> T:
         event, entry = at(r)
-        destination = layer2_index(x, y % LAYER2_TILES, y >= LAYER2_TILES) * 2
+        destination = layer2_index(x, y % LAYER2_SIDE, y >= LAYER2_SIDE) * 2
         return replace(
-            r, document=r.document.stamp_relocated(event, entry, destination)
+            r, document=r.document.placement_moved(event, entry, destination)
         )
 
     def reblocked(r: T, value: int) -> T:
         event, entry = at(r)
-        return replace(r, document=r.document.stamp_reblocked(event, entry, value))
+        return replace(r, document=r.document.placement_reblocked(event, entry, value))
 
     return [
         Field(
             key=PLACEMENT_BLOCK,
-            label="Stamps",
+            label="Sheet Block",
             kind=Choices(_BLOCK_CHOICES),
             read=lambda r: r.document.events[at(r)[0]][at(r)[1]][0],
             write=reblocked,
@@ -272,7 +203,7 @@ def placement_fields[T](at: Callable[[T], tuple[int, int]]) -> list[Field]:
         Field(
             key=PLACEMENT_X,
             label="X",
-            kind=Number(0, LAYER2_TILES - 1, hexadecimal=True),
+            kind=Number(0, LAYER2_SIDE - 1, hexadecimal=True),
             read=lambda r: spot(r)[0],
             write=lambda r, value: moved(r, value, spot(r)[1]),
             hint="The block's left edge, in 8x8 tiles.",
@@ -280,7 +211,7 @@ def placement_fields[T](at: Callable[[T], tuple[int, int]]) -> list[Field]:
         Field(
             key=PLACEMENT_Y,
             label="Y",
-            kind=Number(0, 2 * LAYER2_TILES - 1, hexadecimal=True),
+            kind=Number(0, 2 * LAYER2_SIDE - 1, hexadecimal=True),
             read=lambda r: spot(r)[1],
             write=lambda r, value: moved(r, spot(r)[0], value),
             hint="The block's top edge: $00-$3F main map, $40-$7F submap area.",
@@ -288,12 +219,12 @@ def placement_fields[T](at: Callable[[T], tuple[int, int]]) -> list[Field]:
     ]
 
 
-def stamp_row_fields(
+def placement_row_fields(
     document: WorldMap, event: int, entry: int, meter: str
 ) -> list[Field]:
-    """What the one entry-table row behind a clicked stamp byte offers: its
+    """What the one placement behind a clicked sheet byte offers: its
     place in the event's reveal animation, the event it belongs to, the
-    block and spot the table's own columns edit, a way out of the table,
+    sheet block and spot the table's own columns edit, a way out of the table,
     and the shared table's own meter -- ``meter``, the mode's reading of
     how full the table is against the cartridge's room.
 
@@ -301,8 +232,8 @@ def stamp_row_fields(
     be stamped at many places -- and these close over it, rebuilt on every
     describe so a reorder or a delete never leaves them naming a moved row.
     The reveal order, the event and the delete are committed by the mode
-    itself (:data:`STAMP_ORDER`, :data:`STAMP_EVENT`, :data:`STAMP_DELETE`):
-    each changes which row the selection stands on.
+    itself (:data:`PLACEMENT_ORDER`, :data:`PLACEMENT_EVENT`,
+    :data:`PLACEMENT_DELETE`): each changes which row the selection stands on.
     """
     rows = len(document.events[event])
     return [
@@ -312,32 +243,32 @@ def stamp_row_fields(
                 f"event {hexnum(event)}, row {entry + 1} "
                 f"of {len(r.document.events[event])}"
             ),
-            hint="The entry-table row that stamps this block here.",
+            hint="The entry-table row that stamps this sheet block here.",
         ),
         Field(
-            key=STAMP_ORDER,
+            key=PLACEMENT_ORDER,
             label="Reveal order",
             kind=Number(1, rows),
             read=lambda r: entry + 1,
             write=lambda r, value: replace(
-                r, document=r.document.stamp_reordered(event, entry, value - 1)
+                r, document=r.document.placement_reordered(event, entry, value - 1)
             ),
-            hint="Where this block comes up in the event's animation.",
+            hint="Where this sheet block comes up in the event's animation.",
         ),
         Field(
-            key=STAMP_EVENT,
+            key=PLACEMENT_EVENT,
             label="Event",
             kind=Number(0, document.shape.stamp_events - 1, hexadecimal=True),
             read=lambda r: event,
             write=lambda r, value: replace(
-                r, document=stamp_rehomed(r.document, event, entry, value)
+                r, document=placement_rehomed(r.document, event, entry, value)
             ),
             hint="Which event's animation this row belongs to. Picking "
             "another moves the row there, to reveal last.",
         ),
         *placement_fields(lambda r: (event, entry)),
         Field(
-            key=STAMP_DELETE,
+            key=PLACEMENT_DELETE,
             label="Row",
             kind=Action("Delete row"),
             hint="Delete this placement. The sheet block itself stays.",
@@ -350,14 +281,15 @@ def stamp_row_fields(
     ]
 
 
-def stamp_rehomed(document: WorldMap, event: int, entry: int, to: int) -> WorldMap:
+def placement_rehomed(document: WorldMap, event: int, entry: int, to: int) -> WorldMap:
     """``document`` with ``event``'s row ``entry`` moved to event ``to``,
     appended so it reveals last -- the one row operation two tables share.
     Its own event is no move at all."""
     if to == event:
         return document
     sheet, destination = document.events[event][entry]
-    return document.stamp_deleted(event, entry).stamp_inserted(to, sheet, destination)
+    taken = document.placement_deleted(event, entry)
+    return taken.placement_inserted(to, sheet, destination)
 
 
 #: The event-rows table's delete column -- the mode commits it itself
@@ -423,7 +355,7 @@ def all_event_row_fields(record: EventRow) -> list[Field]:
     only way to say where a row goes."""
 
     def rehomed(r: EventRow, to: int) -> EventRow:
-        moved = stamp_rehomed(r.document, r.event, r.entry, to)
+        moved = placement_rehomed(r.document, r.event, r.entry, to)
         if moved is r.document:
             return r
         return replace(r, document=moved, event=to, entry=len(moved.events[to]) - 1)
@@ -442,8 +374,8 @@ def all_event_row_fields(record: EventRow) -> list[Field]:
     ]
 
 
-#: How a silent slot's layer byte reads -- bit 0 set stamps a Layer 2
-#: block, clear writes one Layer 1 tile.
+#: How a silent slot's layer byte reads -- bit 0 set stamps a sheet block
+#: into Layer 2, clear writes one Layer 1 tile.
 _SILENT_LAYERS = (Choice(0, "Layer 1"), Choice(1, "Layer 2"))
 
 #: The silent table's delete column -- the mode commits it itself rather
@@ -474,6 +406,22 @@ def silent_rows(document: WorldMap, event: int | None = None) -> list[SilentRow]
     ]
 
 
+def _rewritten[R](
+    record: R,
+    row: tuple[int, ...],
+    write: Callable[..., WorldMap],
+    names: tuple[str, ...],
+    **parts: int,
+) -> R:
+    """``record`` with the given ``parts`` of its row rewritten, the rest
+    kept: ``row`` is the row as the document holds it, in ``names``' order,
+    and ``write`` the document's setter over all of them by name -- the one
+    read-update-write behind every table row's setters."""
+    held = dict(zip(names, row, strict=True))
+    held.update(parts)
+    return replace(record, document=write(**held))  # type: ignore[type-var]
+
+
 def _silent_changed(record: SilentRow, **parts: int) -> SilentRow:
     """``record`` with the given parts of its slot rewritten, the rest kept.
 
@@ -483,10 +431,12 @@ def _silent_changed(record: SilentRow, **parts: int) -> SilentRow:
     by the setter it is carried through.
     """
     event, layer, location, tile = record.document.silent_entry(record.slot)
-    held = {"event": event, "layer": layer & 1, "location": location, "tile": tile}
-    held.update(parts)
-    return replace(
-        record, document=record.document.silent_entry_set(record.slot, **held)
+    return _rewritten(
+        record,
+        (event, layer & 1, location, tile),
+        partial(record.document.silent_entry_set, record.slot),
+        ("event", "layer", "location", "tile"),
+        **parts,
     )
 
 
@@ -497,7 +447,7 @@ def _silent_spot(record: SilentRow) -> tuple[int, int]:
     _event, layer, location, _tile = record.document.silent_entry(record.slot)
     if layer & 1:
         tx, ty, submap_area = layer2_at(min(location // 2, LAYER2_ENTRY_COUNT - 1))
-        return tx, ty + (LAYER2_TILES if submap_area else 0)
+        return tx, ty + (LAYER2_SIDE if submap_area else 0)
     return cell_at(min(location, TILEMAP_SIZE - 1))
 
 
@@ -507,7 +457,7 @@ def _silent_row_fields(record: SilentRow, with_event: bool) -> list[Field]:
 
     def moved(r: SilentRow, x: int, y: int) -> SilentRow:
         if r.document.silent_entry(r.slot)[1] & 1:
-            location = layer2_index(x, y % LAYER2_TILES, y >= LAYER2_TILES) * 2
+            location = layer2_index(x, y % LAYER2_SIDE, y >= LAYER2_SIDE) * 2
         else:
             location = cell_index(x, y)
         return _silent_changed(r, location=location)
@@ -544,7 +494,7 @@ def _silent_row_fields(record: SilentRow, with_event: bool) -> list[Field]:
             key="silent-x",
             label="X",
             kind=Number(
-                0, LAYER2_TILES - 1 if stamped else COLUMNS - 1, hexadecimal=True
+                0, LAYER2_SIDE - 1 if stamped else COLUMNS - 1, hexadecimal=True
             ),
             read=lambda r: _silent_spot(r)[0],
             write=lambda r, value: moved(r, value, _silent_spot(r)[1]),
@@ -555,7 +505,7 @@ def _silent_row_fields(record: SilentRow, with_event: bool) -> list[Field]:
             key="silent-y",
             label="Y",
             kind=Number(
-                0, 2 * LAYER2_TILES - 1 if stamped else ROWS - 1, hexadecimal=True
+                0, 2 * LAYER2_SIDE - 1 if stamped else ROWS - 1, hexadecimal=True
             ),
             read=lambda r: _silent_spot(r)[1],
             write=lambda r, value: moved(r, _silent_spot(r)[0], value),
@@ -622,11 +572,12 @@ def destroy_rows(document: WorldMap) -> list[DestroyRow]:
 
 def _destroy_changed(record: DestroyRow, **parts: int) -> DestroyRow:
     """``record`` with the given parts of its slot rewritten, the rest kept."""
-    event, location = record.document.destroy_entry(record.slot)
-    held = {"event": event, "location": location}
-    held.update(parts)
-    return replace(
-        record, document=record.document.destroy_entry_set(record.slot, **held)
+    return _rewritten(
+        record,
+        record.document.destroy_entry(record.slot),
+        partial(record.document.destroy_entry_set, record.slot),
+        ("event", "location"),
+        **parts,
     )
 
 
@@ -744,11 +695,12 @@ def ruin_rows(document: WorldMap) -> list[RuinRow]:
 
 def _ruin_changed(record: RuinRow, **parts: int) -> RuinRow:
     """``record`` with the given tiles of its kind rewritten, the rest kept."""
-    before, top, bottom = record.document.destroy_ruin(record.kind)
-    held = {"before": before, "top": top, "bottom": bottom}
-    held.update(parts)
-    return replace(
-        record, document=record.document.destroy_ruin_set(record.kind, **held)
+    return _rewritten(
+        record,
+        record.document.destroy_ruin(record.kind),
+        partial(record.document.destroy_ruin_set, record.kind),
+        ("before", "top", "bottom"),
+        **parts,
     )
 
 
@@ -938,10 +890,13 @@ def swap_rows(document: WorldMap) -> list[SwapRow]:
 
 def _swap_changed(record: SwapRow, **parts: int) -> SwapRow:
     """``record`` with the given tiles of its pair rewritten, the rest kept."""
-    before, after = record.document.swap_pair(record.pair)
-    held = {"before": before, "after": after}
-    held.update(parts)
-    return replace(record, document=record.document.swap_pair_set(record.pair, **held))
+    return _rewritten(
+        record,
+        record.document.swap_pair(record.pair),
+        partial(record.document.swap_pair_set, record.pair),
+        ("before", "after"),
+        **parts,
+    )
 
 
 def swap_row_fields(record: SwapRow) -> list[Field]:
@@ -1015,7 +970,7 @@ def _slots_sharing(record: SpriteSlot, number: int) -> tuple[int, ...]:
     """The other slots holding ``number`` -- the ones an edit here moves too."""
     return tuple(
         slot
-        for slot in range(SPRITE_SLOTS)
+        for slot in range(WORLD_SPRITE_SLOTS)
         if slot != record.slot and record.document.sprite(slot).sprite_id == number
     )
 
@@ -1210,9 +1165,7 @@ _WALK_CHOICES = tuple(
 def _level_text(record: CellWalk) -> str:
     """Which level a cell's translevel loads, or ``none``."""
     _x, y = cell_at(record.index)
-    found = level_number(
-        record.translevel, y >= PAGE_ROWS, record.document.translevel_levels
-    )
+    found = record.document.level_of(record.translevel, y >= PAGE_ROWS)
     return hexnum(found, 3) if found is not None else "none"
 
 
@@ -1467,13 +1420,18 @@ def level_rows(
 
     Keyed by cell, so a commit re-derives the translevel rather than
     trusting a row number an edit may have renumbered. Rows past the
-    level-events table's reach are left out -- their columns would differ,
-    and a table is one column set -- which on any sane map excludes nothing.
+    walk table's reach -- the table the levels editor is offered on -- and,
+    where the document carries one, past the level-events table's, are left
+    out: their columns would differ, and a table is one column set. On any
+    sane map that excludes nothing.
     """
+    reach = document.shape.directions
+    if document.level_events:
+        reach = min(reach, document.shape.level_events)
     return [
         CellWalk(document, index, level_events, levels)
         for index, translevel in enumerate(document.translevels)
-        if 0 < translevel < document.shape.level_events
+        if 0 < translevel < reach
     ]
 
 
@@ -1503,68 +1461,6 @@ class WarpEntry:
     entry: int
 
 
-#: The warp and exit tables' delete columns -- committed by the mode, so a
-#: canvas selection standing on a later warp renumbers with the table.
-WARP_ROW_DELETE = "warp-row-delete"
-EXIT_ROW_DELETE = "exit-row-delete"
-
-
-def warp_trigger_rows(document: WorldMap) -> list[WarpEntry]:
-    """Every warp entry as a table row, in the tables' own order."""
-    return [WarpEntry(document, entry) for entry in range(document.shape.warps)]
-
-
-def warp_trigger_fields(record: WarpEntry) -> list[Field]:
-    """One warp entry's trigger as table columns: the cell it stands on, the
-    map it stands on, and where it lands.
-
-    The map is a column of its own, never derived: the submap viewports
-    overlap, and the trigger only fires for a player whose *current map*
-    matches the stored byte -- the shipped table names Vanilla Dome for a
-    cell the nearest camera would call the Forest's. The picture page
-    follows the map (submap zero is the main page), so picking a map can
-    move the row between halves, exactly as editing Y across the page
-    boundary re-homes the map.
-    """
-    return [*_warp_columns(), _warp_landing(), _warp_delete()]
-
-
-def _warp_delete() -> Field:
-    return Field(
-        key=WARP_ROW_DELETE,
-        label="Entry",
-        kind=Action("Delete entry"),
-        hint="Delete this warp; the rest close up. At least one entry stays.",
-    )
-
-
-def warp_entry_fields(record: WarpEntry) -> list[Field]:
-    """One warp entry as the **properties panel's** rows: the table's own
-    columns, what its trigger cell actually holds, and the pick that moves
-    the landing.
-
-    The tile readout is the panel's and not the table's, because it is the
-    one thing about an entry that no column of the table can hold: the
-    transfer is keyed on the *position*, and the game only reads its table
-    at all for a player pressing a button while standing on a star or a
-    pipe. An entry parked anywhere else is a row that can never fire, which
-    nothing in the table's own bytes says.
-    """
-    return [
-        *_warp_columns(),
-        _warp_trigger_tile(),
-        _warp_landing(),
-        Field(
-            key=WARP_PICK,
-            label="Warp landing",
-            kind=Action("Set destination..."),
-            hint="Pick the landing: the next click on a cell puts the "
-            "destination there.",
-        ),
-        _warp_delete(),
-    ]
-
-
 @dataclass(frozen=True)
 class ExitEntry:
     """One row of the path-exit tables under edit: the document, and which
@@ -1574,56 +1470,145 @@ class ExitEntry:
     entry: int
 
 
-def exit_trigger_rows(document: WorldMap) -> list[ExitEntry]:
-    """Every path-exit entry as a table row, in the tables' own order."""
-    return [ExitEntry(document, entry) for entry in range(document.shape.exits)]
+#: The warp and exit tables' delete columns -- committed by the mode, so a
+#: canvas selection standing on a later warp renumbers with the table.
+WARP_ROW_DELETE = "warp-row-delete"
+EXIT_ROW_DELETE = "exit-row-delete"
+
+#: The keys a destination pick arrives on -- the mode dispatches these to a
+#: click-the-cell gesture rather than to a written value.
+WARP_PICK = "warp-pick"
+EXIT_PICK = "exit-pick"
 
 
-def exit_trigger_fields(record: ExitEntry) -> list[Field]:
-    """One path exit's trigger as table columns: the cell it fires at, the
-    map it stands on, where it lands, and a way out of the table.
+@dataclass(frozen=True)
+class _TransferKeys:
+    """The keys and labels one transfer's fields answer on -- the one thing
+    about the two tables' fields that is not the descriptor's to say, since
+    the mode and the table dialogs address the columns by these."""
 
-    The cell, not the pixel: the game matches the walking player's exact
-    position, and where inside the cell that falls depends on the path the
-    player arrives by, so an entry keeps its own sub-cell offsets and only
-    the cell is offered -- a new entry copies a shipped one's. The map is a
-    column for :func:`warp_trigger_fields`' reason.
-    """
-    return [*_exit_columns(), _exit_landing(), _exit_delete()]
+    #: What the X, Y and Map columns' keys start with: ``trigger-x``.
+    column: str
+    pick: str
+    pick_label: str
+    delete: str
 
 
-def exit_entry_fields(record: ExitEntry) -> list[Field]:
-    """One path exit as the **properties panel's** rows --
-    :func:`warp_entry_fields` on the other table: the table's own columns,
-    what its trigger cell actually holds, and the pick that moves the
-    landing."""
+_TRANSFER_KEYS = {
+    WARPS.part: _TransferKeys("trigger", WARP_PICK, "Warp landing", WARP_ROW_DELETE),
+    EXITS.part: _TransferKeys("exit", EXIT_PICK, "Exit landing", EXIT_ROW_DELETE),
+}
+
+_SUBMAP_CHOICES = Choices(
+    tuple(Choice(number, name) for number, name in enumerate(SUBMAP_NAMES))
+)
+
+
+def _part(record: WarpEntry | ExitEntry | CellWalk, transfer: Transfer) -> bytes:
+    """The record's document's part for ``transfer``."""
+    return getattr(record.document, transfer.part)
+
+
+def warp_trigger_rows(document: WorldMap) -> list[WarpEntry]:
+    """Every warp entry as a table row, in the tables' own order."""
     return [
-        *_exit_columns(),
-        _exit_trigger_tile(),
-        _exit_landing(),
-        Field(
-            key=EXIT_PICK,
-            label="Exit landing",
-            kind=Action("Set destination..."),
-            hint="Pick the landing: the next click on a cell puts the "
-            "destination there.",
-        ),
-        _exit_delete(),
+        WarpEntry(document, entry) for entry in range(WARPS.entries(document.warps))
     ]
 
 
-def _exit_columns() -> list[Field]:
+def exit_trigger_rows(document: WorldMap) -> list[ExitEntry]:
+    """Every path-exit entry as a table row, in the tables' own order."""
+    return [
+        ExitEntry(document, entry) for entry in range(EXITS.entries(document.exits))
+    ]
+
+
+def warp_trigger_fields(record: WarpEntry) -> list[Field]:
+    """One warp entry's trigger as table columns -- :func:`transfer_trigger_fields`
+    over the warps."""
+    return transfer_trigger_fields(WARPS)
+
+
+def exit_trigger_fields(record: ExitEntry) -> list[Field]:
+    """One path exit's trigger as table columns -- :func:`transfer_trigger_fields`
+    over the path exits."""
+    return transfer_trigger_fields(EXITS)
+
+
+def warp_entry_fields(record: WarpEntry) -> list[Field]:
+    """One warp entry as the properties panel's rows --
+    :func:`transfer_entry_fields` over the warps."""
+    return transfer_entry_fields(WARPS)
+
+
+def exit_entry_fields(record: ExitEntry) -> list[Field]:
+    """One path exit as the properties panel's rows --
+    :func:`transfer_entry_fields` over the path exits."""
+    return transfer_entry_fields(EXITS)
+
+
+def transfer_trigger_fields(transfer: Transfer) -> list[Field]:
+    """One entry's trigger as table columns: the cell it stands on, the map
+    it stands on, where it lands, and a way out of the table.
+
+    The map is a column of its own, never derived: the submap viewports
+    overlap, and the trigger only fires for a player whose *current map*
+    matches the stored byte -- the shipped table names Vanilla Dome for a
+    cell the nearest camera would call the Forest's. The picture page
+    follows the map (submap zero is the main page), so picking a map can
+    move the row between halves, exactly as editing Y across the page
+    boundary re-homes the map.
+
+    The cell, not the pixel: a path exit is matched against the walking
+    player's exact position, and where inside the cell that falls depends on
+    the path the player arrives by, so an entry keeps its own sub-cell
+    offsets and only the cell is offered -- a new entry copies a shipped
+    one's.
+    """
+    return [
+        *_transfer_columns(transfer),
+        _transfer_landing(transfer),
+        _transfer_delete(transfer),
+    ]
+
+
+def transfer_entry_fields(transfer: Transfer) -> list[Field]:
+    """One entry as the **properties panel's** rows: the table's own
+    columns, what its trigger cell actually holds, and the pick that moves
+    the landing.
+
+    The tile readout is the panel's and not the table's, because it is the
+    one thing about an entry that no column of the table can hold: the
+    transfer is keyed on the *position*, and the game only reads its table
+    at all for a player standing on a tile it fires from -- a star or a pipe
+    for a warp, a tile that steps off the map for a path exit. An entry
+    parked anywhere else is a row that can never fire, which nothing in the
+    table's own bytes says.
+    """
+    return [
+        *_transfer_columns(transfer),
+        _transfer_trigger_tile(transfer),
+        _transfer_landing(transfer),
+        _transfer_pick(transfer),
+        _transfer_delete(transfer),
+    ]
+
+
+def _transfer_columns(transfer: Transfer) -> list[Field]:
     """The trigger's three editable columns: its cell, and its map."""
+    keys = _TRANSFER_KEYS[transfer.part]
 
-    def spot(r: ExitEntry) -> tuple[int, int]:
-        return exit_trigger(r.document.exits, r.entry)
+    def spot(r: WarpEntry | ExitEntry) -> tuple[int, int]:
+        return transfer.trigger(_part(r, transfer), r.entry)
 
-    def moved(r: ExitEntry, x: int, y: int) -> ExitEntry:
-        return replace(r, document=r.document.exit_trigger_moved(r.entry, x, y))
+    def moved(r: WarpEntry | ExitEntry, x: int, y: int) -> WarpEntry | ExitEntry:
+        return replace(
+            r, document=r.document.transfer_trigger_moved(transfer, r.entry, x, y)
+        )
 
     return [
         Field(
-            key="exit-x",
+            key=f"{keys.column}-x",
             label="X",
             kind=Number(0, COLUMNS - 1, hexadecimal=True),
             read=lambda r: spot(r)[0],
@@ -1631,7 +1616,7 @@ def _exit_columns() -> list[Field]:
             hint="The trigger cell's column.",
         ),
         Field(
-            key="exit-y",
+            key=f"{keys.column}-y",
             label="Y",
             kind=Number(0, ROWS - 1, hexadecimal=True),
             read=lambda r: spot(r)[1],
@@ -1639,132 +1624,65 @@ def _exit_columns() -> list[Field]:
             hint="The trigger cell's row: $00-$1F main map, $20-$3F submap half.",
         ),
         Field(
-            key="exit-map",
+            key=f"{keys.column}-map",
             label="Map",
-            kind=Choices(
-                tuple(Choice(number, name) for number, name in enumerate(SUBMAP_NAMES))
-            ),
-            read=lambda r: exit_trigger_submap(r.document.exits, r.entry),
+            kind=_SUBMAP_CHOICES,
+            read=lambda r: transfer.trigger_submap(_part(r, transfer), r.entry),
             write=lambda r, value: replace(
-                r, document=r.document.exit_trigger_mapped(r.entry, value)
+                r,
+                document=r.document.transfer_trigger_mapped(transfer, r.entry, value),
             ),
-            hint="The map the player must be walking on for this entry to match.",
+            hint="The map the player must be on for this entry to match.",
         ),
     ]
 
 
-def _exit_landing() -> Field:
+def _transfer_landing(transfer: Transfer) -> Field:
     return readout(
         "Lands at",
-        lambda r: exit_landing_place(r.document.exits, r.entry),
-        hint="Where walking onto the trigger lands the player. Set "
-        "destination... retargets it.",
+        lambda r: transfer.landing_place(_part(r, transfer), r.entry),
+        hint="Where this entry lands the player. Set destination... retargets it.",
     )
 
 
-def _exit_delete() -> Field:
+def _transfer_pick(transfer: Transfer) -> Field:
+    keys = _TRANSFER_KEYS[transfer.part]
     return Field(
-        key=EXIT_ROW_DELETE,
+        key=keys.pick,
+        label=keys.pick_label,
+        kind=Action("Set destination..."),
+        hint="Pick the landing: the next click on a cell puts the destination there.",
+    )
+
+
+def _transfer_delete(transfer: Transfer) -> Field:
+    return Field(
+        key=_TRANSFER_KEYS[transfer.part].delete,
         label="Entry",
         kind=Action("Delete entry"),
-        hint="Delete this exit; the rest close up. At least one entry stays.",
+        hint=f"Delete this {transfer.noun}; the rest close up. At least one entry "
+        "stays.",
     )
 
 
-def _exit_trigger_tile() -> Field:
-    """What an exit's trigger cell holds, and whether the game would ever
-    look at this entry there -- :func:`_warp_trigger_tile` on the tiles that
-    step off the map."""
-
-    def named(r: ExitEntry) -> str:
-        x, y = exit_trigger(r.document.exits, r.entry)
-        tile = r.document.tile(cell_index(x, y))
-        function = tile_function(tile)
-        if tile in MAP_EXIT_TILES:
-            return f"{hexnum(tile)}  {function.value}, steps off to another map"
-        return f"{hexnum(tile)}  {function.value} -- nothing exits from here"
-
-    return readout(
-        "Trigger tile",
-        named,
-        hint="The Map16 tile the trigger stands on. Only a tile that steps "
-        "off the map fires.",
-    )
-
-
-def _warp_trigger_tile() -> Field:
+def _transfer_trigger_tile(transfer: Transfer) -> Field:
     """What the trigger cell holds, and whether the game would ever look at
     this entry there."""
 
-    def named(r: WarpEntry) -> str:
-        x, y = warp_trigger(r.document.warps, r.entry)
+    def named(r: WarpEntry | ExitEntry) -> str:
+        x, y = transfer.trigger(_part(r, transfer), r.entry)
         tile = r.document.tile(cell_index(x, y))
         function = tile_function(tile)
-        if function in (TileFunction.STAR_WARP, TileFunction.PIPE_WARP):
+        if transfer.fires(tile):
             return f"{hexnum(tile)}  {function.value}"
-        return f"{hexnum(tile)}  {function.value} -- nothing warps from here"
+        return f"{hexnum(tile)}  {function.value} -- nothing {transfer.verb} from here"
 
     return readout(
         "Trigger tile",
         named,
-        hint="The Map16 tile the trigger stands on. Only a star or pipe tile fires.",
+        hint="The Map16 tile the trigger stands on. Only a tile the game reads "
+        f"this table for {transfer.verb}.",
     )
-
-
-def _warp_columns() -> list[Field]:
-    """The trigger's three editable columns: its cell, and its map."""
-
-    def moved(r: WarpEntry, x: int, y: int) -> WarpEntry:
-        return replace(r, document=r.document.warp_trigger_moved(r.entry, x, y))
-
-    return [
-        Field(
-            key="trigger-x",
-            label="X",
-            kind=Number(0, COLUMNS - 1, hexadecimal=True),
-            read=lambda r: warp_trigger(r.document.warps, r.entry)[0],
-            write=lambda r, value: moved(
-                r, value, warp_trigger(r.document.warps, r.entry)[1]
-            ),
-            hint="The trigger cell's column.",
-        ),
-        Field(
-            key="trigger-y",
-            label="Y",
-            kind=Number(0, ROWS - 1, hexadecimal=True),
-            read=lambda r: warp_trigger(r.document.warps, r.entry)[1],
-            write=lambda r, value: moved(
-                r, warp_trigger(r.document.warps, r.entry)[0], value
-            ),
-            hint="The trigger cell's row: $00-$1F main map, $20-$3F submap half.",
-        ),
-        Field(
-            key="trigger-map",
-            label="Map",
-            kind=Choices(
-                tuple(Choice(number, name) for number, name in enumerate(SUBMAP_NAMES))
-            ),
-            read=lambda r: warp_trigger_submap(r.document.warps, r.entry),
-            write=lambda r, value: replace(
-                r, document=r.document.warp_trigger_mapped(r.entry, value)
-            ),
-            hint="The map the player must be standing on for this entry to match.",
-        ),
-    ]
-
-
-def _warp_landing() -> Field:
-    return readout(
-        "Lands at",
-        lambda r: warp_landing_place(r.document.warps, r.entry),
-        hint="Where this entry puts the player. Set destination... retargets it.",
-    )
-
-
-#: The keys a destination pick arrives on -- the mode dispatches these to a
-#: click-the-cell gesture rather than to a written value.
-WARP_PICK = "warp-pick"
-EXIT_PICK = "exit-pick"
 
 
 def link_fields(record: CellWalk) -> list[Field]:
@@ -1777,44 +1695,23 @@ def link_fields(record: CellWalk) -> list[Field]:
     read-only panel's did.
     """
     fields: list[Field] = []
-    if warp_entry_at(record.document.warps, record.index) is not None:
+    for transfer in TRANSFERS:
+        if transfer.entry_at(_part(record, transfer), record.index) is None:
+            continue
+
+        def landing(r: CellWalk, transfer: Transfer = transfer) -> str:
+            part = _part(r, transfer)
+            entry = transfer.entry_at(part, r.index)
+            return transfer.landing_place(part, entry)
+
         fields.append(
             readout(
-                "Warps to",
-                lambda r: warp_landing_place(
-                    r.document.warps, warp_entry_at(r.document.warps, r.index)
-                ),
-                hint="Where this star or pipe lands the player.",
+                f"{transfer.verb.capitalize()} to",
+                landing,
+                hint=f"Where this cell's {transfer.noun} lands the player.",
             )
         )
-        fields.append(
-            Field(
-                key=WARP_PICK,
-                label="Warp landing",
-                kind=Action("Set destination..."),
-                hint="Pick the landing: the next click on a cell puts the "
-                "destination there.",
-            )
-        )
-    if exit_entry_at(record.document.exits, record.index) is not None:
-        fields.append(
-            readout(
-                "Exits to",
-                lambda r: exit_landing_place(
-                    r.document.exits, exit_entry_at(r.document.exits, r.index)
-                ),
-                hint="Where walking onto this exit tile carries the player.",
-            )
-        )
-        fields.append(
-            Field(
-                key=EXIT_PICK,
-                label="Exit landing",
-                kind=Action("Set destination..."),
-                hint="Pick the landing: the next click on a cell puts the "
-                "destination there.",
-            )
-        )
+        fields.append(_transfer_pick(transfer))
     return fields
 
 

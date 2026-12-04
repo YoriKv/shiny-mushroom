@@ -16,13 +16,15 @@ and some are the work itself -- a world map grown past what the stock tables
 have room for cannot be put back into them, and that is the interesting one.
 
 **A migration is what has to happen to the overlay for the switch to be
-honest.** Room is not the only thing that moves: the editor pads an emitted
-fragment out to the run of ROM the build gives it, so a Layer 2 event table
-written with the feature on is *longer* than the stock slot even when its rows
-would fit. Turning the feature off re-emits every saved region against the
-room it is going back to. Turning one on needs no such pass -- a fragment
-padded short still assembles into a longer slot, and the next save prices
-itself against the build's own symbol file.
+honest.** A fragment holds its rows and nothing else, priced when it was saved
+against the run of ROM that build gave it -- so a Layer 2 event table grown
+into the relocated slot holds more rows than the stock slot has room for.
+Turning the feature off re-emits every saved region against the run it is
+going back to: what is refused is rows that will not fit, and what is written
+is priced against the cartridge the project is going *to* rather than the one
+its last build made. Turning one on needs no such pass -- a fragment that
+fitted the smaller run fits the larger one, and the next save prices itself
+against the build's own symbol file.
 
 **A feature may do its own.** :class:`FeatureLifecycle` is the default, driven
 entirely by the declaration, and it is enough for a feature that only
@@ -41,19 +43,36 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from shiny_mushroom import build as project_build
+from shiny_mushroom import (
+    level_tables,
+    project_code,
+    project_sprites,
+    secondary_entrances,
+    secondary_header,
+)
+from shiny_mushroom.build_output import built_symbols
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.level_pointers import ADDED_BACKGROUND_PREFIX
 from shiny_mushroom.project import Project, ProjectError, scanning_once
-from smw_tools import asm_codec, asm_regions, asm_room, graphics_memory, packed
+from smw_tools import (
+    arrivals,
+    asm_codec,
+    asm_regions,
+    asm_room,
+    lunar_magic_levels,
+    packed,
+)
 from smw_tools.bases import RomBase
 from smw_tools.bases import base as rom_base
 from smw_tools.features import (
     CUSTOM_MUSIC,
     CUSTOM_SPRITES,
     CUSTOM_TILES,
+    EXTENDED_LEVEL_HEADER,
     FEATURES,
-    LAYER3_SETTINGS,
     LEVEL_BANK_HEAD,
     LEVEL_CUSTOM_PALETTES,
+    LEVEL_DIMENSIONS,
     LEVEL_GRAPHICS,
     LUNAR_MAGIC_LEVELS,
     MANAGED_GRAPHICS_MEMORY,
@@ -222,7 +241,24 @@ class FeatureLifecycle:
         limits += self._room_limits(project, found)
         limits += self._declaration_limits(project, adding=found.id)
         limits += self._packed_run_limits(project, found)
+        if not limits:
+            limits += self._growth_limits(project)
         return tuple(limits)
+
+    def _growth_limits(self, project: Project) -> tuple[Limit, ...]:
+        """The growable runs with this feature on, where one would pass the
+        highest bank it may reach: a switch moves the runs above the one it
+        reserves, or reserves one above runs already grown."""
+        try:
+            _size_wanted(project, self.feature_id)
+        except ProjectError as error:
+            return (
+                Limit(
+                    str(error),
+                    "Make that room first, then switch this on.",
+                ),
+            )
+        return ()
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
         """Every reason ``project`` cannot switch this feature off.
@@ -247,21 +283,23 @@ class FeatureLifecycle:
         """Bring ``project`` to where this feature can be switched on.
 
         The cartridge grows where the feature needs a bank the current size
-        has not got. Nothing in the overlay moves: a fragment padded to the
-        stock run of ROM is shorter than the slot it is going into, which
+        has not got -- its own floor, or where the growable runs with it on
+        reach (:meth:`~shiny_mushroom.project.Project.cartridge_needed`).
+        Nothing in the overlay moves: a fragment that fitted the
+        stock run of ROM fits the larger slot it is going into, which
         assembles, and the next save re-prices it against the new build's own
         symbol file.
         """
-        wanted = self.feature.min_rom_size
-        if wanted is None or _fits(project.rom_size_id, wanted):
+        wanted = _size_wanted(project, self.feature_id)
+        if _fits(project.rom_size_id, wanted):
             return Switched(project)
         grown = project.set_rom_size(wanted)
-        return Switched(
-            grown,
-            (
-                f"The cartridge is now {ROM_SIZES[wanted].label}, for "
-                f"{self.feature.name.lower()}.",
-            ),
+        return Switched(grown, (self._grown_note(grown, wanted),))
+
+    def _grown_note(self, project: Project, wanted: str) -> str:
+        return (
+            f"The cartridge is now {ROM_SIZES[wanted].label}, for "
+            f"{self.feature.name.lower()}."
         )
 
     def on_disable(self, project: Project) -> Switched:
@@ -395,8 +433,8 @@ class FeatureLifecycle:
             left = _level_bank_spare(project)
             run = "level bank"
             remedy = (
-                "Take that much back out of the levels and palettes the level "
-                "bank already holds first."
+                "Take that much back out of the levels, palettes and code the "
+                "level bank already holds first."
             )
         else:
             return ()
@@ -438,7 +476,7 @@ class FeatureLifecycle:
         except FeatureError as error:
             limits.append(Limit(f"{error}."))
         try:
-            _defines_for(base, wanted)
+            _defines_for(base, (*project.feature_state, adding))
         except FeatureError as error:
             limits.append(Limit(f"{error}."))
         return tuple(limits)
@@ -643,7 +681,32 @@ class _CustomTilesLifecycle(FeatureLifecycle):
                     "Revert the custom tiles in the Tilemap editor and save first.",
                 ),
             )
+        paged = _paged_background_levels(project)
+        if paged:
+            listed = ", ".join(hexnum(level, 3) for level in paged)
+            held += (
+                Limit(
+                    f"{len(paged)} level(s) draw a paged background of their own, "
+                    f"which this feature builds in: {listed}.",
+                    "Point each level's Layer 2 at a stock background and save first.",
+                ),
+            )
         return held
+
+
+def _paged_background_levels(project: Project) -> tuple[int, ...]:
+    """Every level whose Layer 2 entry names an added file's paged
+    background (``ShinyLevel_BG_``) -- drawn by the custom tiles' load, so
+    an undefined label on a cartridge without them."""
+    try:
+        entries = project.layer2_table().entries
+    except (ProjectError, OSError, ValueError):
+        return ()
+    return tuple(
+        level
+        for level, entry in enumerate(entries)
+        if entry.label.startswith(ADDED_BACKGROUND_PREFIX)
+    )
 
 
 class _LevelGraphicsLifecycle(FeatureLifecycle):
@@ -652,9 +715,12 @@ class _LevelGraphicsLifecycle(FeatureLifecycle):
     rule, for the palettes' reason: the rows are no asm region the default
     fit check could read.
 
-    The way on is the default's: the block is one fixed size at the level
-    bank's head, the run behind it is what the packer and the palettes are
-    priced against, and both re-price at their next save.
+    The way on is the default's: the rows are one fixed-size block at the
+    head of the second graphics bank, which the project's graphics bank
+    count always includes once the feature is on
+    (:func:`smw_tools.graphics_memory.minimum_bank_count`). The managed
+    graphics it is built on have to be on first, which the generic
+    requirement limit says.
     """
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
@@ -678,71 +744,182 @@ class _LevelGraphicsLifecycle(FeatureLifecycle):
         return held
 
 
-class _LunarMagicLevelsLifecycle(FeatureLifecycle):
-    """Lunar Magic level compatibility: the saved settings are what the
-    feature builds in, so the switch stays down while any level carries a
-    row of its own -- the graphics' rule, for the graphics' reason: the four
-    regions are the feature's own, withheld from a cartridge without it, so
-    the default fit check reads nothing of them."""
+class _PerLevelTableLifecycle(FeatureLifecycle):
+    """A feature that adds per-level tables (:mod:`shiny_mushroom.level_tables`):
+    the saved rows are what the feature builds in, so the switch stays down
+    while any level carries a row other than the default -- the graphics'
+    rule, for the graphics' reason: the regions are the feature's own,
+    withheld from a cartridge without it, so the default fit check reads
+    nothing of them.
+
+    ``groups`` are the feature's groups, each priced and each named: the
+    extended level header carries the Layer 3 tables and the music and time
+    tables as one feature, and a project that turned the switch off would
+    lose a level's music and its Layer 3 together.
+    """
+
+    def __init__(
+        self, feature_id: str, groups: tuple[level_tables.LevelTableGroup, ...]
+    ) -> None:
+        super().__init__(feature_id)
+        self.groups = groups
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
         held = super().disable_limits(project)
         if held:
             return held
-        from shiny_mushroom.lunar_magic import DEFAULT, REGION_IDS
-
-        try:
-            tables = [project.asm_rows(region_id)[0] for region_id in REGION_IDS]
-        except (asm_codec.AsmRegionError, ProjectError, OSError):
-            tables = []
-        levels = [
-            level
-            for level in range(min((len(rows) for rows in tables), default=0))
-            if bytes(rows[level] for rows in tables) != DEFAULT
-        ]
-        if levels:
-            listed = ", ".join(hexnum(level, 3) for level in sorted(levels))
-            held += (
-                Limit(
-                    f"{len(levels)} level(s) carry Lunar Magic settings this "
-                    f"feature builds in: {listed}.",
-                    "Set each level's Lunar Magic settings back to the "
-                    "defaults -- or revert the levels/properties/lunar-magic-* "
-                    "fragments from Source Files -- and save first.",
-                ),
-            )
+        for group in self.groups:
+            held += _table_limits(project, group)
         return held
 
 
-class _Layer3SettingsLifecycle(FeatureLifecycle):
-    """Per-level Layer 3: the saved settings are what the feature builds in,
-    so the switch stays down while any level carries a row of its own -- the
-    Lunar Magic tables' rule, for the same reason."""
+def _table_limits(
+    project: Project, group: level_tables.LevelTableGroup
+) -> tuple[Limit, ...]:
+    """The limit for levels whose row of ``group`` is not the default, or
+    none. A fragment that cannot be read counts as no rows: the hand-edit is
+    reported where it is written over."""
+    try:
+        tables = [project.asm_rows(region_id)[0] for region_id in group.region_ids]
+    except (asm_codec.AsmRegionError, ProjectError, OSError):
+        tables = []
+    levels = [
+        level
+        for level in range(min((len(rows) for rows in tables), default=0))
+        if bytes(rows[level] for rows in tables) != group.default
+    ]
+    if not levels:
+        return ()
+    listed = ", ".join(hexnum(level, 3) for level in sorted(levels))
+    plural = "s" if len(group.region_ids) != 1 else ""
+    return (
+        Limit(
+            f"{len(levels)} level(s) {group.said}, which this feature builds "
+            f"in: {listed}.",
+            f"Set each level's {group.settings} back to {group.stock} -- or "
+            f"revert the levels/properties/{group.fragments} fragment{plural} "
+            "from Source Files -- and save first.",
+        ),
+    )
+
+
+def _stock_arrivals(project: Project) -> bytes:
+    """The arrival table as ``project``'s stock tables spell it: its
+    secondary header and its secondary entrances, the overlay's rows where it
+    has saved them (:func:`smw_tools.arrivals.stock_rows`)."""
+    return arrivals.stock_rows(
+        [project.asm_rows(one)[0] for one in secondary_header.REGION_IDS],
+        [project.asm_rows(one)[0] for one in secondary_entrances.REGION_IDS],
+    )
+
+
+class _LunarMagicLevelsLifecycle(_PerLevelTableLifecycle):
+    """Lunar Magic level compatibility: the per-level tables' rule, and the
+    arrival table's.
+
+    With the feature on the arrival table is what places the player and the
+    stock tables' entrance bits decide nothing, so the two sides of the
+    switch keep their entrances in different places. **On the way on** the
+    table is written from the stock tables as the project has them -- every
+    entrance it has saved carried across, and nothing at all written for a
+    project that has saved none, whose table is then the disassembly's own.
+    **On the way off** there is no carrying back: an arrival can say what no
+    stock table can, so the switch stays down while the table says anything
+    the stock tables do not.
+    """
+
+    def on_enable(self, project: Project) -> Switched:
+        done = super().on_enable(project)
+        region_id = lunar_magic_levels.ARRIVALS_REGION_ID
+        try:
+            table = _stock_arrivals(done.project)
+        except (asm_codec.AsmRegionError, ProjectError, OSError):
+            return done
+        # The table is its own fixed run in the level bank, on the cartridge
+        # the project is going to.
+        run = asm_room.Run(size=len(table), members=(region_id,))
+        moved = done.project.save_asm_regions(
+            {region_id: (tuple(table),)},
+            {region_id: run},
+            self._base_with(done.project),
+        )
+        if not moved:
+            return done
+        return Switched(
+            done.project,
+            (
+                *done.notes,
+                "The entrances this project has saved were carried into the "
+                "arrival table.",
+            ),
+        )
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
         held = super().disable_limits(project)
         if held:
             return held
-        from shiny_mushroom.layer3 import DEFAULT, REGION_IDS
-
         try:
-            tables = [project.asm_rows(region_id)[0] for region_id in REGION_IDS]
+            table = bytes(project.asm_rows(lunar_magic_levels.ARRIVALS_REGION_ID)[0])
+            stock = _stock_arrivals(project)
         except (asm_codec.AsmRegionError, ProjectError, OSError):
-            tables = []
-        levels = [
-            level
-            for level in range(min((len(rows) for rows in tables), default=0))
-            if bytes(rows[level] for rows in tables) != DEFAULT
+            return held
+        moved = [
+            index
+            for index in range(arrivals.ROWS)
+            if arrivals.row(table, index) != arrivals.row(stock, index)
         ]
-        if levels:
-            listed = ", ".join(hexnum(level, 3) for level in sorted(levels))
+        if not moved:
+            return held
+        kinds = (
+            "secondary entrance",
+            "main entrance of level",
+            "midway entrance of level",
+        )
+        listed = ", ".join(
+            f"{kinds[index // arrivals.KIND_ROWS]} "
+            f"{hexnum(index % arrivals.KIND_ROWS, 3)}"
+            for index in moved[:12]
+        )
+        more = f", and {len(moved) - 12} more" if len(moved) > 12 else ""
+        return (
+            *held,
+            Limit(
+                f"{len(moved)} entrance(s) are placed by the arrival table and "
+                f"not as the stock tables have them: {listed}{more}.",
+                "Revert the levels/properties/arrivals fragment from Source "
+                "Files and save first; the stock tables' entrances then stand.",
+            ),
+        )
+
+
+class _LevelDimensionsLifecycle(_PerLevelTableLifecycle):
+    """Custom level dimensions: the table's rule, and one refusal of its own
+    -- a sprite list saved in Lunar Magic's format is read by this feature
+    alone, since without it the stock loader ends the list at the first
+    ``$FF``."""
+
+    def disable_limits(self, project: Project) -> tuple[Limit, ...]:
+        held = super().disable_limits(project)
+        if held:
+            return held
+        from shiny_mushroom.mwl import Container, MwlError
+        from shiny_mushroom.sprites import NEW_LIST
+
+        deep = []
+        for name, path in sorted(project.edited_containers().items()):
+            try:
+                sprites = Container.read(path.read_bytes()).payload(3)
+            except (MwlError, OSError, ValueError):
+                continue
+            if sprites and sprites[0] & NEW_LIST:
+                deep.append(name)
+        if deep:
             held += (
                 Limit(
-                    f"{len(levels)} level(s) place Layer 3 themselves, which "
-                    f"this feature builds in: {listed}.",
-                    "Set each level's Layer 3 settings back to the defaults "
-                    "-- or revert the levels/properties/layer3-* fragments "
-                    "from Source Files -- and save first.",
+                    f"{len(deep)} level file(s) keep their sprites in Lunar Magic's "
+                    f"list format, which only this feature reads: {', '.join(deep)}.",
+                    "Turn off the Lunar Magic sprite list in each level's sprite "
+                    "header, moving any sprite below row 31 up, and save first.",
                 ),
             )
         return held
@@ -776,8 +953,9 @@ class _ManagedLevelMemoryLifecycle(FeatureLifecycle):
             held += (
                 Limit(
                     f"The saved levels need {packing.over:,} bytes more than "
-                    f"banks $06 and $07 and the level bank hold end to end.",
-                    "Take that much back out of the levels first.",
+                    f"banks $06 and $07, the level bank and the level "
+                    f"streams' banks past it hold end to end.",
+                    packing.limit or "Take that much back out of the levels first.",
                 ),
             )
         return held
@@ -820,23 +998,15 @@ class _ManagedGraphicsMemoryLifecycle(FeatureLifecycle):
     the project's graphics bank count rather than the feature's floor.
 
     Neither side is an asm region, so the default's fit check sees nothing.
-    The way on raises the cartridge to the size the last graphics bank
-    exists in (:func:`smw_tools.graphics_memory.rom_size_for`); the way off
+    The way on raises the cartridge to the size every growable run then
+    reaches, the graphics count included (the generic switch's
+    :meth:`~shiny_mushroom.project.Project.cartridge_needed`); the way off
     is held down by the files the project adds -- the streams are what the
-    feature packs -- and by an edited stock file the stock run's budget no
-    longer holds, priced as a stock save is
+    feature packs -- by a stock file the project holds at 4bpp, which only
+    the feature's upload copies, and by an edited stock file the stock run's
+    budget no longer holds, priced as a stock save is
     (:meth:`~shiny_mushroom.project.Project.region_usage`).
     """
-
-    def enable_limits(self, project: Project) -> tuple[Limit, ...]:
-        held = super().enable_limits(project)
-        if held:
-            return held
-        try:
-            _graphics_size_wanted(project)
-        except graphics_memory.GraphicsMemoryError as error:
-            held += (Limit(f"{error}.", "Lower the graphics bank count first."),)
-        return held
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
         held = super().disable_limits(project)
@@ -856,6 +1026,19 @@ class _ManagedGraphicsMemoryLifecycle(FeatureLifecycle):
                 ),
             )
         try:
+            wide = project.stock_graphics_formats()
+        except (ProjectError, OSError):
+            wide = {}
+        if wide:
+            listed = ", ".join(f"GFX{number:02X}" for number in sorted(wide))
+            held += (
+                Limit(
+                    f"The project holds {len(wide)} of the game's graphics "
+                    f"file(s) at 4bpp, which only this feature uploads: {listed}.",
+                    "Convert them to 3bpp under Project > Graphics Files first.",
+                ),
+            )
+        try:
             used, budget = project.region_usage(
                 packed.graphics_region(project.graphics_set)
             )
@@ -871,105 +1054,79 @@ class _ManagedGraphicsMemoryLifecycle(FeatureLifecycle):
             )
         return held
 
-    def on_enable(self, project: Project) -> Switched:
-        """The cartridge follows the bank count: the feature's own floor is
-        what one bank needs, and a project that asked for more needs the
-        size its last bank is in."""
-        wanted = _graphics_size_wanted(project)
-        if _fits(project.rom_size_id, wanted):
-            return Switched(project)
-        grown = project.set_rom_size(wanted)
+    def _grown_note(self, project: Project, wanted: str) -> str:
+        """The cartridge follows the bank count, which the note says: the
+        feature's own floor is what one bank needs, and a project that asked
+        for more needs the size its last bank is in."""
         banks = project.graphics_banks
-        return Switched(
-            grown,
-            (
-                f"The cartridge is now {ROM_SIZES[wanted].label}, for "
-                f"{self.feature.name.lower()} with {banks} graphics "
-                f"bank{'s' if banks != 1 else ''}.",
-            ),
+        return (
+            f"The cartridge is now {ROM_SIZES[wanted].label}, for "
+            f"{self.feature.name.lower()} with {banks} graphics "
+            f"bank{'s' if banks != 1 else ''}."
         )
 
 
-#: The features that need more than :class:`FeatureLifecycle` does, by id.
-#:
-#: A feature earns an entry here by needing one -- the same kind of sparse
-#: :data:`smw_tools.features.FEATURES` is. The default is not a fallback for
-#: a feature nobody has got round to: it is the right answer for one that
-#: only moves tables, which the declaration already describes in full.
-class _CustomSpritesLifecycle(FeatureLifecycle):
-    """Custom sprites: the sprite files are what the feature assembles, so
-    the switch stays down while the project carries any -- the per-level
-    graphics' rule, for the same reason: the files are no asm region the
-    default fit check could read, and a build without the feature would
-    assemble none of them into anything a level could still spawn.
+class _FolderFeatureLifecycle(FeatureLifecycle):
+    """A feature that assembles the files in folders of its own: the switch
+    stays down while the project carries any, because the files are no asm
+    region the default fit check could read, and on the way on the folders
+    are made, empty, so the place a file goes is there to find before
+    anybody has written one.
 
-    On the way on the sprite folders are made, empty, so the place a sprite
-    goes is there to find before anybody has written one."""
+    A subclass names the module that owns the folders -- its
+    ``make_folders`` and ``carried`` are the whole of what is asked of it --
+    and what the refusal says the carried files are."""
+
+    #: The module owning the folders: ``project_sprites`` or ``project_code``.
+    files = project_code
+
+    #: The refusal's own words, between the count and the list of names.
+    carrying = ""
 
     def on_enable(self, project: Project) -> Switched:
-        from shiny_mushroom import project_sprites
-
         done = super().on_enable(project)
-        project_sprites.make_folders(done.project)
+        self.files.make_folders(done.project)
         return done
 
     def disable_limits(self, project: Project) -> tuple[Limit, ...]:
         held = super().disable_limits(project)
         if held:
             return held
-        from shiny_mushroom import project_sprites
-
-        carried = project_sprites.carried(project)
+        carried = self.files.carried(project)
         if carried:
             listed = ", ".join(found.name for found in carried[:4])
             if len(carried) > 4:
                 listed += f" and {len(carried) - 4} more"
             held += (
                 Limit(
-                    f"{len(carried)} custom sprite file(s) are in the "
-                    f"project's sprite folders, which this feature builds "
-                    f"in: {listed}.",
+                    f"{len(carried)} {self.carrying}: {listed}.",
                     "Remove them under Project > Source Files... first.",
                 ),
             )
         return held
 
 
-class _UberasmSupportLifecycle(FeatureLifecycle):
-    """UberASM Support: the code files are what the feature assembles, so
-    the switch stays down while the project carries any -- the custom
-    sprites' rule, for the same reason: the files are no asm region the
-    default fit check could read, and a build without the feature would
-    assemble none of them into anything that still runs.
+class _CustomSpritesLifecycle(_FolderFeatureLifecycle):
+    """Custom sprites: the sprite files are what the feature assembles, and
+    a build without it would assemble none of them into anything a level
+    could still spawn -- the per-level graphics' rule, for the same reason."""
 
-    On the way on the code folders are made, empty, the sprites' rule."""
+    files = project_sprites
+    carrying = (
+        "custom sprite file(s) are in the project's sprite folders, which "
+        "this feature builds in"
+    )
 
-    def on_enable(self, project: Project) -> Switched:
-        from shiny_mushroom import project_code
 
-        done = super().on_enable(project)
-        project_code.make_folders(done.project)
-        return done
+class _UberasmSupportLifecycle(_FolderFeatureLifecycle):
+    """UberASM Support: the code files are what the feature assembles, and
+    a build without it would assemble none of them into anything that still
+    runs -- the custom sprites' rule."""
 
-    def disable_limits(self, project: Project) -> tuple[Limit, ...]:
-        held = super().disable_limits(project)
-        if held:
-            return held
-        from shiny_mushroom import project_code
-
-        carried = project_code.carried(project)
-        if carried:
-            listed = ", ".join(found.name for found in carried[:4])
-            if len(carried) > 4:
-                listed += f" and {len(carried) - 4} more"
-            held += (
-                Limit(
-                    f"{len(carried)} code file(s) are in the project's code "
-                    f"folders, which this feature assembles: {listed}.",
-                    "Remove them under Project > Source Files... first.",
-                ),
-            )
-        return held
+    files = project_code
+    carrying = (
+        "code file(s) are in the project's code folders, which this feature assembles"
+    )
 
 
 class _CustomMusicLifecycle(FeatureLifecycle):
@@ -984,14 +1141,27 @@ class _CustomMusicLifecycle(FeatureLifecycle):
         return done
 
 
+#: The features that need more than :class:`FeatureLifecycle` does, by id.
+#:
+#: A feature earns an entry here by needing one -- the same kind of sparse
+#: :data:`smw_tools.features.FEATURES` is. The default is not a fallback for
+#: a feature nobody has got round to: it is the right answer for one that
+#: only moves tables, which the declaration already describes in full.
 LIFECYCLES: dict[str, FeatureLifecycle] = {
     CUSTOM_MUSIC.id: _CustomMusicLifecycle(CUSTOM_MUSIC.id),
     CUSTOM_SPRITES.id: _CustomSpritesLifecycle(CUSTOM_SPRITES.id),
     CUSTOM_TILES.id: _CustomTilesLifecycle(CUSTOM_TILES.id),
     LEVEL_CUSTOM_PALETTES.id: _LevelPalettesLifecycle(LEVEL_CUSTOM_PALETTES.id),
     LEVEL_GRAPHICS.id: _LevelGraphicsLifecycle(LEVEL_GRAPHICS.id),
-    LUNAR_MAGIC_LEVELS.id: _LunarMagicLevelsLifecycle(LUNAR_MAGIC_LEVELS.id),
-    LAYER3_SETTINGS.id: _Layer3SettingsLifecycle(LAYER3_SETTINGS.id),
+    LUNAR_MAGIC_LEVELS.id: _LunarMagicLevelsLifecycle(
+        LUNAR_MAGIC_LEVELS.id, (level_tables.LUNAR_MAGIC,)
+    ),
+    EXTENDED_LEVEL_HEADER.id: _PerLevelTableLifecycle(
+        EXTENDED_LEVEL_HEADER.id, (level_tables.LAYER3, level_tables.EXTENDED_HEADER)
+    ),
+    LEVEL_DIMENSIONS.id: _LevelDimensionsLifecycle(
+        LEVEL_DIMENSIONS.id, (level_tables.LEVEL_DIMENSIONS,)
+    ),
     MANAGED_LEVEL_MEMORY.id: _ManagedLevelMemoryLifecycle(MANAGED_LEVEL_MEMORY.id),
     MANAGED_GRAPHICS_MEMORY.id: _ManagedGraphicsMemoryLifecycle(
         MANAGED_GRAPHICS_MEMORY.id
@@ -1108,11 +1278,19 @@ def _fits(rom_size_id: str, wanted: str) -> bool:
     return ROM_SIZES[rom_size_id].size >= ROM_SIZES[wanted].size
 
 
-def _graphics_size_wanted(project: Project) -> str:
-    """The cartridge size ``project``'s graphics bank count needs on the base
-    its next build makes, or :class:`~smw_tools.graphics_memory.GraphicsMemoryError`
-    for a count no size of the base reaches."""
-    return graphics_memory.rom_size_for(project.next_base, project.graphics_banks)
+def _size_wanted(project: Project, feature_id: str) -> str:
+    """The cartridge ``project`` needs with ``feature_id`` switched on: the
+    feature's own floor, or what every growable run then reaches
+    (:meth:`~shiny_mushroom.project.Project.cartridge_needed`), whichever is
+    larger -- :class:`ProjectError` where a run would pass its ceiling."""
+    features = project.feature_state
+    if feature_id not in features:
+        features = (*features, feature_id)
+    wanted = project.cartridge_needed(features=features)
+    floor = feature(feature_id).min_rom_size
+    if floor is not None and not _fits(wanted, floor):
+        return floor
+    return wanted
 
 
 def _build_symbols(project: Project) -> SymbolTable | None:
@@ -1123,10 +1301,10 @@ def _build_symbols(project: Project) -> SymbolTable | None:
     been built has no such record, and a switch priced against one asks for it
     here rather than reaching for a literal.
 
-    Through :func:`shiny_mushroom.build.built_symbols`, so the file is parsed
+    Through :func:`shiny_mushroom.build_output.built_symbols`, so the file is parsed
     once for the whole dialog rather than once a row that prices something.
     """
-    return project_build.built_symbols(project)
+    return built_symbols(project)
 
 
 def _pooled_room(
@@ -1157,7 +1335,8 @@ def _pooled_room(
 def _level_bank_spare(project: Project) -> int | None:
     """How many bytes the level bank leaves behind what ``project``'s next
     build already puts there: the head's occupants it already has, and the
-    level streams the managed level banks pack in behind them.
+    level streams the managed level banks pack in behind them where those
+    cannot move on into the level streams' banks.
 
     ``None`` where it cannot be priced at all -- the packer reads every level
     container the project holds, and a tree that will not be read is not one
@@ -1220,7 +1399,13 @@ def _reserved_run_spare(project: Project, found: Feature) -> int | None:
 def _defines_for(base: RomBase, ids: tuple[str, ...]) -> None:
     """Raise where the switched features of ``ids`` cannot share one command
     line -- the check :func:`shiny_mushroom.build.defines_wanted` makes at
-    build time, made early enough to grey a row out."""
+    build time, made early enough to grey a row out.
+
+    ``ids`` is the project's own switches with the one being thrown, which is
+    the set that build hands asar: a feature a patch provides is written into
+    the cartridge afterwards and throws no define, so its declaration cannot
+    clash on a command line it is never on.
+    """
     build_defines([held for held in ids if held not in base.features], base)
 
 

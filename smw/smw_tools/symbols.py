@@ -9,11 +9,14 @@ conditional shifted bytes around.
 
 from __future__ import annotations
 
+import os
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .rom_image import RATS_TAG_SIZE, format_bank_addr  # noqa: F401
 
 WLA_LINE = re.compile(r"^([0-9A-Fa-f]{2}):([0-9A-Fa-f]{4})\s+(\S+)")
 
@@ -145,9 +148,7 @@ def stale_sources(
 
     src = root if root is not None else _default_root()
     if relatives is None:
-        relatives = (
-            str(p.relative_to(src)).replace("\\", "/") for p in src.rglob("*.asm")
-        )
+        return sorted(_written_after(src, cut))
 
     out: list[str] = []
     for rel in relatives:
@@ -161,11 +162,33 @@ def stale_sources(
     return sorted(out)
 
 
-def format_bank_addr(addr: int) -> str:
-    """``$05:D000``. :func:`smw_tools.address_index.format_addr` writes the
-    other spelling, ``$05D000``, and the two are named apart so an import from
-    the wrong module cannot quietly change what a tool prints."""
-    return f"${addr >> 16:02X}:{addr & 0xFFFF:04X}"
+def _written_after(src: Path, cut: float) -> Iterator[str]:
+    """Every ``.asm`` under ``src`` with a modification time after ``cut``,
+    as paths relative to ``src`` with forward slashes.
+
+    One listing per directory and one stat per file, off the listing's own
+    entries: the checkout is usually across the WSL boundary, where every
+    call is a round trip, and :meth:`~pathlib.Path.rglob` lists each
+    directory twice before a file has been asked anything.
+    """
+    prefix = os.path.join(str(src), "")
+    pending = [str(src)]
+    while pending:
+        try:
+            entries = os.scandir(pending.pop())
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif os.path.normcase(entry.name).endswith(".asm"):
+                    try:
+                        recent = entry.stat().st_mtime > cut
+                    except OSError:
+                        continue
+                    if recent:
+                        yield entry.path[len(prefix) :].replace("\\", "/")
 
 
 def containing[T](ordered: Sequence[T], addr: int, key: Callable[[T], int]) -> T | None:
@@ -216,21 +239,21 @@ VACATED_PREFIX = "SMW_Vacated"
 #: reservation may be several features' room: the three growable features
 #: share the run ``Config/ReservedBank.asm`` brackets, and the custom level
 #: palettes and the managed level banks the bank ``Config/LevelBank.asm``
-#: does. The managed graphics take several banks, one tag each
-#: (``Config/GraphicsBank.asm``), read as one run by the labels at the first
-#: bank's head and the last bank's end.
+#: does; the custom sprites take the sprite bank (``Config/SpriteBank.asm``).
+#: The five growable runs -- the managed graphics, the music, the custom
+#: tiles, the level animations and the level streams -- take several banks
+#: each, one tag a bank, read as one run by the labels at the first bank's
+#: head and the last bank's end.
 RESERVATIONS: tuple[tuple[str, str], ...] = (
     ("SMW_ReservedBankStart", "SMW_ReservedBankEnd"),
     ("SMW_LevelBankStart", "SMW_LevelBankEnd"),
+    ("SMW_SpriteBankStart", "SMW_SpriteBankEnd"),
     ("SMW_GraphicsBankStart", "SMW_GraphicsBankEnd"),
+    ("SMW_MusicBankStart", "SMW_MusicBankEnd"),
+    ("SMW_CustomTilesBankStart", "SMW_CustomTilesBankEnd"),
+    ("SMW_LevelAnimationsBankStart", "SMW_LevelAnimationsBankEnd"),
+    ("SMW_LevelStreamsBankStart", "SMW_LevelStreamsBankEnd"),
 )
-
-
-#: How long a RATS tag is: ``"STAR"`` and two words, ahead of the label that
-#: names what it protects (``%RATSTagStart``). Part of the reserved run rather
-#: than something in front of it -- the tag is bytes in the image, and a report
-#: that left it out would offer eight bytes nothing can have.
-RATS_TAG_SIZE = 8
 
 
 def reservations(table: SymbolTable) -> tuple[tuple[str, int, int], ...]:

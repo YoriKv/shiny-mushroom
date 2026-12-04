@@ -29,8 +29,9 @@ includeonce
 ;#
 ;# What the copy reads is a pointer table and the blobs it names, in the
 ;# level bank (Config/LevelBank.asm) -- the expansion bank this feature
-;# shares with the level graphics, whose fixed-size rows go in front of
-;# the table when that feature is on, and with the managed level banks,
+;# shares with the per-level tables of the other features, whose
+;# fixed-size blocks go in front of the table when those are on, and with
+;# the managed level banks,
 ;# which pack the level streams that outgrew banks $06 and $07 after
 ;# these blobs. One long pointer
 ;# per level, $200 rows; a zero row is a level on the game's shared colours,
@@ -61,8 +62,8 @@ endif
 
 ;#############################################################################################################
 ;# Where they go: the pointer table at the level bank's head -- or directly
-;# behind the fixed-size blocks the level graphics and the per-level code
-;# put there when those are on -- then the stubs, then the blobs, growing
+;# behind the fixed-size blocks the per-level code, the Lunar Magic tables,
+;# the extended header and the dimensions put there when those are on -- then the stubs, then the blobs, growing
 ;# towards whatever the bank's last occupant has left. The packed head's
 ;# last occupant in the level bank's sequence (Config/LevelBank.asm): the
 ;# project's code and the packed streams open behind the blobs.
@@ -72,7 +73,7 @@ endif
 ; %SMW_PlaceLevelBank behind the per-level code's block.
 macro SMW_PlaceLevelCustomPalettes()
 if !Define_SMW_LevelCustomPalettes == !TRUE
-	assert pc() == !Loc_SMW_LevelBank_Palettes, "The custom level palettes must follow the level graphics, or lead the level bank: their pointer table has to sit at one address per cartridge."
+	assert pc() == !Loc_SMW_LevelBank_Palettes, "The custom level palettes must follow the level dimensions' block or the blocks ahead of it, or lead the level bank: their pointer table has to sit at one address per cartridge."
 
 ; The pointer table: one long pointer per level, $200 rows, at the run's
 ; head or a fixed distance behind it, so its address is the same on every

@@ -4,10 +4,11 @@ canvas.
 The overworld mode's sibling, under the same shape: the window routes
 gestures here whole while :attr:`EditorMode.MAP16` is up, and this owns what
 each one means. What is on the canvas is one :class:`~shiny_mushroom.ui
-.map16_sheets.Sheet` -- the Map16 tables seen through one tileset, or one of
-the world map's two event stamp sheets -- and the sheet answers where the
-words live and whose history an edit lands on; everything a gesture means
-is written once, here, over an 8x8 grid grouped into blocks.
+.map16_sheets.Sheet` -- the Map16 tables seen through one tileset, the
+project's custom tiles, or one of the world map's two event stamp sheets --
+and the sheet answers where the words live and whose history an edit lands
+on; everything a gesture means is written once, here, over an 8x8 grid
+grouped into blocks.
 
 **One sheet, two grains.** The Editing box picks whether a gesture
 addresses whole **tiles** -- a block of the sheet's side, a Map16 tile's
@@ -38,16 +39,31 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QImage
 
+from shiny_mushroom import custom_tiles
 from shiny_mushroom.hexnum import hexspot
-from shiny_mushroom.level import TILE, Blocks, Raster
+from shiny_mushroom.level import Blocks
+from shiny_mushroom.level_geometry import TILE
 from shiny_mushroom.level_snapshot import LevelSnapshot
 from shiny_mushroom.map16 import TILESET_COUNT, Map16Tables
+from shiny_mushroom.map16_words import (
+    ActingWord,
+    Payload,
+    flipped_words,
+    mirrored,
+    mirrored_words,
+)
+from shiny_mushroom.raster import Raster
 from shiny_mushroom.tile_clipboard import GridStamp, TileClipboard, relative
-from shiny_mushroom.ui.canvas import Canvas, Overlay
+from shiny_mushroom.tilemap_word import Layer2Word
+from shiny_mushroom.ui.canvas import Canvas, Mark
 from shiny_mushroom.ui.canvas_view import CanvasView
-from shiny_mushroom.ui.custom_tiles_sheet import NO_CUSTOM_TILES, CustomTilesSheet
+from shiny_mushroom.ui.custom_tiles_sheet import (
+    NO_FEATURE,
+    CustomTilesSheet,
+    StockBackgroundsSheet,
+)
 from shiny_mushroom.ui.gestures import grab_stamp, snapped_box
 from shiny_mushroom.ui.map16_bar import (
     SHEET_2X2,
@@ -57,24 +73,15 @@ from shiny_mushroom.ui.map16_bar import (
 )
 from shiny_mushroom.ui.map16_panel import Map16Panel
 from shiny_mushroom.ui.map16_picture import PickerCache
-from shiny_mushroom.ui.map16_render import ANIMATED_CHARS
+from shiny_mushroom.ui.map16_render import ANIMATED_CHARS, tilemap_chars
 from shiny_mushroom.ui.map16_sheets import Cell, Sheet, StampSheet, TablesSheet
-from shiny_mushroom.ui.map16_words import (
-    Payload,
-    flipped_words,
-    mirrored,
-    mirrored_words,
-)
-from shiny_mushroom.ui.overlays import (
-    DASH_LENGTH,
+from shiny_mushroom.ui.marks import (
     PLACING_COLOR,
-    PLACING_OPACITY,
-    SELECTION_DASH,
-    SELECTION_LINE,
+    ants,
+    ghost,
 )
 from shiny_mushroom.ui.properties import PropertiesDock
-from shiny_mushroom.ui.render import raster_to_image
-from shiny_mushroom.ui.tile_palette import Layer2Word
+from shiny_mushroom.ui.render import compose_stamp, raster_to_image
 
 if TYPE_CHECKING:
     from shiny_mushroom.ui.overworld_mode import OverworldMode
@@ -106,9 +113,16 @@ GRAINS: tuple[Grain, ...] = (Grain.TILES, Grain.CELLS)
 class Map16Clipboard(TileClipboard):
     """A copy off a sheet: cells with their words, and which grain the copy
     was taken at -- a tiles copy pastes at the tiles grain, snapped to
-    whole blocks, so a paste of tiles keeps them tiles."""
+    whole blocks, so a paste of tiles keeps them tiles.
+
+    A copy of tiles carries what each acts like as well, one entry per
+    cell in the same relative geometry (:attr:`acts`): a stock tile's own
+    number, a custom tile's word. A paste onto the custom sheet writes it
+    to every block whose cells all landed carrying the same -- so a stock
+    tile pasted onto a custom page is that tile, interaction included."""
 
     blocks: bool = False
+    acts: tuple[tuple[int, int, int], ...] = ()
 
 
 class Map16Mode(QObject):
@@ -138,6 +152,9 @@ class Map16Mode(QObject):
         #: The project's custom tiles, shown where the cartridge carries the
         #: feature and the project's container was read.
         self._custom = CustomTilesSheet()
+        #: The stock background table, pages $80-$81, on the tables' own
+        #: history: the Page box's row for it puts it on the canvas.
+        self._backgrounds = StockBackgroundsSheet(self._tables)
         self._stamp_sheets = {
             SHEET_2X2: StampSheet(world, small=True),
             SHEET_6X6: StampSheet(world, small=False),
@@ -190,7 +207,7 @@ class Map16Mode(QObject):
         return self._sheet_index
 
     @property
-    def on_stamps(self) -> bool:
+    def on_stamp_sheet(self) -> bool:
         """Whether the canvas shows one of the world map's stamp sheets."""
         return isinstance(self._sheet, StampSheet)
 
@@ -198,6 +215,18 @@ class Map16Mode(QObject):
     def on_custom(self) -> bool:
         """Whether the canvas shows the custom tiles' sheet."""
         return self._sheet is self._custom
+
+    @property
+    def on_stock_backgrounds(self) -> bool:
+        """Whether the canvas shows the stock background table -- the Page
+        box's ``$80``-``$81`` row, saved with the Map16 tables."""
+        return self._sheet is self._backgrounds
+
+    @property
+    def on_pages(self) -> bool:
+        """Whether the Page box is the canvas's: over the custom tiles, or
+        the stock background table it lists among them."""
+        return self.on_custom or self.on_stock_backgrounds
 
     @property
     def custom_ready(self) -> bool:
@@ -241,6 +270,16 @@ class Map16Mode(QObject):
         return self.ready and self._sheet.can_redo
 
     @property
+    def undo_label(self) -> str:
+        """What the next undo takes back, or ``""`` with nothing to take."""
+        return self._sheet.undo_label if self.can_undo else ""
+
+    @property
+    def redo_label(self) -> str:
+        """What the next redo puts back, or ``""`` with nothing to put."""
+        return self._sheet.redo_label if self.can_redo else ""
+
+    @property
     def tables(self) -> Map16Tables | None:
         return self._tables.tables
 
@@ -251,10 +290,6 @@ class Map16Mode(QObject):
     @property
     def tileset(self) -> int:
         return self._tables.tileset
-
-    @property
-    def castle(self) -> str:
-        return self._tables.castle
 
     def raw_of(self, tile: int) -> bytes:
         return self._tables.raw_of(tile)
@@ -281,7 +316,9 @@ class Map16Mode(QObject):
         if container is None:
             self._custom.forget()
         else:
-            self._custom.show(container, snapshot_for, self._tables.tileset)
+            self._custom.show(
+                container, snapshot_for, self._tables.tileset, self._tables.stock_raw
+            )
         self._sheet = self._tables
         self._sheet_index = self._tables.tileset
         self.selection = frozenset()
@@ -306,7 +343,7 @@ class Map16Mode(QObject):
     def drop_world(self) -> None:
         """The world map went: a stamp sheet on the canvas has nothing left
         to draw, so the tables come back."""
-        if self.on_stamps:
+        if self.on_stamp_sheet:
             self.set_sheet(self._tables.tileset)
 
     def _forget_gestures(self) -> None:
@@ -348,7 +385,7 @@ class Map16Mode(QObject):
     def activate(self) -> None:
         """Put the sheet on the canvas -- entering the mode, or coming back
         to it with the document as it was left."""
-        if self.on_stamps and self._world is not None:
+        if self.on_stamp_sheet and self._world is not None:
             self._world.lend_canvas()
         if not self._capture_changed():
             return
@@ -379,7 +416,7 @@ class Map16Mode(QObject):
         elif index == SHEET_CUSTOM:
             wanted = self._custom
             if not self._custom.shown:
-                self._status(NO_CUSTOM_TILES)
+                self._status(NO_FEATURE)
                 self._changed()
                 return False
             # Drawn with the tileset the tables were last shown in.
@@ -494,7 +531,7 @@ class Map16Mode(QObject):
 
     def _repaint(self) -> None:
         """Bring the picture up to date with what should be drawn -- the
-        sheet patches the cells that moved.
+        sheet repaints the cells that moved.
 
         The VRAM picker and the armed tool's ghost are left alone: they
         draw from the capture and never from the words moving here.
@@ -503,7 +540,7 @@ class Map16Mode(QObject):
         """
         if not self.ready:
             return
-        self._canvas.set_image(self._sheet.patch(self._showing()))
+        self._canvas.set_image(self._sheet.repaint(self._showing()))
 
     def _repaint_picker(self, attributes: int) -> None:
         """Draw the picker under ``attributes`` -- the palette row and the
@@ -511,43 +548,36 @@ class Map16Mode(QObject):
         if not self.ready:
             return
         # The animated tiles are the level's: the world map has no animator
-        # over its sheets' VRAM.
+        # over its sheets' VRAM. So is the split between tiles and tilemaps,
+        # which a compact level moves.
+        viewed = self._sheet.viewed()
         self._dock.set_picker(
-            self._picker_cache.image(self._sheet.viewed(), attributes),
-            frozenset() if self.on_stamps else ANIMATED_CHARS,
+            self._picker_cache.image(viewed, attributes),
+            frozenset()
+            if self.on_stamp_sheet
+            else ANIMATED_CHARS | tilemap_chars(getattr(viewed, "compact", False)),
         )
 
     # -- marks -----------------------------------------------------------------
 
     def _refresh_marks(self) -> None:
-        self._canvas.set_overlays(self._overlays())
+        self._canvas.set_marks(self._marks())
 
-    def _overlays(self) -> list[Overlay]:
-        marks: list[Overlay] = list(self._sheet.overlays())
+    def _marks(self) -> list[Mark]:
+        marks: list[Mark] = list(self._sheet.marks())
         held = self._selection_rect()
         if held is not None:
             # The selection's ants, as on every canvas: one rectangle,
             # since a selection here is always one.
-            marks.append(Overlay(held, SELECTION_LINE))
-            marks.append(Overlay(held, SELECTION_DASH, dash=DASH_LENGTH))
+            marks += ants(held)
         if self._stamp_grab is not None:
             box = snapped_box(*self._stamp_grab, self._unit() * TILE)
-            marks.append(Overlay(box, SELECTION_LINE))
-            marks.append(Overlay(box, PLACING_COLOR, dash=DASH_LENGTH))
+            marks += ants(box, PLACING_COLOR)
         # The marquee draws no box of its own: it snaps to the grain and
         # selects as it sweeps, so the ants above are already its outline --
         # a blue rectangle over them would be one statement drawn twice.
         if self._placing is not None and self._placing_at is not None:
-            box = self._ghost_rect()
-            marks.append(
-                Overlay(
-                    box,
-                    SELECTION_LINE,
-                    image=self._placing_image,
-                    opacity=PLACING_OPACITY,
-                )
-            )
-            marks.append(Overlay(box, PLACING_COLOR, dash=DASH_LENGTH))
+            marks += ghost(self._ghost_rect(), self._placing_image)
         return marks
 
     def _ghost_rect(self) -> QRect:
@@ -595,25 +625,20 @@ class Map16Mode(QObject):
 
     def _payload_image(self, payload: Payload) -> QImage:
         blocks = Blocks(self._sheet.viewed())
-        if isinstance(payload, Layer2Word):
-            rows = blocks.tile_rows(payload.word)
-            return raster_to_image(Raster(TILE, TILE, b"".join(rows)))
-        image = QImage(
-            payload.width * TILE,
-            payload.height * TILE,
-            QImage.Format.Format_ARGB32_Premultiplied,
-        )
-        image.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(image)
-        for dx, dy, leaf in payload.entries:
-            assert isinstance(leaf, Layer2Word)
-            rows = blocks.tile_rows(leaf.word)
-            painter.drawImage(
-                QRect(dx * TILE, dy * TILE, TILE, TILE),
-                raster_to_image(Raster(TILE, TILE, b"".join(rows))),
+
+        def tile(word: Layer2Word) -> QImage:
+            return raster_to_image(
+                Raster(TILE, TILE, b"".join(blocks.tile_rows(word.word)))
             )
-        painter.end()
-        return image
+
+        if isinstance(payload, Layer2Word):
+            return tile(payload)
+        return compose_stamp(
+            payload.width,
+            payload.height,
+            TILE,
+            ((dx, dy, tile(leaf)) for dx, dy, leaf in payload.entries),
+        )
 
     @property
     def armed(self) -> bool:
@@ -706,36 +731,45 @@ class Map16Mode(QObject):
             return
         edited = field.applied(record, value)
         if edited is not record:
-            self._commit(self._sheet.document_of(edited))
+            self._commit(
+                self._sheet.document_of(edited),
+                label=f"Edit {self._sheet.noun.title()}",
+            )
         self._describe_selection()
 
     # -- committing ------------------------------------------------------------
 
-    def _commit(self, document: object) -> bool:
-        """Make ``document`` the present, repainting what moved."""
-        if not self._sheet.commit(document):
+    def _commit(self, document: object, *, label: str) -> bool:
+        """Make ``document`` the present, as a step called ``label``,
+        repainting what moved."""
+        if not self._sheet.commit(document, label=label):
             return False
         self._repaint()
         self._changed()
         return True
 
     def undo(self) -> None:
-        self._walk(back=True)
+        self.walk(back=True)
 
     def redo(self) -> None:
-        self._walk(back=False)
+        self.walk(back=False)
 
-    def _walk(self, back: bool) -> None:
+    def walk(self, back: bool) -> str | None:
+        """One step along the sheet's stack: the name of the step taken, or
+        ``None`` where there was none to take."""
         if not self.ready:
-            return
+            return None
         self.stop_placing()
-        took = self._sheet.undo() if back else self._sheet.redo()
+        sheet = self._sheet
+        label = sheet.undo_label if back else sheet.redo_label
+        took = sheet.undo() if back else sheet.redo()
         if not took:
-            return
+            return None
         self._repaint()
         self._refresh_marks()
         self._describe_selection()
         self._changed()
+        return label
 
     def saved(self) -> None:
         """A save wrote the Map16 tables: the dirty measure moves, the stack
@@ -756,13 +790,80 @@ class Map16Mode(QObject):
         agree with, saved or not."""
         return self._custom.document if self._custom.shown else None
 
+    @property
+    def custom_page(self) -> int:
+        """The page the Page box shows: the custom tiles' sheet's -- a
+        custom page under the stock two, or a background page under the
+        stock background table -- or ``$80`` with that table on the canvas."""
+        if self.on_stock_backgrounds:
+            return custom_tiles.STOCK_BACKGROUND_PAGES.start
+        return self._custom.page
+
+    def custom_pages(
+        self, used: tuple[int, ...] = (), background: tuple[int, ...] = ()
+    ) -> tuple[tuple[int, str], ...]:
+        """The Page box's rows over the held container: the foreground
+        pages (:func:`shiny_mushroom.custom_tiles.page_list`), then under a
+        heading -- a row of page ``-1``, which nothing picks -- the
+        background pages (:func:`~shiny_mushroom.custom_tiles
+        .background_page_list`). ``used`` and ``background`` are the pages
+        the level on the canvas names on each; empty where the sheet cannot
+        be shown."""
+        if not self._custom.shown:
+            return ()
+        container = self._custom.document
+        shown = self._custom.page
+        return (
+            *custom_tiles.page_list(container, used, shown),
+            (-1, "Background pages"),
+            *custom_tiles.background_page_list(container, background, shown),
+        )
+
+    def set_custom_page(self, page: int) -> bool:
+        """Show ``page``, saying whether it moved: a custom or background
+        page on the custom tiles' sheet, or with ``$80`` or ``$81`` the
+        stock background table's own sheet. The selection goes down -- its
+        keys are places on the sheet, which now stand for other tiles -- and
+        what is in hand stays, so a stamp picked up on one page lands on
+        another."""
+        if page in custom_tiles.STOCK_BACKGROUND_PAGES:
+            if self.on_stock_backgrounds or not self._custom.shown:
+                return False
+            return self._show_pages_sheet(self._backgrounds)
+        moved = self._custom.set_page(page)
+        if self.on_stock_backgrounds and page == self._custom.page:
+            return self._show_pages_sheet(self._custom)
+        if not moved:
+            return False
+        if self.on_custom:
+            self.selection = frozenset()
+            self._marquee = None
+            self.activate()
+        self._changed()
+        return True
+
+    def _show_pages_sheet(self, wanted: Sheet) -> bool:
+        """Put ``wanted`` -- the custom tiles' sheet or the stock background
+        table's -- on the canvas under the Sheet box's custom row."""
+        self._custom.set_tileset(self._tables.tileset)
+        self._sheet = wanted
+        self._sheet_index = SHEET_CUSTOM
+        self.selection = frozenset()
+        self._marquee = None
+        self._picker_cache.clear()
+        self.activate()
+        self._changed()
+        return True
+
     def show_custom(self, container: bytes) -> None:
         """Put ``container`` under the custom tiles' sheet afresh -- a
         revert's re-read -- with its history and the hand dropped."""
         if self._snapshot_for is None:
             return
         self.stop_placing()
-        self._custom.show(container, self._snapshot_for, self._tables.tileset)
+        self._custom.show(
+            container, self._snapshot_for, self._tables.tileset, self._tables.stock_raw
+        )
         if self.on_custom:
             self.selection = frozenset()
             self.activate()
@@ -836,7 +937,7 @@ class Map16Mode(QObject):
             stroke, self._stroke = self._stroke, None
             # The feedback painted the picture already; the commit is what
             # makes it the document's answer, one step for the whole stroke.
-            self._commit(stroke)
+            self._commit(stroke, label=f"Paint {self._sheet.noun.title()}s")
             return
         if self._marquee is None:
             return
@@ -902,13 +1003,25 @@ class Map16Mode(QObject):
         top = min(cy for _, cy in cells)
         side = self._unit()
         return GridStamp(
-            tuple(
-                (cx - left, cy - top, Layer2Word(self.word_of((cx, cy))))
-                for cx, cy in cells
-            ),
+            tuple((cx - left, cy - top, self._leaf_of((cx, cy))) for cx, cy in cells),
             side,
             side,
         )
+
+    def _acts_of(self, cell: Cell) -> int | None:
+        """What the block ``cell`` belongs to acts like, at the tiles grain
+        -- what a whole tile picked up or copied carries with it. A cell
+        on its own carries nothing: a quadrant has no interaction."""
+        if self.grain is not Grain.TILES:
+            return None
+        return self._sheet.acts_like_at(self.document, self._sheet.block_at(cell))
+
+    def _leaf_of(self, cell: Cell) -> Layer2Word:
+        """``cell``'s word as a stamp's leaf: carrying its tile's acts-like
+        where the gesture takes whole tiles."""
+        word = self.word_of(cell)
+        acts = self._acts_of(cell)
+        return Layer2Word(word) if acts is None else ActingWord(word, acts)
 
     def right_drag_begun(self, point: QPoint) -> None:
         if not self.ready:
@@ -936,7 +1049,7 @@ class Map16Mode(QObject):
         def payload_at(x: int, y: int) -> object | None:
             if not self._sheet.holds((x, y)):
                 return None
-            return Layer2Word(self.word_of((x, y)))
+            return self._leaf_of((x, y))
 
         grab_stamp(snapped, TILE, payload_at, self.pick_up, self._grabbed)
 
@@ -960,7 +1073,9 @@ class Map16Mode(QObject):
     def _place(self, point: QPoint) -> None:
         placed = self._applied(self.document, point)
         if placed is not None:
-            self._commit(placed)
+            self._commit(placed, label=f"Place {self._sheet.noun.title()}")
+        elif self._landing(point) is not None and self._sheet.read_only_note:
+            self._status(self._sheet.read_only_note)
 
     def _paint(self, point: QPoint) -> None:
         assert self._stroke is not None
@@ -977,17 +1092,21 @@ class Map16Mode(QObject):
         if at is None:
             return None
         words: dict[Cell, int] = {}
+        acts: dict[Cell, int] = {}
         if isinstance(placing, Layer2Word):
-            words[at] = placing.word
+            if self._sheet.editable(at):
+                words[at] = placing.word
         else:
             for dx, dy, leaf in placing.entries:
                 cell = (at[0] + dx, at[1] + dy)
                 assert isinstance(leaf, Layer2Word)
-                if self._sheet.holds(cell):
+                if self._sheet.editable(cell):
                     words[cell] = leaf.word
+                    if isinstance(leaf, ActingWord):
+                        acts[cell] = leaf.acts
         if not words:
             return None
-        return self._sheet.with_words(to, words)
+        return self._sheet.with_acts(self._sheet.with_words(to, words), acts)
 
     # -- the marquee -----------------------------------------------------------
 
@@ -1037,7 +1156,10 @@ class Map16Mode(QObject):
             if mirror
             else flipped_words(words, x=x, y=y)
         )
-        self._commit(self._sheet.with_words(self.document, changed))
+        self._commit(
+            self._sheet.with_words(self.document, changed),
+            label=f"Flip {self._sheet.noun.title()}s",
+        )
         self._describe_selection()
 
     # -- the clipboard ---------------------------------------------------------
@@ -1057,8 +1179,13 @@ class Map16Mode(QObject):
         entries, origin = relative(
             (cx, cy, self.word_of((cx, cy))) for cx, cy in sorted(cells)
         )
+        acts = tuple(
+            (cx - origin[0], cy - origin[1], carried)
+            for cx, cy in sorted(cells)
+            if (carried := self._acts_of((cx, cy))) is not None
+        )
         self.clipboard = Map16Clipboard(
-            entries, origin, blocks=self.grain is Grain.TILES
+            entries, origin, blocks=self.grain is Grain.TILES, acts=acts
         )
         count = len(self.selection)
         noun = self._sheet.noun if self.grain is Grain.TILES else "cell"
@@ -1072,15 +1199,19 @@ class Map16Mode(QObject):
 
     def delete_selection(self) -> None:
         """Blank what is held: the unused definition for Map16 tiles, word
-        zero for everything else."""
+        zero for everything else -- and a whole custom tile back to acting
+        like the default, as a fresh one does."""
         if not self.ready or not self.selection:
             return
-        blank = self._sheet.blank(self.grain is Grain.TILES)
-        self._commit(
-            self._sheet.with_words(
-                self.document, dict.fromkeys(self._selection_cells(), blank)
+        whole = self.grain is Grain.TILES
+        cells = self._selection_cells()
+        blank = self._sheet.blank(whole)
+        document = self._sheet.with_words(self.document, dict.fromkeys(cells, blank))
+        if whole and self._sheet.blank_acts is not None:
+            document = self._sheet.with_acts(
+                document, dict.fromkeys(cells, self._sheet.blank_acts)
             )
-        )
+        self._commit(document, label=f"Delete {self._sheet.noun.title()}s")
         self._describe_selection()
 
     def paste(self) -> None:
@@ -1093,10 +1224,16 @@ class Map16Mode(QObject):
         held = self.clipboard
         assert held is not None
         grain = Grain.TILES if held.blocks else Grain.CELLS
+        # The corner before the grain moves: the selection's keys count in
+        # the grid they were made in, and read under the other they name
+        # somewhere else. A copy at the other grain then puts the selection
+        # down, as the Editing box does -- what lands is selected instead.
+        corner = self._selection_rect()
         if grain is not self.grain:
             self.grain = grain
+            self.selection = frozenset()
+            self._refresh_marks()
         unit = self._unit()
-        corner = self._selection_rect()
         if corner is not None:
             anchor = (corner.left() // TILE, corner.top() // TILE)
         elif self._cursor is not None:
@@ -1116,12 +1253,31 @@ class Map16Mode(QObject):
         words = {
             (anchor[0] + dx, anchor[1] + dy): word
             for dx, dy, word in held.entries
-            if self._sheet.holds((anchor[0] + dx, anchor[1] + dy))
+            if self._sheet.editable((anchor[0] + dx, anchor[1] + dy))
         }
         if not words:
-            self._status("Nothing pasted -- the copy fell off the sheet")
+            shown = any(
+                self._sheet.holds((anchor[0] + dx, anchor[1] + dy))
+                for dx, dy, _ in held.entries
+            )
+            if shown and self._sheet.read_only_note:
+                self._status(self._sheet.read_only_note)
+            else:
+                self._status("Nothing pasted -- the copy fell off the sheet")
+            # Refused, but the grain may have moved: the panel and the bar
+            # follow what is now held, which may be nothing.
+            self._describe_selection()
+            self._changed()
             return
-        self._commit(self._sheet.with_words(self.document, words))
+        acts = {
+            (anchor[0] + dx, anchor[1] + dy): carried
+            for dx, dy, carried in held.acts
+            if (anchor[0] + dx, anchor[1] + dy) in words
+        }
+        self._commit(
+            self._sheet.with_acts(self._sheet.with_words(self.document, words), acts),
+            label=f"Paste {self._sheet.noun.title()}s",
+        )
         # The landed rectangle, in the grain's own keys.
         if grain is Grain.TILES:
             keys = frozenset(self._sheet.block_at(cell) for cell in words)

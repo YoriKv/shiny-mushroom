@@ -20,15 +20,25 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING
 
-from shiny_mushroom import custom_tiles, level_graphics, palettes
-from shiny_mushroom.addresses import LAYER2_IS_BACKGROUND
+from shiny_mushroom import custom_tiles, level_graphics, level_tables, palettes
+from shiny_mushroom.addresses import layer2_bank_is_background, layer2_bank_is_paged
+from shiny_mushroom.cart_image import (
+    extra_byte_counts,
+    layer1_start,
+    layer2_background_start,
+    layer2_is_paged,
+    level_graphics_rows,
+    object_stream,
+    secondary_entrance_tables,
+    sprite_lists,
+    sprite_start,
+    sprite_stream,
+)
 from shiny_mushroom.header import HEADER_SIZE
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.layer2_table import Layer2Entry, Layer2TableError
-from shiny_mushroom.layer3 import REGION_IDS as LAYER3_REGIONS
-from shiny_mushroom.lunar_magic import REGION_IDS as LUNAR_MAGIC_REGIONS
 from shiny_mushroom.map16 import Map16Tables
-from shiny_mushroom.overworld import (
+from shiny_mushroom.overworld_regions import (
     destroy_sections,
     exit_sections,
     placement_tables,
@@ -39,41 +49,30 @@ from shiny_mushroom.overworld import (
 from shiny_mushroom.project import ProjectError, forget_readings, scanning_once
 from shiny_mushroom.project_overworld import OVERWORLD_PARTS
 from shiny_mushroom.rom_patches import (
-    extra_byte_counts,
     graphics_patch,
     header_patch,
-    layer1_base,
-    layer2_background_base,
     layer2_background_patch,
     layer2_entry_patch,
     layer2_level_patch,
-    layer3_patch,
-    layer3_tables,
     level_graphics_patch,
-    level_graphics_rows,
     level_graphics_table_patch,
     level_patch,
-    lunar_magic_patch,
-    lunar_magic_tables,
-    object_stream,
     overworld_patches,
-    secondary_entrance_tables,
-    secondary_header_patch,
-    secondary_header_tables,
-    sprite_base,
-    sprite_stream,
+    paged_background_patch,
 )
 from shiny_mushroom.secondary_entrances import REGION_IDS as ENTRANCE_REGIONS
-from shiny_mushroom.secondary_header import REGION_IDS as SECONDARY_REGIONS
 from smw_tools import graphics, packed
 from smw_tools.asm_codec import AsmRegionError
 from smw_tools.asm_regions import REGIONS, FixedTables, PathExits
+from smw_tools.custom_tiles import CustomTilesError, read_paged_background
+from smw_tools.features import FeatureError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from shiny_mushroom.addresses import Addresses
-    from shiny_mushroom.edit import History, Level
+    from shiny_mushroom.edit import Level
+    from shiny_mushroom.history import History
     from shiny_mushroom.overworld import WorldMap
     from shiny_mushroom.project import Project
     from smw_tools.symbols import SymbolTable
@@ -99,6 +98,22 @@ LAYER2_BACKGROUND = "Layer 2 background"
 LAYER2_OBJECTS = "Layer 2 objects"
 LEVEL_GRAPHICS = "level graphics"
 LAYER2_POINTER = "Layer 2 pointer"
+
+#: The asm regions a run patches into the image **from the project's saved
+#: files**: the level tables :func:`_project_patches` layers whole, and the
+#: overworld tables :func:`world_parts` reads back (:func:`_asm_parts`). A
+#: file of one of these is on the canvas and in the run alike, whoever wrote
+#: it, and owes only the shipped cartridge a build -- which is what
+#: :func:`shiny_mushroom.source_files.carried_by_a_run` answers off this. The
+#: strings regions are not here: nothing patches them, and the run shows the
+#: built ones.
+CARRIED_REGIONS = frozenset(
+    (
+        *(one for group in level_tables.GROUPS for one in group.region_ids),
+        *ENTRANCE_REGIONS,
+        *(part.region for part in OVERWORLD_PARTS),
+    )
+)
 
 #: Which asm section each part of the overworld's model is written into, by the
 #: name :class:`WorldParts` holds the part under. One flat image each.
@@ -265,6 +280,20 @@ def _unreported(parts: list[str]) -> None:
     """
 
 
+def say_left_out(status: Status, level: int, left_out: Sequence[str]) -> None:
+    """Say on the status line what a level runs without: the records
+    :func:`~shiny_mushroom.rom_patches.cartridge_safe` took out of what was
+    patched in, because the cartridge in the emulator cannot run them."""
+    if not left_out:
+        return
+    more = len(left_out) - 1
+    status(
+        f"Level {hexnum(level, 3)} runs without what this cartridge cannot run: "
+        f"{left_out[0]}{f', and {more} more' if more else ''}",
+        NOTE_MS,
+    )
+
+
 def as_built(sprites: bytes, cart: bytes, where: Addresses) -> bytes:
     """A held sprite stream wearing the header bits this base's build owns.
 
@@ -362,7 +391,12 @@ def layer2_pointer_patch(
     if found is not None:
         note([])
         return layer2_entry_patch(
-            rom, level, found.addr, background=entry.background, where=where
+            rom,
+            level,
+            found.addr,
+            background=entry.background,
+            paged=entry.paged,
+            where=where,
         )
     held = _donor_entry_bytes(project, rom, level, entry, where)
     if held is None:
@@ -407,7 +441,9 @@ def _donor_entry_bytes(
         if len(rom) < at + 3:
             return None
         held = bytes(rom[at : at + 3])
-        if (held[2] == LAYER2_IS_BACKGROUND) != entry.background:
+        if layer2_bank_is_background(held[2]) != entry.background:
+            return None
+        if layer2_bank_is_paged(held[2]) != entry.paged:
             return None
         seen.add(held)
     if len(seen) != 1:
@@ -433,9 +469,11 @@ def saved_background_patch(
         return {}
     if not addressable(rom, where):
         return {}
-    base = layer2_background_base(rom, level, where=where)
+    base = layer2_background_start(rom, level, where=where)
     if base is None:
         return {}
+    if layer2_is_paged(rom, level, where=where):
+        return _saved_paged_background_patch(project, rom, level, where, status)
     try:
         key = project.background_key(rom, base)
         if key is None or key not in project.raw_edits():
@@ -444,6 +482,34 @@ def saved_background_patch(
     except (ProjectError, OSError):
         return {}
     found = layer2_background_patch(rom, level, raw, where=where)
+    if found is None:
+        status(
+            "The project's saved Layer 2 background has outgrown its run of "
+            "ROM: shown from the cartridge until a rebuild",
+            NOTE_MS,
+        )
+        return {}
+    return found
+
+
+def _saved_paged_background_patch(
+    project: Project, rom: bytes, level: int, where: Addresses, status: Status
+) -> dict[int, bytes]:
+    """The project's saved paged background for ``level`` -- its added
+    file's container's Layer 2 -- over the image's own planes, where it
+    still fits them."""
+    try:
+        name = project.paged_background_home(level)
+        blob = None if name is None else project.added_background(name)
+    except (ProjectError, OSError):
+        return {}
+    if blob is None:
+        return {}
+    try:
+        tiles = read_paged_background(blob)
+    except CustomTilesError:
+        return {}
+    found = paged_background_patch(rom, level, tiles, where=where)
     if found is None:
         status(
             "The project's saved Layer 2 background has outgrown its run of "
@@ -499,6 +565,7 @@ def saved_graphics_patch(
         family = graphics.family_for_set(directory)
         first = graphics.FILE_NUMBERS[0]
         folder = project.graphics_key(first, project.target_id).parent
+        formats = project.added_graphics_formats()
     except (ProjectError, graphics.GraphicsError, OSError):
         return {}
     patches: dict[int, bytes] = {}
@@ -517,7 +584,9 @@ def saved_graphics_patch(
         except (ProjectError, packed.PackedError, OSError):
             unreadable.append(name)
             continue
-        found = graphics_patch(rom, number, raw, family, taken=held, where=where)
+        found = graphics_patch(
+            rom, number, raw, family, taken=held, where=where, fmt=formats.get(number)
+        )
         if found.reason is not None:
             refused.append(f"{name} {found.reason}")
             continue
@@ -536,6 +605,16 @@ def saved_graphics_patch(
             NOTE_MS,
         )
     return patches
+
+
+def _saved_dimension(project: Project, level: int) -> int | None:
+    """``level``'s saved dimensions byte, which the run patches over the
+    image's, or ``None`` where the project keeps no such table."""
+    try:
+        row = project.level_dimensions(level) if project.has_level_dimensions else b""
+    except (AttributeError, FeatureError, ProjectError, OSError, ValueError):
+        return None
+    return row[0] if row else None
 
 
 def saved_layer2_patch(
@@ -564,8 +643,20 @@ def saved_layer2_patch(
         return {}
     if stream is None:
         return {}
+    left_out: list[str] = []
     try:
-        return layer2_level_patch(rom, level, *stream, where=where)
+        saved = project.level_streams(level)
+        patches = layer2_level_patch(
+            rom,
+            level,
+            *stream,
+            level_header=None if saved is None else saved[0][:HEADER_SIZE],
+            dimension=_saved_dimension(project, level),
+            left_out=left_out,
+            where=where,
+        )
+        say_left_out(status, level, left_out)
+        return patches
     except ValueError as error:
         status(
             f"The project's saved Layer 2 for level {hexnum(level, 3)} could not be "
@@ -584,6 +675,7 @@ def _saved_table_patch(
     where: Addresses,
     status: Status,
     held_row: int | None = None,
+    held_spans: Sequence[tuple[int, int]] | None = None,
 ) -> dict[int, bytes]:
     """The rows a project has saved for a group of fixed tables, over the
     image's own -- one asm region per table, patched whole.
@@ -597,8 +689,12 @@ def _saved_table_patch(
     document's own byte, measured against that image, is the byte the run
     boots. Without this the saved row would already be in place and a document
     that agrees with the *cartridge* would have nothing to patch, which is the
-    one case where a held edit loses to a saved one.
+    one case where a held edit loses to a saved one. ``held_spans`` says the
+    same for a table whose rows are wider than a byte: the byte ranges of
+    each table the document speaks for.
     """
+    if held_spans is None:
+        held_spans = () if held_row is None else ((held_row, held_row + 1),)
     if project is None or rom is None:
         return {}
     if not addressable(rom, where):
@@ -613,92 +709,48 @@ def _saved_table_patch(
             status(f"The project's saved {what} could not be read: {error}", NOTE_MS)
             return {}
         offset = where.offset(table)
-        if held_row is not None and held_row < len(image):
-            at = offset + held_row
-            image = image[:held_row] + rom[at : at + 1] + image[held_row + 1 :]
+        for start, end in held_spans:
+            if end <= len(image):
+                image = image[:start] + rom[offset + start : offset + end] + image[end:]
         if rom[offset : offset + len(image)] != image:
             patches[offset] = image
     return patches
 
 
-def saved_secondary_patch(
+def saved_level_tables_patch(
     project: Project | None,
     rom: bytes | None,
+    group: level_tables.LevelTableGroup,
     where: Addresses,
     status: Status,
     held_level: int | None = None,
 ) -> dict[int, bytes]:
-    """The project's saved secondary-header tables, over the image's own.
+    """The project's saved tables of ``group``, over the image's own.
 
     Whole tables rather than one level's bytes, because a save is a fragment:
     the overlay carries every level's row, and a level entered through a
     screen exit reads its own entry off the same tables. Empty when nothing
-    is saved or the image already holds the saved rows.
+    is saved, when the image already holds the saved rows, and on an image
+    whose base has no such tables -- a feature's group on a cartridge built
+    without the feature.
 
     ``held_level`` is the canvas level, where a held document speaks for it:
     its own byte of each table is left as the image has it and the document
     patches over that -- see :func:`_saved_table_patch`. Every *other* level's
     saved row still rides along, which is what a screen exit into one needs.
     """
-    return _saved_table_patch(
-        project,
-        rom,
-        SECONDARY_REGIONS,
-        secondary_header_tables(where),
-        "secondary header",
-        where,
-        status,
-        held_row=held_level,
-    )
-
-
-def saved_lunar_magic_patch(
-    project: Project | None,
-    rom: bytes | None,
-    where: Addresses,
-    status: Status,
-    held_level: int | None = None,
-) -> dict[int, bytes]:
-    """The project's saved Lunar Magic tables, over the image's own --
-    :func:`saved_secondary_patch`'s rule for the four tables the
-    ``lunar-magic-levels`` feature adds, and nothing on an image whose base
-    has no such tables."""
-    tables = lunar_magic_tables(where)
+    tables = level_tables.tables(group, where)
     if tables is None:
         return {}
     return _saved_table_patch(
         project,
         rom,
-        LUNAR_MAGIC_REGIONS,
+        group.region_ids,
         tables,
-        "Lunar Magic settings",
+        f"{group.name} tables",
         where,
         status,
-        held_row=held_level,
-    )
-
-
-def saved_layer3_patch(
-    project: Project | None,
-    rom: bytes | None,
-    where: Addresses,
-    status: Status,
-    held_level: int | None = None,
-) -> dict[int, bytes]:
-    """The project's saved Layer 3 tables, over the image's own -- the Lunar
-    Magic tables' rule, for the four the ``layer3-settings`` feature adds."""
-    tables = layer3_tables(where)
-    if tables is None:
-        return {}
-    return _saved_table_patch(
-        project,
-        rom,
-        LAYER3_REGIONS,
-        tables,
-        "Layer 3 settings",
-        where,
-        status,
-        held_row=held_level,
+        held_spans=None if held_level is None else group.spans(held_level),
     )
 
 
@@ -753,7 +805,7 @@ def saved_level_graphics_patch(
     build -- goes back to ``$FF``, so a run never dresses a level in
     graphics the project has taken away. Row by row, so what is patched is
     what differs. Empty where the image has no rows the game reads
-    (:func:`~shiny_mushroom.rom_patches.level_graphics_rows`): the open level's
+    (:func:`~shiny_mushroom.cart_image.level_graphics_rows`): the open level's
     own arm says so, once, rather than every load.
 
     Reading the rows means reading every level container, about 600 ms on
@@ -825,6 +877,18 @@ def map16_patch(
         return {}
 
 
+def unpreviewed_note(pages: Sequence[int]) -> str:
+    """What the status line says of custom pages the cartridge on screen has
+    no room for: they draw as the empty tile until a rebuild lays them out."""
+    named = ", ".join(f"${page:02X}" for page in pages[:6])
+    more = f" and {len(pages) - 6} more" if len(pages) > 6 else ""
+    noun = "page" if len(pages) == 1 else "pages"
+    return (
+        f"Custom tile {noun} {named}{more} {'is' if len(pages) == 1 else 'are'} "
+        "not on this cartridge yet and draw as empty: rebuild to see them."
+    )
+
+
 def custom_tiles_patch(
     held: bytes | None,
     project: Project | None,
@@ -842,7 +906,7 @@ def custom_tiles_patch(
     (:func:`shiny_mushroom.custom_tiles.patches`)."""
     if rom is None or not addressable(rom, where):
         return {}
-    if where.custom_tiles_defs is None:
+    if where.custom_tiles_pages is None:
         return {}
     try:
         container = held
@@ -850,6 +914,9 @@ def custom_tiles_patch(
             if project is None or not project.custom_tiles_edited:
                 return {}
             container = project.custom_tiles()
+        missing = custom_tiles.unpreviewed(container, rom, where, symbols)
+        if missing:
+            status(unpreviewed_note(missing), NOTE_MS)
         return custom_tiles.patches(container, rom, where, symbols)
     except (ProjectError, OSError, ValueError) as error:
         status(f"The custom tiles could not be loaded: {error}", NOTE_MS)
@@ -1015,39 +1082,22 @@ def _project_patches(
             patches, saved_background_patch(project, rom, level, where, status)
         )
         patches = layer(patches, saved_layer2_patch(project, rom, level, where, status))
-    patches = layer(
-        patches,
-        saved_secondary_patch(
-            project,
-            rom,
-            where,
-            status,
-            # The canvas level's own byte of each table, likewise.
-            held_level=None if document is None else level,
-        ),
-    )
+    # Every per-level table group the project has saved, whole -- and the
+    # canvas level's own byte of each table left to the document, likewise.
+    for group in level_tables.GROUPS:
+        patches = layer(
+            patches,
+            saved_level_tables_patch(
+                project,
+                rom,
+                group,
+                where,
+                status,
+                held_level=None if document is None else level,
+            ),
+        )
     patches = layer(
         patches, saved_secondary_entrances_patch(project, rom, where, status)
-    )
-    patches = layer(
-        patches,
-        saved_lunar_magic_patch(
-            project,
-            rom,
-            where,
-            status,
-            held_level=None if document is None else level,
-        ),
-    )
-    patches = layer(
-        patches,
-        saved_layer3_patch(
-            project,
-            rom,
-            where,
-            status,
-            held_level=None if document is None else level,
-        ),
     )
     # The assets before the streams: both can relocate, and what the files
     # claim of the free space is handed on so the level is not placed over it.
@@ -1072,12 +1122,15 @@ def _project_patches(
     if streams is None:
         return patches
     layer1, sprites = streams
+    left_out: list[str] = []
+    dimension = _saved_dimension(project, level)
     try:
-        base = layer1_base(rom, level, where=where)
+        base = layer1_start(rom, level, where=where)
         held = sprite_stream(
             rom,
-            sprite_base(rom, level, where=where),
+            sprite_start(rom, level, where=where),
             extra_byte_counts(rom, where=where),
+            list_format=sprite_lists(where),
         )
         # What the build set for itself is the cartridge's answer, not this
         # file's -- otherwise every level the build rewrote reads as edited.
@@ -1088,10 +1141,20 @@ def _project_patches(
         ):
             if layer1[:HEADER_SIZE] == rom[base : base + HEADER_SIZE]:
                 return patches
-            return layer(
-                patches, header_patch(rom, level, layer1[:HEADER_SIZE], where=where)
+            patches = layer(
+                patches,
+                header_patch(
+                    rom,
+                    level,
+                    layer1[:HEADER_SIZE],
+                    dimension=dimension,
+                    left_out=left_out,
+                    where=where,
+                ),
             )
-        return layer(
+            say_left_out(status, level, left_out)
+            return patches
+        patches = layer(
             patches,
             level_patch(
                 rom,
@@ -1104,9 +1167,13 @@ def _project_patches(
                 # place it a second time, only to keep off what is placed
                 # already.
                 taken=claimed(patches),
+                dimension=dimension,
+                left_out=left_out,
                 where=where,
             ),
         )
+        say_left_out(status, level, left_out)
+        return patches
     except ValueError as error:
         # A cartridge whose tables this cannot follow, or one with nowhere to
         # put a stream that has grown. The level still loads -- as the
@@ -1172,45 +1239,69 @@ def level_document_patch(
     if not addressable(rom, where):
         return {}
     patches: dict[int, bytes] = {}
-    base = layer1_base(rom, level, where=where)
+    base = layer1_start(rom, level, where=where)
     streams = doc.streams()
     try:
         held = (
             object_stream(rom, base + HEADER_SIZE),
             sprite_stream(
                 rom,
-                sprite_base(rom, level, where=where),
+                sprite_start(rom, level, where=where),
                 extra_byte_counts(rom, where=where),
+                list_format=sprite_lists(where),
             ),
         )
     except ValueError:
-        held = None if history is None else history.base.streams()
+        held = None if history is None else history.baseline.streams()
     if held is not None:
         streams = (streams[0], as_built(streams[1], held[1], where))
+    # What the run reads the streams by: the document's own dimensions row,
+    # which is patched below, or the image's.
+    dimension = doc.dimensions[0] if doc.dimensions else None
+    left_out: list[str] = []
     if streams != held:
         patches = layer(
             patches,
-            level_patch(rom, level, doc.header, *streams, taken=taken, where=where),
+            level_patch(
+                rom,
+                level,
+                doc.header,
+                *streams,
+                taken=taken,
+                dimension=dimension,
+                left_out=left_out,
+                where=where,
+            ),
         )
     elif doc.header != rom[base : base + HEADER_SIZE]:
-        patches = layer(patches, header_patch(rom, level, doc.header, where=where))
-    # The document's secondary-header bytes, where it carries them: four
-    # one-byte entries in the bank $05 tables, always patchable in place.
-    # Measured against the image exactly as the header is, so a document
-    # matching what the project already patched in adds nothing.
-    if doc.secondary:
         patches = layer(
-            patches, secondary_header_patch(rom, level, doc.secondary, where=where)
+            patches,
+            header_patch(
+                rom,
+                level,
+                doc.header,
+                dimension=dimension,
+                left_out=left_out,
+                where=where,
+            ),
         )
-    # The four Lunar Magic bytes the same way, where the document carries
-    # them and the image's base keeps the tables.
-    if doc.lunar_magic:
-        patches = layer(
-            patches, lunar_magic_patch(rom, level, doc.lunar_magic, where=where)
-        )
-    # And the four Layer 3 bytes, on the same terms.
-    if doc.layer3:
-        patches = layer(patches, layer3_patch(rom, level, doc.layer3, where=where))
+    # The document's rows of the per-level tables, where it carries them:
+    # one byte per table, always patchable in place, and nothing on an image
+    # whose base keeps no such tables. Measured against the image exactly as
+    # the header is, so a document matching what the project already patched
+    # in adds nothing.
+    for group, row in (
+        (level_tables.SECONDARY_HEADER, doc.secondary),
+        (level_tables.LUNAR_MAGIC, doc.lunar_magic),
+        (level_tables.ARRIVALS, doc.arrivals),
+        (level_tables.LAYER3, doc.layer3),
+        (level_tables.EXTENDED_HEADER, doc.extended_header),
+        (level_tables.LEVEL_DIMENSIONS, doc.dimensions),
+    ):
+        if row:
+            patches = layer(
+                patches, level_tables.patch(rom, level, row, group, where=where)
+            )
     # The background's own arm of the same seam; the comparison against the
     # cartridge is layer2_background_patch's own, which answers `{}` when the
     # image already decodes to the document's pattern. In place only: the
@@ -1252,21 +1343,43 @@ def level_document_patch(
                     doc.layer2_header,
                     doc.layer2_stream(),
                     taken=claimed(patches),
+                    level_header=doc.header,
+                    dimension=dimension,
+                    left_out=left_out,
                     where=where,
                 ),
             )
         except ValueError as error:
             skipped.append(LAYER2_OBJECTS)
             status(f"Layer 2 could not be written into the image: {error}", NOTE_MS)
+    say_left_out(status, level, left_out)
     if doc.layer2 and has_background:
-        found = layer2_background_patch(rom, level, doc.layer2, where=where)
-        if found is None:
+        found: dict[int, bytes] | None
+        if layer2_is_paged(rom, level, where=where):
+            found = paged_background_patch(
+                rom, level, doc.layer2_as_paged().background_tiles(), where=where
+            )
+        elif doc.paged_background:
+            # The document made the level's background its own: the image
+            # draws the stock one this level shared until a build points the
+            # level at its own.
+            found = None
             skipped.append(LAYER2_BACKGROUND)
             status(
-                "The Layer 2 background no longer fits its run of ROM: test "
-                "runs show the cartridge's own until a rebuild",
+                "The Layer 2 background is the level's own now: test runs "
+                "show the stock one it shared until a rebuild",
                 NOTE_MS,
             )
+        else:
+            found = layer2_background_patch(rom, level, doc.layer2, where=where)
+        if found is None:
+            if LAYER2_BACKGROUND not in skipped:
+                skipped.append(LAYER2_BACKGROUND)
+                status(
+                    "The Layer 2 background no longer fits its run of ROM: test "
+                    "runs show the cartridge's own until a rebuild",
+                    NOTE_MS,
+                )
         else:
             patches = layer(patches, found)
     note(skipped)
@@ -1392,8 +1505,8 @@ class WorldParts:
     #: its own and another part is a field here and a field there.
     tiles: bytes | None = None
     layer2: bytes | None = None
-    stamps: object | None = None
-    stamp_props: object | None = None
+    sheets: object | None = None
+    sheet_props: object | None = None
     sprites: object | None = None
     directions: bytes | None = None
     level_events: bytes | None = None
@@ -1456,11 +1569,11 @@ def world_parts_from_project(
     try:
         parts = replace(
             parts,
-            stamps=project.overworld_stamps(),
-            stamp_props=project.overworld_stamp_props(),
+            sheets=project.overworld_sheets(),
+            sheet_props=project.overworld_sheet_props(),
         )
     except (ProjectError, packed.PackedError, OSError):
-        parts = replace(parts, stamps=None, stamp_props=None)
+        parts = replace(parts, sheets=None, sheet_props=None)
     try:
         parts = replace(parts, sprites=project.overworld_sprites())
     except (ProjectError, OSError):
@@ -1566,8 +1679,8 @@ def world_map_patch(
     if (
         parts.tiles is None
         and parts.layer2 is None
-        and parts.stamps is None
-        and parts.stamp_props is None
+        and parts.sheets is None
+        and parts.sheet_props is None
         and parts.sprites is None
         and not sections
         and not unpatchable
@@ -1579,8 +1692,8 @@ def world_map_patch(
         rom,
         tiles=parts.tiles,
         layer2=parts.layer2,
-        stamps=parts.stamps,
-        stamp_props=parts.stamp_props,
+        sheets=parts.sheets,
+        sheet_props=parts.sheet_props,
         sprites=parts.sprites,
         asm_sections=sections or None,
         where=where,

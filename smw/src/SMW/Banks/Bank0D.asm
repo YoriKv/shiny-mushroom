@@ -255,11 +255,19 @@ Entry2:
 	BNE.b Return0DA97C		;/
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataLo				;\ LM: This routine is modified to account for custom level dimensions (3.00+)
 	CLC									;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_Height				;> A screen is the level's height (Config/LevelDimensions.asm)
+else
 	ADC.b #$B0								;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo				;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo				;|
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataHi				;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_HeightHi				;|
+else
 	ADC.b #$01								;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataHi				;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataHi				;/
 	INC.w !RAM_SMW_Blocks_ScreenToPlaceNextObject	; Increase screen number
@@ -335,9 +343,21 @@ Sub:
 ; do).
 ExtendedObjectPtrs:
 	dl SMW_ExtendedObj00_ScreenExit_Main
+if !Define_SMW_LevelDimensions == !TRUE
+	dl SMW_LevelDimensions_ScreenJump			;> With a vertical screen jump in its second byte (Config/LevelDimensions.asm)
+else
 	dl SMW_ExtendedObj01_ScreenJump_Main
+endif
+if !Define_SMW_LunarMagicLevels == !TRUE
+	dl SMW_LunarMagicLevels_ExpandedExit			;> The five-byte screen exit (Config/LunarMagicLevels.asm)
+else
 	dl SMW_ExtendedObj02_Unused_Main			;\ Crash: These all crash the game if loaded.
+endif
+if !Define_SMW_LevelDimensions == !TRUE
+	dl SMW_LevelDimensions_SwappedJump			;> The screen jump with its two fields swapped (Config/LevelDimensions.asm)
+else
 	dl SMW_ExtendedObj03_Unused_Main			;| LM: Hijacks the pointer for object 02 to point to $0DE1B0 (?.??+)
+endif
 	dl SMW_ExtendedObj04_Unused_Main			;| Also hijacks the pointer for object 01 and 03 (3.00+)
 	dl SMW_ExtendedObj05_Unused_Main			;|
 	dl SMW_ExtendedObj06_Unused_Main			;|
@@ -703,9 +723,9 @@ GrasslandPtrs:
 	dl SMW_StandardObj23_DirectTilePage1_Main					; LM: direct Map16, page 1 ($0DF08E); Config/CustomTiles.asm
 	dl SMW_StandardObj24_Unused_Main					; LM: old GFX list bypass ($0DF0E0)
 	dl SMW_StandardObj25_Unused_Main					; LM: old GFX list bypass ($0DF0F0)
-	dl SMW_StandardObj26_MusicBypass_Main					; LM: music bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj26_Unused_Main					; LM: music bypass ($0DF130)
 	dl SMW_StandardObj27_DirectTiles_Main					; LM: direct Map16, pages 00-3F ($0DF150); Config/CustomTiles.asm
-	dl SMW_StandardObj28_TimeLimitBypass_Main					; LM: time limit bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj28_Unused_Main					; LM: time limit bypass ($0DF160)
 	dl SMW_StandardObj29_DirectTilesHighPages_Main					; LM: direct Map16, pages 40-7F ($0DFF50); Config/CustomTiles.asm
 	dl SMW_StandardObj2A_Unused_Main
 	dl SMW_StandardObj2B_Unused_Main
@@ -787,9 +807,9 @@ CastlePtrs:
 	dl SMW_StandardObj23_DirectTilePage1_Main					; LM: direct Map16, page 1 ($0DF08E); Config/CustomTiles.asm
 	dl SMW_StandardObj24_Unused_Main					; LM: old GFX list bypass ($0DF0E0)
 	dl SMW_StandardObj25_Unused_Main					; LM: old GFX list bypass ($0DF0F0)
-	dl SMW_StandardObj26_MusicBypass_Main					; LM: music bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj26_Unused_Main					; LM: music bypass ($0DF130)
 	dl SMW_StandardObj27_DirectTiles_Main					; LM: direct Map16, pages 00-3F ($0DF150); Config/CustomTiles.asm
-	dl SMW_StandardObj28_TimeLimitBypass_Main					; LM: time limit bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj28_Unused_Main					; LM: time limit bypass ($0DF160)
 	dl SMW_StandardObj29_DirectTilesHighPages_Main					; LM: direct Map16, pages 40-7F ($0DFF50); Config/CustomTiles.asm
 	dl SMW_StandardObj2A_Unused_Main
 	dl SMW_StandardObj2B_Unused_Main
@@ -871,9 +891,9 @@ RopePtrs:
 	dl SMW_StandardObj23_DirectTilePage1_Main					; LM: direct Map16, page 1 ($0DF08E); Config/CustomTiles.asm
 	dl SMW_StandardObj24_Unused_Main					; LM: old GFX list bypass ($0DF0E0)
 	dl SMW_StandardObj25_Unused_Main					; LM: old GFX list bypass ($0DF0F0)
-	dl SMW_StandardObj26_MusicBypass_Main					; LM: music bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj26_Unused_Main					; LM: music bypass ($0DF130)
 	dl SMW_StandardObj27_DirectTiles_Main					; LM: direct Map16, pages 00-3F ($0DF150); Config/CustomTiles.asm
-	dl SMW_StandardObj28_TimeLimitBypass_Main					; LM: time limit bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj28_Unused_Main					; LM: time limit bypass ($0DF160)
 	dl SMW_StandardObj29_DirectTilesHighPages_Main					; LM: direct Map16, pages 40-7F ($0DFF50); Config/CustomTiles.asm
 	dl SMW_StandardObj2A_Unused_Main
 	dl SMW_StandardObj2B_Unused_Main
@@ -955,9 +975,9 @@ UndergroundPtrs:
 	dl SMW_StandardObj23_DirectTilePage1_Main					; LM: direct Map16, page 1 ($0DF08E); Config/CustomTiles.asm
 	dl SMW_StandardObj24_Unused_Main					; LM: old GFX list bypass ($0DF0E0)
 	dl SMW_StandardObj25_Unused_Main					; LM: old GFX list bypass ($0DF0F0)
-	dl SMW_StandardObj26_MusicBypass_Main					; LM: music bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj26_Unused_Main					; LM: music bypass ($0DF130)
 	dl SMW_StandardObj27_DirectTiles_Main					; LM: direct Map16, pages 00-3F ($0DF150); Config/CustomTiles.asm
-	dl SMW_StandardObj28_TimeLimitBypass_Main					; LM: time limit bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj28_Unused_Main					; LM: time limit bypass ($0DF160)
 	dl SMW_StandardObj29_DirectTilesHighPages_Main					; LM: direct Map16, pages 40-7F ($0DFF50); Config/CustomTiles.asm
 	dl SMW_StandardObj2A_Unused_Main
 	dl SMW_StandardObj2B_Unused_Main
@@ -1039,9 +1059,9 @@ GhostHousePtrs:
 	dl SMW_StandardObj23_DirectTilePage1_Main					; LM: direct Map16, page 1 ($0DF08E); Config/CustomTiles.asm
 	dl SMW_StandardObj24_Unused_Main					; LM: old GFX list bypass ($0DF0E0)
 	dl SMW_StandardObj25_Unused_Main					; LM: old GFX list bypass ($0DF0F0)
-	dl SMW_StandardObj26_MusicBypass_Main					; LM: music bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj26_Unused_Main					; LM: music bypass ($0DF130)
 	dl SMW_StandardObj27_DirectTiles_Main					; LM: direct Map16, pages 00-3F ($0DF150); Config/CustomTiles.asm
-	dl SMW_StandardObj28_TimeLimitBypass_Main					; LM: time limit bypass; Config/HeaderBypasses.asm
+	dl SMW_StandardObj28_Unused_Main					; LM: time limit bypass ($0DF160)
 	dl SMW_StandardObj29_DirectTilesHighPages_Main					; LM: direct Map16, pages 40-7F ($0DFF50); Config/CustomTiles.asm
 	dl SMW_StandardObj2A_Unused_Main
 	dl SMW_StandardObj2B_Unused_Main
@@ -1173,12 +1193,20 @@ namespace SMW_GoBackOneScreenAndUpdateLevelDataPointerInObjects
 Main:
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataLo		;\ LM: This routine is rewritten to account for custom level dimensions (3.00+)
 	SEC							;|
+if !Define_SMW_LevelDimensions == !TRUE
+	SBC.b !RAM_SMW_LevelDimensions_Height			;> A screen is the level's height (Config/LevelDimensions.asm)
+else
 	SBC.b #$B0						;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo		;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo		;|
 	STA.b !RAM_SMW_Misc_ScratchRAM04			;|
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataHi		;|
+if !Define_SMW_LevelDimensions == !TRUE
+	SBC.b !RAM_SMW_LevelDimensions_HeightHi			;|
+else
 	SBC.b #$01						;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataHi		;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataHi		;|
 	STA.b !RAM_SMW_Misc_ScratchRAM05			;|
@@ -1197,12 +1225,20 @@ namespace SMW_GoForwardOneScreenAndUpdateLevelDataPointerInObjects
 Main:
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataLo		;\ LM: This routine is rewritten to account for custom level dimensions (3.00+)
 	CLC							;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_Height			;> A screen is the level's height (Config/LevelDimensions.asm)
+else
 	ADC.b #$B0						;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo		;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo		;|
 	STA.b !RAM_SMW_Misc_ScratchRAM04			;|
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataHi		;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_HeightHi			;|
+else
 	ADC.b #$01						;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataHi		;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataHi		;|
 	STA.b !RAM_SMW_Misc_ScratchRAM05			;|
@@ -1915,6 +1951,15 @@ Main:
 	TAX				;/
 	LDA.b !RAM_SMW_Blocks_ObjectNumber	;\
 	STA.w !RAM_SMW_Misc_SubscreenExitEntranceNumberLo,x	;/ Store data from temporary variable in table (why not store directly to here? Morons...)
+if !Define_SMW_LunarMagicLevels == !TRUE
+	; The same thirteen bytes as the six instructions below. The stub keeps
+	; the exit's four flags whole for its screen, which the load reads back
+	; when the exit is taken, and the level's flag from the one bit that
+	; says secondary (Config/LunarMagicLevels.asm).
+	JSL.l SMW_LunarMagicLevels_ExitFlags
+	RTS
+	NOP #8
+else
 	LDA.b !RAM_SMW_Misc_ScratchRAM0B	;\
 	AND.b #$01			; | Waste some MORE time, and also some RAM this time, this table isn't used ANYWHERE else than in this routine
 	STA.w !RAM_SMW_Misc_SubscreenExitProperties,x	;/
@@ -1922,6 +1967,7 @@ Main:
 	LSR				; | Use Secondary Exits flag (finally something that makes sense)
 	STA.w !RAM_SMW_Flag_UseSecondaryEntrance	;/
 	RTS
+endif
 namespace off
 endmacro
 
@@ -1937,6 +1983,7 @@ Main:
 	AND.b #$1F			; The block number already is 0, morons
 	STA.w !RAM_SMW_Blocks_ScreenToPlaceCurrentObject
 	STA.w !RAM_SMW_Blocks_ScreenToPlaceNextObject	; Why two screen number flags? Even MORE moronic time wasting?
+Return:
 	RTS
 namespace off
 endmacro
@@ -5628,20 +5675,11 @@ if !Define_SMW_CustomTiles == !FALSE
 endif
 	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj24_Unused_Main)
 	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj25_Unused_Main)
-; Objects 26 and 28 are the two numbers Lunar Magic gives its music and time
-; limit bypasses. On the stock cartridge they are aliases of the water object
-; like the rest of the span; under Define_SMW_HeaderBypasses the same two
-; labels are the bypasses' own routines, defined where that block is placed
-; (Config/HeaderBypasses.asm), so the dispatch tables name them either way.
-if !Define_SMW_HeaderBypasses == !FALSE
-	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj26_MusicBypass_Main)
-endif
+	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj26_Unused_Main)
 if !Define_SMW_CustomTiles == !FALSE
 	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj27_DirectTiles_Main)
 endif
-if !Define_SMW_HeaderBypasses == !FALSE
-	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj28_TimeLimitBypass_Main)
-endif
+	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj28_Unused_Main)
 if !Define_SMW_CustomTiles == !FALSE
 	%SetDuplicateOrNullPointer(SMW_StandardObj18_WaterWithAnimatedSurface_Main, SMW_StandardObj29_DirectTilesHighPages_Main)
 endif
@@ -6146,11 +6184,19 @@ CODE_0DBB12:
 	BPL.b CODE_0DBAF2		;/ Check for end of this area
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataLo					;\ LM: Modifies this code so this object doesn't glitch up when placed outside a specific Y range. (3.02+)
 	CLC										;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_Height					;> A screen is the level's height, whole (Config/LevelDimensions.asm)
+else
 	ADC.b #$B0									;|
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo					;|
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo					;|
 	LDA.b !RAM_SMW_Pointer_LoMap16BlockDataHi					;|
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.b !RAM_SMW_LevelDimensions_HeightHi					;/
+else
 	ADC.b #$00									;/
+endif
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataHi
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataHi
 	DEC.b !RAM_SMW_Misc_ScratchRAM0F	;\
@@ -8352,7 +8398,12 @@ CODE_0DE016:
 	STA.b !RAM_SMW_Misc_ScratchRAM04	;/ Get pointer to low byte of map16 tiles table
 	LDA.l ScreenPosHi,x		;\
 	STA.b !RAM_SMW_Misc_ScratchRAM06	;/ Get pointer to high byte of map16 tiles table
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.b !RAM_SMW_LevelDimensions_Height	;\ A screen's bytes (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	LDA.w #$01B0			;\
+endif
 	STA.b !RAM_SMW_Misc_ScratchRAM00	;/ Size of a screen
 	LDA.w #!RAM_SMW_Blocks_Map16TableLo	;\
 	STA.b !RAM_SMW_Misc_ScratchRAM02	;/ Where to copy from
@@ -8362,7 +8413,12 @@ CODE_0DE016:
 	LDY.b !RAM_SMW_Misc_ScratchRAM04	;/
 	MVN !RAM_SMW_Blocks_Map16TableLo>>16,!RAM_SMW_Blocks_Map16TableLo>>16	; And move it
 	PLB				; Reload DBR
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.b !RAM_SMW_LevelDimensions_Height	;\ A screen's bytes (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	LDA.w #$01B0			;\
+endif
 	STA.b !RAM_SMW_Misc_ScratchRAM00	;/ Size of a screen
 	LDA.w #!RAM_SMW_Blocks_Map16TableHi	;\
 	STA.b !RAM_SMW_Misc_ScratchRAM02	;/ Where to copy from

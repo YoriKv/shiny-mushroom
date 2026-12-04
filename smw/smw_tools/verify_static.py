@@ -46,11 +46,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .bases import RomBase, iter_includes
+from .asm_includes import iter_includes
+from .bases import RomBase
 from .bases import base as default_base
+from .rom_map import EMPTY_SPACE, MACRO_DEFINITION, SIZE_DEFS, macro_sources
 
-#: `!SMW_UBytes = $05 : !SMW_JBytes = $02 : ...`, all on one line.
-SIZE_DEFS = re.compile(r"!([A-Za-z0-9_]+)Bytes\s*=\s*\$([0-9A-Fa-f]+)")
 #: `%SMW_InsertOriginalFreespace(!ROMID, 05)`, and the fitted form most regions
 #: use, `%SMW_FitOriginalFreespace(<Address>, !ROMID, 05)`. Both, because both
 #: insert the same file and either one moving would leave this blind -- which is
@@ -69,11 +69,11 @@ PALETTE_INCBIN = re.compile(
     r'incbin\s+"(palettes/[\w.]+)":\$([0-9A-Fa-f]+)\.\.\$([0-9A-Fa-f]+)'
 )
 
-#: `macro INLINEDATATABLE_RT05_SMW_EmptySpace(Address)` -- one freespace
-#: region's macro. Counted so that the insertions found can be held against the
+#: The region number in a padding macro's name, `INLINEDATATABLE_RT05_SMW_EmptySpace`.
+#: The regions are counted so that the insertions found can be held against the
 #: regions there are: a check that finds *some* of them is the shape this went
 #: blind in, and is invisible where a count of zero would not be.
-REGION_MACRO = re.compile(r"^macro INLINEDATATABLE_RT(\d+)_SMW_EmptySpace\(", re.M)
+REGION_NUMBER = re.compile(r"_RT(\d+)_")
 
 #: The versions whose freespace is captured cart bytes rather than `$FF`.
 FILLED_VERSIONS = ("E1", "E2", "ARCADE")
@@ -114,32 +114,27 @@ def _declared_sizes(game_dir: Path) -> dict[str, dict[str, int]]:
     seen is the one that belongs to it.
     """
     out: dict[str, dict[str, int]] = {}
-    for d in ("Banks", "Routines"):
-        directory = game_dir / d
-        if not directory.is_dir():
-            continue
-        for f in sorted(directory.glob("*.asm")):
-            latest: dict[str, int] | None = None
-            for raw in f.read_text(encoding="latin-1").split("\n"):
-                found = SIZE_DEFS.findall(raw)
-                if found:
-                    latest = {k: int(v, 16) for k, v in found}
-                m = INSERT.search(raw)
-                if m and latest:
-                    out.setdefault(m.group(1).zfill(2), latest)
+    for f in macro_sources(game_dir):
+        latest: dict[str, int] | None = None
+        for raw in f.read_text(encoding="latin-1").split("\n"):
+            found = SIZE_DEFS.findall(raw)
+            if found:
+                latest = {k: int(v, 16) for k, v in found}
+            m = INSERT.search(raw)
+            if m and latest:
+                out.setdefault(m.group(1).zfill(2), latest)
     return out
 
 
 def _region_macros(game_dir: Path) -> set[str]:
     """Every freespace region's number, from the macros that define them."""
     found: set[str] = set()
-    for d in ("Banks", "Routines"):
-        directory = game_dir / d
-        if not directory.is_dir():
-            continue
-        for f in sorted(directory.glob("*.asm")):
-            text = f.read_text(encoding="latin-1")
-            found |= {m.zfill(2) for m in REGION_MACRO.findall(text)}
+    for f in macro_sources(game_dir):
+        for raw in f.read_text(encoding="latin-1").split("\n"):
+            m = MACRO_DEFINITION.match(raw)
+            if m and m.group(1).endswith(EMPTY_SPACE):
+                if number := REGION_NUMBER.search(m.group(1)):
+                    found.add(number.group(1).zfill(2))
     return found
 
 
@@ -153,9 +148,10 @@ def _spelled_on_disk(path: Path, listings: dict[Path, dict[str, str]]) -> Path |
 
     Every component is looked up in its parent's *listing*, because asking the
     filesystem for a name is what hides the problem: on a case-insensitive
-    volume the wrong spelling answers. ``listings`` memoises the directory reads,
-    which matters -- the tree holds hundreds of include paths and the checkout is
-    usually across the WSL boundary, where each read is a round trip.
+    volume the wrong spelling answers. ``listings`` memoises the directory reads
+    -- the caller fills in the source tree's from its own walk -- which matters:
+    the tree holds hundreds of include paths and the checkout is usually across
+    the WSL boundary, where each read is a round trip.
 
     Normalised lexically rather than with :meth:`~pathlib.Path.resolve`, which is
     a syscall per component and is spent on the many candidates that do not
@@ -186,11 +182,30 @@ def _check_include_casing(report: StaticReport, base: RomBase) -> None:
     -- quoted or bare -- because a check that knew only one of them left the
     paths written the other way unexamined.
     """
+    # One walk of the source tree finds the sources and fills every listing
+    # under it in the same pass; only the asset roots and the tree's ancestors
+    # are listed on demand. Each listing is a round trip across the WSL
+    # boundary, and a walk is the fewest of them the tree can be read in.
     listings: dict[Path, dict[str, str]] = {}
+    sources: list[Path] = []
+    pending = [_normalised(base.src_root)]
+    while pending:
+        here = pending.pop()
+        try:
+            with os.scandir(here) as found:
+                entries = list(found)
+        except OSError:
+            continue
+        listings[here] = {entry.name.lower(): entry.name for entry in entries}
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(here / entry.name)
+            elif os.path.normcase(entry.name).endswith(".asm"):
+                sources.append(here / entry.name)
     # The two roots asar's --include search path adds, in the order it tries
     # them, so a path is judged against the file the build would actually reach.
     search = [base.assets_root, base.assets_root / "SPC700"]
-    for source in sorted(base.src_root.rglob("*.asm")):
+    for source in sorted(sources):
         text = source.read_text(encoding="utf-8", errors="replace")
         for include in iter_includes(text):
             # A path built from a define is not resolvable without assembling.

@@ -17,7 +17,7 @@ picture of one is drawn under a :class:`PaletteRow` the window picked -- a row
 of the level on screen or a run of the global file -- and written into a PNG's
 ``PLTE`` as a display hint and nothing more.
 
-Qt-free: a picture is a :class:`~shiny_mushroom.level.Raster`, and turning one
+Qt-free: a picture is a :class:`~shiny_mushroom.raster.Raster`, and turning one
 into a ``QImage`` is the ``ui`` side's job.
 ([`docs/editor/graphics-editing.md`](../../docs/editor/graphics-editing.md))
 """
@@ -27,15 +27,20 @@ from __future__ import annotations
 import enum
 import struct
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from shiny_mushroom import palettes
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.level import Raster, snes_color
-from shiny_mushroom.project import ProjectError
+from shiny_mushroom.palettes import snes_color
+
+# Re-exported rather than defined here: the inverse of `snes_color` lives
+# beside it in `shiny_mushroom.palettes`, and the PNG importer is one caller.
+from shiny_mushroom.palettes import snes_value as snes_value
+from shiny_mushroom.project import ProjectError, scanning_once
+from shiny_mushroom.raster import Raster
 from smw_tools import graphics as codec
 from smw_tools import packed
 from smw_tools.graphics import TILE_PIXELS, TILE_SIDE, GraphicsError, TileFormat
@@ -56,13 +61,13 @@ __all__ = [
     "baseline_tiles",
     "changed_tiles",
     "default_row",
-    "ensure_raw",
     "export_png",
     "file_format",
     "file_rows",
     "files",
     "import_pixels",
     "import_png",
+    "nearest_index",
     "palette_rows",
     "price",
     "raster",
@@ -105,7 +110,7 @@ class Kind(enum.Enum):
 
     #: Sprite tiles, `SP1`-`SP4` of some sprite set.
     SPRITES = "sprites"
-    #: Layer 1/2 tiles, `FG1`-`FG3` and `BG1` of some FG/BG set.
+    #: Layer 1 and 2 tiles, `FG1`-`FG3` and `BG1` of some FG/BG set.
     LAYERS = "layers"
     #: 2bpp Layer 3 tiles, uploaded unconverted.
     LAYER3 = "layer3"
@@ -131,8 +136,8 @@ PURPOSES: dict[int, tuple[Kind, str]] = {
     0x04: (Kind.SPRITES, "Underground sprites (SP4)"),
     0x05: (Kind.SPRITES, "Mushroom sprites (SP4)"),
     0x06: (Kind.SPRITES, "Water sprites (SP4); Ghost House SP3"),
-    0x07: (Kind.LAYERS, "Ghost House Layer 1/2 tiles (FG3)"),
-    0x08: (Kind.LAYERS, "Switch Palace Layer 1/2 tiles (FG3); overworld BG1"),
+    0x07: (Kind.LAYERS, "Ghost House Layer 1 and 2 tiles (FG3)"),
+    0x08: (Kind.LAYERS, "Switch Palace Layer 1 and 2 tiles (FG3); overworld BG1"),
     0x09: (Kind.SPRITES, "Pokey sprites (SP4)"),
     0x0A: (Kind.SPRITES, "Wendy/Lemmy sprites (SP3)"),
     0x0B: (Kind.SPRITES, "Bowser credits sprites (SP2)"),
@@ -144,18 +149,18 @@ PURPOSES: dict[int, tuple[Kind, str]] = {
     0x11: (Kind.SPRITES, "Ghost House sprites (SP4)"),
     0x12: (Kind.SPRITES, "Castle sprites (SP3)"),
     0x13: (Kind.SPRITES, "sprites shared by most sets (SP3)"),
-    0x14: (Kind.LAYERS, "Layer 1/2 tiles, FG1 of every set"),
-    0x15: (Kind.LAYERS, "Normal Layer 1/2 tiles (FG3)"),
-    0x16: (Kind.LAYERS, "Rope Layer 1/2 tiles (FG3)"),
-    0x17: (Kind.LAYERS, "Layer 1/2 tiles, FG2 of every set"),
-    0x18: (Kind.LAYERS, "Castle Layer 1/2 tiles (FG3)"),
+    0x14: (Kind.LAYERS, "Layer 1 and 2 tiles, FG1 of every set"),
+    0x15: (Kind.LAYERS, "Normal Layer 1 and 2 tiles (FG3)"),
+    0x16: (Kind.LAYERS, "Rope Layer 1 and 2 tiles (FG3)"),
+    0x17: (Kind.LAYERS, "Layer 1 and 2 tiles, FG2 of every set"),
+    0x18: (Kind.LAYERS, "Castle Layer 1 and 2 tiles (FG3)"),
     0x19: (Kind.LAYERS, "Normal / Cloud / Forest background tiles (BG1)"),
-    0x1A: (Kind.LAYERS, "Underground Layer 1/2 tiles (FG3)"),
+    0x1A: (Kind.LAYERS, "Underground Layer 1 and 2 tiles (FG3)"),
     0x1B: (Kind.LAYERS, "Castle / Rope / Switch Palace background tiles (BG1)"),
     0x1C: (Kind.LAYERS, "overworld tiles (FG1)"),
     0x1D: (Kind.LAYERS, "overworld tiles (FG2)"),
     0x1E: (Kind.LAYERS, "overworld tiles (FG3)"),
-    0x1F: (Kind.LAYERS, "Cloud / Forest Layer 1/2 tiles (FG3)"),
+    0x1F: (Kind.LAYERS, "Cloud / Forest Layer 1 and 2 tiles (FG3)"),
     0x20: (Kind.SPRITES, "Banzai Bill sprites (SP4)"),
     0x21: (Kind.SPRITES, "Bowser credits sprites (SP1)"),
     0x22: (Kind.SPRITES, "boss room sprites (SP4)"),
@@ -186,8 +191,10 @@ class GraphicsFile:
     number: int
     #: `GFX1E`.
     name: str
-    format: TileFormat
-    #: How many tiles it holds.
+    #: How its tiles are laid out -- ``None`` for an added Layer 3 tilemap,
+    #: which is not tiles and is not drawn here.
+    format: TileFormat | None
+    #: How many tiles it holds; zero for a tilemap.
     tiles: int
     #: What it decompresses to, in bytes.
     raw_size: int
@@ -206,6 +213,17 @@ class GraphicsFile:
     #: What the build will write for it: the baseline's size for a file that
     #: is unedited or edited back to its pixels, the re-encoding's otherwise.
     encoded: int
+    #: An added file's shape, in a table column's words (``animated, 4bpp``,
+    #: :attr:`smw_tools.packed.AddedShape.label`); for a stock file ``4bpp``
+    #: where the project holds it so, and empty where it is the shape the
+    #: game ships, whose layout says it.
+    shape: str = ""
+
+    @property
+    def is_tiles(self) -> bool:
+        """Whether the file is tiles a sheet can draw -- every file but an
+        added Layer 3 tilemap."""
+        return self.format is not None
 
     @property
     def grown(self) -> int:
@@ -237,17 +255,28 @@ class Room:
 
 
 def file_format(project: Project, number: int) -> TileFormat:
-    """The layout file ``number`` is in: the loader's for a stock file, the
+    """The layout file ``number`` is in: for a stock file the loader's, or
+    4bpp where the project holds it at 4bpp (its raw length says so,
+    :meth:`~shiny_mushroom.project.Project.stock_graphics_formats`); the
     project's record for an added one -- and a :class:`GraphicsError` for a
-    number that is neither."""
+    number that is neither, and for an added Layer 3 tilemap, which is
+    entries of a tilemap rather than tiles."""
     if number in codec.FILE_NUMBERS:
+        if number in project.stock_graphics_formats():
+            return TileFormat.PLANAR_4BPP
         return codec.tile_format(number)
     try:
-        return project.added_graphics()[number]
+        fmt = project.added_graphics()[number]
     except KeyError:
         raise GraphicsError(
             f"GFX{number:02X} is neither a file the set ships nor one this project adds"
         ) from None
+    if fmt is None:
+        raise GraphicsError(
+            f"GFX{number:02X} is a Layer 3 tilemap, not tiles: a level's LT3 slot "
+            f"loads it, and it has no pixels to draw or edit"
+        )
+    return fmt
 
 
 def files(project: Project) -> list[GraphicsFile]:
@@ -258,9 +287,19 @@ def files(project: Project) -> list[GraphicsFile]:
     an untouched one costs a `stat`. An added file has no shipped stream: its
     baseline is zero, every one of its tiles is an edit, and its encoding is
     from scratch.
+
+    One scan of the overlay for the listing (:func:`~shiny_mushroom.project.
+    scanning_once`): every file's key, bytes and stamp go through the added
+    files' reading, a folder walk with a `stat` per file.
     """
+    with scanning_once():
+        return _files(project)
+
+
+def _files(project: Project) -> list[GraphicsFile]:
     edited = set(project.raw_edits())
     known = project.packed_resources()
+    wide = project.stock_graphics_formats()
     out = []
     for number in codec.FILE_NUMBERS:
         key = project.graphics_key(number)
@@ -277,42 +316,66 @@ def files(project: Project) -> list[GraphicsFile]:
                 resource.encode(project.graphics(number), shipped.read_bytes())
             )
         kind, purpose = PURPOSES[number]
+        fmt = codec.tile_format(number)
+        size = codec.decompressed_size(number)
+        shape = ""
+        if number in wide:
+            fmt = TileFormat.PLANAR_4BPP
+            size = resource.wide_size or size
+            shape = "4bpp"
         out.append(
             GraphicsFile(
                 number=number,
                 name=codec.file_name(number),
-                format=codec.tile_format(number),
-                tiles=codec.tile_count(number),
-                raw_size=codec.decompressed_size(number),
+                format=fmt,
+                tiles=size // fmt.tile_bytes,
+                raw_size=size,
                 kind=kind,
                 purpose=purpose,
                 file_name=key.name,
                 edited=held,
                 baseline=baseline,
                 encoded=encoded,
+                shape=shape,
             )
         )
     slots = project.added_graphics_slots()
-    for number, fmt in project.added_graphics().items():
-        resource = known[project.graphics_key(number)]
-        raw = project.graphics(number)
-        file_name = slots.get(number, f"GFX{number:02X}.bin")
+    lengths = project.added_graphics_sizes()
+    # What each added file compiles to, remembered against its stamp the
+    # way a save prices it, rather than every file encoded again per listing.
+    compiled = project.graphics_sizes() if lengths else {}
+    for number, shape in project.added_graphics_shapes().items():
+        length = lengths[number]
+        file_name = slots.get(number, codec.name_for(number) + ".bin")
+        fmt = shape.format
         out.append(
             GraphicsFile(
                 number=number,
-                name=f"GFX{number:02X}",
+                name=codec.name_for(number),
                 format=fmt,
-                tiles=len(raw) // fmt.tile_bytes,
-                raw_size=len(raw),
+                tiles=0 if fmt is None else length // fmt.tile_bytes,
+                raw_size=length,
                 kind=Kind.ADDED,
-                purpose=Path(file_name).stem,
+                purpose=_added_purpose(number, file_name),
                 file_name=file_name,
                 edited=True,
                 baseline=0,
-                encoded=len(resource.encode(raw, None)),
+                encoded=compiled.get(number, 0),
+                shape=shape.label,
             )
         )
     return out
+
+
+def _added_purpose(number: int, file_name: str) -> str:
+    """An added file's Purpose: the project's name for it with its number
+    taken off, since the Name column says that -- ``layer 1 and 2 tiles`` for
+    the imported ``GFX211 layer 1 and 2 tiles.bin``, the kind the import named
+    it for -- and ``added file`` where the name is the number alone
+    (:func:`shiny_mushroom.level_graphics.added_name`)."""
+    from shiny_mushroom.level_graphics import ADDED_FILE, added_name
+
+    return added_name(number, file_name) or ADDED_FILE
 
 
 def room(project: Project) -> Room:
@@ -363,16 +426,20 @@ def tiles(project: Project, number: int) -> list[bytes]:
 
 
 def baseline_tiles(project: Project, number: int) -> list[bytes]:
-    """The shipped file's tiles, whatever the overlay holds. An added file
-    ships nothing, so its baseline is every tile blank."""
+    """The shipped file's tiles, whatever the overlay holds -- at 4bpp, the
+    shipped file widened with its mask baked in (:func:`smw_tools.graphics.
+    widen`), so a stock file the project holds at 4bpp differs from its
+    baseline only where its pixels were redrawn. An added file ships
+    nothing, so its baseline is every tile blank."""
     resource = project.resource_for(project.graphics_key(number))
     if resource.added:
         return [bytes(TILE_PIXELS)] * (
             (resource.raw_size or 0) // file_format(project, number).tile_bytes
         )
-    return codec.decode(
-        number, packed.read_raw(resource, project.base, project.assets_base)
-    )
+    shipped = packed.read_raw(resource, project.base, project.assets_base)
+    if number in project.stock_graphics_formats():
+        return codec.decode(number, codec.widen(number, shipped))
+    return codec.decode(number, shipped)
 
 
 def changed_tiles(project: Project, number: int) -> set[int]:
@@ -938,10 +1005,32 @@ def _match(
         return 0
     if entries[base_index] == colour:
         return base_index
-    found = nearest.get(colour)
-    if found is None:
-        found = min(range(len(entries)), key=lambda n: redmean(colour, entries[n]))
-        nearest[colour] = found
+    return nearest_index(colour, entries, nearest)
+
+
+def nearest_index(
+    colour: Colour,
+    entries: Sequence[Colour],
+    cache: dict[Colour, int] | None = None,
+    among: Iterable[int] | None = None,
+) -> int:
+    """Which of ``entries`` is nearest ``colour`` by :func:`redmean` -- the
+    one rule every colour-to-index landing in the editor follows: a PNG
+    imported over a file, a pen settled to what a tile can hold, a picture
+    pasted from another program.
+
+    ``among`` narrows the answer to those indices; ``cache`` is a dictionary
+    the caller keeps for one ``entries`` and one ``among``, so a picture asks
+    each colour once.
+    """
+    if cache is not None:
+        found = cache.get(colour)
+        if found is not None:
+            return found
+    candidates = range(len(entries)) if among is None else among
+    found = min(candidates, key=lambda n: redmean(colour, entries[n]))
+    if cache is not None:
+        cache[colour] = found
     return found
 
 
@@ -955,34 +1044,23 @@ def redmean(a: Colour, b: Colour) -> int:
 # -- the raw files themselves --------------------------------------------------
 
 
-def snes_value(colour: Colour) -> int:
-    """One RGB colour as the 15-bit word CGRAM holds, ``0BBBBBGG GGGRRRRR``:
-    :func:`~shiny_mushroom.level.snes_color`'s inverse for a colour that came
-    from one."""
-    r, g, b = (channel >> 3 for channel in colour)
-    return r | (g << 5) | (b << 10)
-
-
 def raw_path(project: Project, number: int) -> Path:
     """Where the overlay keeps, or would keep, the file's raw ``.bin``."""
     return project.raw_path(project.graphics_key(number))
 
 
-def ensure_raw(project: Project, number: int) -> Path:
-    """The overlay's raw ``.bin`` for the file, materialised if it was not
-    there: the shipped stream decompressed and saved, which costs nothing --
-    an unedited raw form re-encodes to the cartridge's own bytes. What a
-    window hands to whatever opens the folder."""
-    path = raw_path(project, number)
-    if not path.is_file():
-        project.save_graphics(number, project.graphics(number))
-    return path
-
-
 def stamps(project: Project) -> dict[Path, tuple[int, int]]:
     """``(size, mtime_ns)`` of every raw graphics file the overlay holds, by
     its absolute path -- what an external save moves, and a `stat` apiece to
-    ask, so a window can notice one on focus."""
+    ask, so a window can notice one on focus.
+
+    One scan of the overlay for the lot, as :func:`files` is.
+    """
+    with scanning_once():
+        return _stamps(project)
+
+
+def _stamps(project: Project) -> dict[Path, tuple[int, int]]:
     found: dict[Path, tuple[int, int]] = {}
     for key in project.raw_edits():
         if key.parts[0] != packed.ASSETS_ROOT:
@@ -1007,7 +1085,8 @@ class Price:
     On a stock cartridge the run's sum against its budget; where the
     graphics are managed, every file against every run of the packing --
     and a save the project's banks cannot hold but one more can is not
-    refused, it :attr:`raises_banks`, as the save will.
+    refused: it is priced at the bank count the save would take, as the save
+    does.
     """
 
     #: What the build would write for the file, in bytes.
@@ -1024,8 +1103,6 @@ class Price:
     changed: bool
     #: Bytes with nowhere to go; zero when the save fits.
     over: int = 0
-    #: Whether the save takes a graphics bank the project has not got.
-    raises_banks: bool = False
 
     @property
     def fits(self) -> bool:
@@ -1091,14 +1168,13 @@ def _packed_price(
     save decides (:meth:`~shiny_mushroom.project.Project._graphics_banks_needed`)."""
     banks = project.graphics_banks
     packing = project.graphics_packing(banks, {number: len(encoded)})
-    raises = False
     if not packing.fits and not packing.split_player:
         try:
             more = project.graphics_packing(banks + 1, {number: len(encoded)})
         except ProjectError:
             more = None
         if more is not None and more.fits:
-            packing, raises = more, True
+            packing = more
     return Price(
         encoded=len(encoded),
         baseline=0 if shipped is None else len(shipped),
@@ -1106,5 +1182,4 @@ def _packed_price(
         budget=packing.room,
         changed=changed,
         over=packing.over if not packing.split_player else max(packing.over, 1),
-        raises_banks=raises,
     )

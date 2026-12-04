@@ -2,13 +2,24 @@ name: Release
 
 # Push a version tag (e.g. `v0.1.0`) to build Shiny Mushroom for Windows, Linux
 # and macOS with PyInstaller and publish a GitHub Release with the artifacts:
-#   - shiny-mushroom-<version>-win.zip   (portable Windows app folder, zipped)
-#   - shiny-mushroom-<version>-linux.tar.gz   (portable Linux app folder, tarred)
-#   - shiny-mushroom-<version>-mac-arm64.zip  (macOS .app bundle, Apple Silicon)
-#   - shiny-mushroom-<version>-mac-intel.zip  (macOS .app bundle, Intel)
+#   - shiny-mushroom-win.zip                (portable Windows app folder, zipped)
+#   - shiny-mushroom-linux.tar.gz           (portable Linux app folder, tarred)
+#   - shiny-mushroom-x86_64.AppImage        (the Linux app as one file, plus
+#     shiny-mushroom-x86_64.AppImage.zsync,  the delta-update index it points at)
+#   - shiny-mushroom-mac-arm64.zip          (macOS .app bundle, Apple Silicon)
+#   - shiny-mushroom-mac-intel.zip          (macOS .app bundle, Intel)
+#   - mesen-core-source-*-patched.tar.gz    (the bundled core's source, GPL s.6)
 # The release body is the matching `## v<version>` section of CHANGELOG.md
 # (auto-generated commit notes are appended; if the section is missing, the
 # release falls back to the auto notes alone).
+#
+# The build itself is NOT described here: `packaging/build.py` holds the whole
+# recipe -- the PyInstaller flags, bundling the emulator core, the per-platform
+# assembler and icon, bundling LICENSE and THIRD-PARTY.md with this run's
+# provenance, the macOS minimum-version stamp and re-sign, the archive and the
+# AppImage -- and each runner just calls it. A local run of the same script
+# builds exactly what a release ships, so build changes go in that script, not
+# in this file.
 #
 # Only the editor is published. The disassembly is source and stays source: it
 # is built from the ROM the person running it already owns, and nothing here
@@ -16,14 +27,21 @@ name: Release
 #
 # This workflow runs in the mirror repository, which `mirror.py` publishes to
 # from the development repository one commit per release, tag included. Both
-# repositories hold this file; the `if:` guards on each job below are what keep
-# the development one from building and publishing a second copy.
+# repositories hold this file and mesen-core.yml, which it calls; the `if:`
+# guards on each job below are what keep the development one from building and
+# publishing a second copy.
 #
-# Structure mirrors the CI workflow: a per-OS `build` matrix always uploads its
-# artifact to the run; a single `release` job (tag push only) downloads them all
-# and publishes ONE release, so the OS builds never race to create it. A manual
-# run (workflow_dispatch) runs only the build matrix - handy for testing the
-# build without publishing anything.
+# Structure: `core` builds the Mesen core for every platform from the pin and
+# the patches at this commit (mesen-core.yml, called); a per-OS `build` matrix
+# freezes the app around its platform's core and uploads its artifacts to the
+# run; a single `release` job (tag push only) downloads them all and publishes
+# ONE release, so the OS builds never race to create it. No core is committed:
+# every release ships cores built in its own run. A manual run
+# (workflow_dispatch) runs the core and the build matrix only - handy for
+# testing the build without publishing anything.
+#
+# No test run gates this: a tag publishes whatever its commit holds, so both
+# suites and `smw check --all` are run locally before `release.sh`.
 
 on:
   push:
@@ -35,8 +53,14 @@ permissions:
   contents: write
 
 jobs:
+  # Guarded as `build` is, and for the same reason.
+  core:
+    if: github.repository == 'YoriKv/shiny-mushroom' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/mesen-core.yml
+
   build:
     name: build (${{ matrix.os }})
+    needs: core
     # Only the mirror releases. This file is published verbatim into the mirror
     # repository by mirror.py, so both repositories carry it and both see the
     # release tag -- in the development repository that tag is a record of what
@@ -51,52 +75,36 @@ jobs:
         include:
           - os: windows-latest
             asset: shiny-mushroom-win
-            # PowerShell: zip the onedir output folder.
-            package: Compress-Archive -Path dist/shiny-mushroom/* -DestinationPath dist/shiny-mushroom-win.zip
-            artifact: dist/shiny-mushroom-win.zip
-            # Embedded into the .exe and shown in Explorer/taskbar.
-            icon: --icon packaging/shiny-mushroom.ico
             core: windows-x64
-            lib: MesenCore.dll
-            sep: ';'
-            asar: --add-binary "smw/asar.exe;."
+          # The Linux floor is the core's, not this runner's: the core is built
+          # on ubuntu-latest by the `core` job and needs that glibc, so building
+          # the app on an older image would lower nothing.
           - os: ubuntu-latest
             asset: shiny-mushroom-linux
-            package: tar -czf dist/shiny-mushroom-linux.tar.gz -C dist shiny-mushroom
-            artifact: dist/shiny-mushroom-linux.tar.gz
-            # Linux has no build-time icon; the app sets its window icon at runtime.
-            icon: ""
             core: linux-x64
-            lib: MesenCore.so
-            sep: ':'
-            asar: --add-binary "smw/asar:."
+            flags: --appimage
           # Two native macOS builds. uv's Python is single-arch, so PyInstaller
           # cannot emit a universal2 app - instead each architecture builds on
           # its own runner. macos-latest is Apple Silicon; macos-15-intel is
-          # GitHub's last x86_64 image.
+          # GitHub's last x86_64 image. build.py tells the two apart by the
+          # machine it runs on and names the archive to match.
           - os: macos-latest
             asset: shiny-mushroom-mac-arm64
-            # --windowed produces shiny_mushroom.app; ditto preserves the bundle bits.
-            package: ditto -c -k --keepParent dist/shiny-mushroom.app dist/shiny-mushroom-mac-arm64.zip
-            artifact: dist/shiny-mushroom-mac-arm64.zip
-            # Baked into the app's Info.plist and shown in the Dock/Finder.
-            icon: --icon packaging/shiny-mushroom.icns
             core: macos-arm64
-            lib: MesenCore.dylib
-            sep: ':'
-            asar: --add-binary "smw/asar-macos:."
           - os: macos-15-intel
             asset: shiny-mushroom-mac-intel
-            package: ditto -c -k --keepParent dist/shiny-mushroom.app dist/shiny-mushroom-mac-intel.zip
-            artifact: dist/shiny-mushroom-mac-intel.zip
-            icon: --icon packaging/shiny-mushroom.icns
             core: macos-x64
-            lib: MesenCore.dylib
-            sep: ':'
-            asar: --add-binary "smw/asar-macos:."
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+
+      # Where build.py takes it from: mesen-cores/<os>-<arch>/, the library and
+      # its provenance.json. build.py stops if it is not there.
+      - name: Download the Mesen core
+        uses: actions/download-artifact@v4
+        with:
+          name: mesen-core-${{ matrix.core }}
+          path: mesen-cores/${{ matrix.core }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -105,152 +113,77 @@ jobs:
 
       # PySide6 links a handful of system libraries the Linux runner does not
       # ship by default; PyInstaller must find them at build time to bundle them.
+      # A library it cannot find is only a warning, and the app then fails on
+      # any machine that lacks it too. The libxcb-* set is what Qt's X11 plugin
+      # will not load without, and stock desktops miss some of it (libxcb-cursor0
+      # most often). libsdl2-2.0-0 is what the core links, and brings the audio
+      # and X11 libraries it links through. desktop-file-utils and appstream are
+      # for appimagetool, which validates the desktop file and the AppStream
+      # metadata with them.
       - name: Install Qt runtime libs (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+            libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 \
+            libfontconfig1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xinerama0 libxcb-xkb1 libsdl2-2.0-0 \
+            desktop-file-utils appstream
+
+      # SDL2 is linked by the macOS core, which is built against Homebrew's;
+      # PyInstaller bundles it only if it can find it there.
+      - name: Install the core's runtime libs (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sdl2
+
+      # build.py never downloads anything, so the AppImage tool is put on PATH
+      # here. Pinned rather than "continuous", so a release is never built by
+      # an appimagetool nobody has tried yet. It is itself an AppImage; build.py
+      # runs it with APPIMAGE_EXTRACT_AND_RUN, since the runner has no FUSE.
+      - name: Install appimagetool (Linux)
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGETOOL_VERSION: '1.9.1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Sync dependencies
         run: uv sync --frozen
 
-      # The emulator core is moved out of the package before PyInstaller runs,
-      # for two reasons.
-      #
-      # It must be added with --add-binary, not collected as data. --collect-data
-      # silently drops it on Linux (`.so` is a Python extension suffix, so
-      # collect_data_files excludes `**/*.so` and no flag overrides that), and
-      # even where it is collected, data files get no dependency analysis. The
-      # core links SDL2, X11, ALSA, PulseAudio and libsamplerate at load time --
-      # never called, since the editor initialises it with NULL window handles,
-      # but the dynamic loader resolves them anyway. --add-binary pulls that
-      # chain into the bundle; --add-data would ship a library that cannot load
-      # on a machine without them.
-      #
-      # And moving it means only this platform's core ships. Left in place,
-      # --collect-data would sweep all four in and put ~30 MB of other people's
-      # architectures in every download.
-      - name: Stage the emulator core
-        shell: bash
-        run: |
-          source_dir="editor/shiny_mushroom/resources/mesen/${{ matrix.core }}"
-          if [ ! -f "$source_dir/${{ matrix.lib }}" ]; then
-            echo "::error::no vendored core at $source_dir/${{ matrix.lib }}. Run the"\
-                 "'Mesen core' workflow, download mesen-cores-all and commit it."
-            exit 1
-          fi
-          mkdir -p corestage
-          cp "$source_dir"/* corestage/
-          rm -rf editor/shiny_mushroom/resources/mesen
-          ls -la corestage
-
-      # --windowed: no console window on Win/macOS (a no-op on Linux). PySide6's
-      # bundled PyInstaller hooks pull in the Qt plugins automatically.
-      # --collect-data: PyInstaller only follows imports, so the package's data
-      # files (shiny_mushroom/resources) must be collected explicitly or the frozen
-      # app starts without its icon. The core is added separately above.
-      # pyinstaller is pulled in ephemerally with --with so it need not live in
-      # the dev dependency group / uv.lock.
-      #
-      # **The disassembly ships with the app, and so does the assembler.** The
-      # editor does not open a ROM: it assembles one, out of `smw/src` and the
-      # assets extracted from the person's own cartridge, every time a project
-      # is built. So `asar`, `src/` and `vendor/` are runtime inputs and not
-      # build-time ones, and without them a frozen app installs, starts, and
-      # fails at the first thing it is for.
-      #
-      # They land at the bundle root because that is where `smw_tools` looks:
-      # `paths.WORK_ROOT` is `Path(__file__).parent.parent`, which in a frozen
-      # app resolves to sys._MEIPASS -- so `src`, `vendor` and the assembler go
-      # in beside the collected packages, exactly as they sit beside `smw_tools`
-      # in a checkout, and every path derived from WORK_ROOT resolves unchanged.
-      # asar comes in with --add-binary rather than --add-data for the execute
-      # bit, which a data file does not keep.
-      #
-      # One assembler per leg, named in the matrix: the Windows PE, the Linux
-      # ELF, and for both Mac runners the universal Mach-O, which carries
-      # x86_64 and arm64 in the one file.
+      # Through `uv run` so the one spelling works on every runner image (the
+      # bare interpreter is `python` on Windows and `python3` elsewhere).
+      # build.py itself needs only the standard library and uv.
       - name: Build app
-        run: >
-          uv run --with pyinstaller pyinstaller
-          --name shiny-mushroom --windowed --noconfirm
-          --add-binary "corestage/${{ matrix.lib }}${{ matrix.sep }}shiny_mushroom/resources/mesen/${{ matrix.core }}"
-          --add-data "corestage/provenance.json${{ matrix.sep }}shiny_mushroom/resources/mesen/${{ matrix.core }}"
-          ${{ matrix.asar }}
-          --add-data "smw/src${{ matrix.sep }}src"
-          --add-data "smw/vendor${{ matrix.sep }}vendor"
-          --add-data "smw/asar-licenses${{ matrix.sep }}asar-licenses"
-          --collect-data shiny_mushroom
-          ${{ matrix.icon }}
-          editor/shiny_mushroom/__main__.py
-
-      # The GPL requires every binary we hand out to carry a copy of the licence,
-      # so drop LICENSE into the build before it is packaged: alongside the
-      # executable for the onedir builds, in Resources/ for the macOS bundle.
-      # Must run before the macOS re-sign below - adding a file to a signed
-      # bundle invalidates its signature.
-      - name: Bundle the licence
         shell: bash
-        run: |
-          # THIRD-PARTY.md travels with LICENSE because it is doing a different
-          # job: LICENSE is the terms, THIRD-PARTY.md is the "clear directions
-          # next to the object code" that GPLv3 section 6d asks for when the
-          # corresponding source for a bundled component - the Mesen core -
-          # lives in someone else's repository. Shipping the terms without the
-          # directions would leave a release that bundles a core incomplete.
-          if [ -d dist/shiny-mushroom.app ]; then
-            target=dist/shiny-mushroom.app/Contents/Resources
-          else
-            target=dist/shiny-mushroom
-          fi
-          cp LICENSE THIRD-PARTY.md "$target/"
-
-          # Stamp where this build came from. The checkout has no fixed remote,
-          # so the URL cannot be written into the file by hand without guessing
-          # it -- and a wrong source URL in a licence notice is worse than none.
-          # Appending is portable across all three runners; sed -i is not.
-          {
-            echo
-            echo "## This release"
-            echo
-            echo "- Source: ${{ github.server_url }}/${{ github.repository }}"
-            echo "- Revision: \`${{ github.sha }}\`"
-            echo "- Built: ${{ github.ref_name }}"
-          } >> "$target/THIRD-PARTY.md"
-
-      # PyInstaller stamps LSMinimumSystemVersion from the build Python's own
-      # deployment target (e.g. 11.0 on arm64), but the app's real floor is Qt's:
-      # PySide6 6.10+ wheels are macosx_13_0. Stamp the honest minimum so older
-      # systems get a clear "requires macOS 13" dialog instead of a launch crash,
-      # then re-sign - editing Info.plist invalidates the ad-hoc signature
-      # PyInstaller applied, and arm64 refuses unsigned binaries.
-      - name: Stamp minimum macOS version
-        if: runner.os == 'macOS'
-        run: |
-          PLIST=dist/shiny-mushroom.app/Contents/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 13.0" "$PLIST" \
-            || /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
-          codesign --force --deep --sign - dist/shiny-mushroom.app
-
-      # Split by OS: the `shell` key takes no expressions, so it cannot be picked
-      # with ${{ runner.os … }}. `if:` does allow the runner context, and only the
-      # matching step runs. Windows packages with PowerShell, the rest with bash.
-      - name: Package artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ${{ matrix.package }}
-
-      - name: Package artifact (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: ${{ matrix.package }}
+        run: uv run --frozen python packaging/build.py --archive ${{ matrix.flags }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.artifact }}
+          path: |
+            dist/shiny-mushroom-*.zip
+            dist/shiny-mushroom-*.tar.gz
+          # A packaging step that produced nothing must fail the build here,
+          # not surface as a release with an asset missing.
+          if-no-files-found: error
+
+      # Its own upload, so a Linux leg that skipped the AppImage fails here
+      # rather than passing on the strength of the tarball alone.
+      - name: Upload AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shiny-mushroom-appimage
+          path: |
+            dist/shiny-mushroom-*.AppImage
+            dist/shiny-mushroom-*.AppImage.zsync
+          if-no-files-found: error
 
   release:
     # Tag push on the mirror only: gather all OS builds and publish a single
@@ -261,33 +194,25 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The app archives only: the run also holds the core artifacts the `core`
+      # job uploaded, which are not release assets.
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: shiny-mushroom-*
           path: artifacts
 
       # GPLv3 section 6d lets the corresponding source for a bundled component
       # sit on a third-party server, but upstream can delete a tag or force-push
       # and then our directions point at nothing. Attaching the source to the
       # same release as the binary makes the obligation self-contained and
-      # immune to that.
-      #
-      # Only when a core is actually bundled: shipping 25 MB of emulator source
-      # beside a release that contains no emulator would be misleading, and the
-      # check means nobody has to remember to turn this on when the first core
-      # is vendored.
+      # immune to that. Every release bundles a core -- build.py refuses to
+      # freeze without one, and `core` built them from this checkout's pin and
+      # patches -- so this always runs.
       - name: Attach the Mesen core source
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          cores=(editor/shiny_mushroom/resources/mesen/*/MesenCore.*)
-          if [ ${#cores[@]} -eq 0 ]; then
-            echo "No vendored core in this release; skipping the source archive."
-            exit 0
-          fi
-          echo "Bundled cores: ${cores[*]}"
-
           repo=$(python3 -c "import json;print(json.load(open('packaging/mesen-pin.json'))['repository'])")
           ref=$(python3 -c "import json;print(json.load(open('packaging/mesen-pin.json'))['ref'])")
           commit=$(python3 -c "import json;print(json.load(open('packaging/mesen-pin.json'))['commit'])")

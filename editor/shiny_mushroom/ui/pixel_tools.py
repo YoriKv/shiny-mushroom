@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 from shiny_mushroom import pixel_edit
 from shiny_mushroom.ui.icon_font import palette_icon
 from shiny_mushroom.ui.icons import Icon
+from shiny_mushroom.ui.theme import follow_theme
 from shiny_mushroom.ui.tips import wrap_tip
 
 #: A tool button's side, and the face drawn inside it.
@@ -208,6 +209,7 @@ class ToolRail(QWidget):
             layout.addWidget(button)
             self._buttons[spec.tool] = button
         self._bake()
+        follow_theme(self, self._bake, scale=True)
 
     def _pick(self, tool: Tool) -> None:
         self.tool_selected.emit(tool)
@@ -224,14 +226,6 @@ class ToolRail(QWidget):
         button = self._buttons[tool]
         if not button.isChecked():
             button.setChecked(True)
-
-    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
-        super().changeEvent(event)
-        if event.type() in (
-            QEvent.Type.PaletteChange,
-            QEvent.Type.DevicePixelRatioChange,
-        ):
-            self._bake()
 
     def _bake(self) -> None:
         """Draw every face in the palette's ink at the screen's ratio -- both

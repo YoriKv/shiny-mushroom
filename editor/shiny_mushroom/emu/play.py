@@ -64,10 +64,12 @@ from shiny_mushroom.addresses import (
     MOSAIC_MIRROR,
 )
 from shiny_mushroom.brk import BrkReport
+from shiny_mushroom.cart_image import level_request_bytes
 from shiny_mushroom.emu.core import MASTER_VOLUME, ControllerState, MemoryType
 from shiny_mushroom.emu.loading import retry_load
 from shiny_mushroom.emu.smw import CartSession
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.overworld_geometry import NO_EVENT
 from shiny_mushroom.overworld_snapshot import (
     CURRENT_CHARACTER,
     MODE_OVERWORLD,
@@ -81,7 +83,6 @@ from shiny_mushroom.overworld_snapshot import (
     OW_LEVEL_TILE_SETTINGS,
     OW_MARIO_GRID_X,
     OW_MARIO_GRID_Y,
-    OW_NO_EVENT,
     OW_PROCESS,
     OW_SAVE_BUFFER,
     OW_TRANSLEVELS,
@@ -94,7 +95,7 @@ from shiny_mushroom.play_request import (
     PlayerState,
     PlayOptions,
 )
-from shiny_mushroom.rom_patches import level_request_bytes, patches_reach_title_load
+from shiny_mushroom.rom_patches import patches_reach_title_load
 
 _log = logging.getLogger(__name__)
 
@@ -134,9 +135,10 @@ FADE_OUT_MOSAIC = 0xF0
 #: under two frame periods: long enough that the next frame lands inside the
 #: wait even through the scheduling jitter a frame's arrival carries
 #: (measured p95 ~27 ms on a loaded host), short enough that a paused or
-#: static screen still heartbeats status -- and short enough to bound the
-#: one cost a long poll has, which is that a button change arriving while a
-#: reply is held waits for it to return.
+#: static screen still heartbeats status. Buttons do not wait on it: they
+#: arrive on the worker's reading thread and land the moment they are read
+#: (:meth:`PlaySession.set_buttons`), so what the bound costs is only how late
+#: a *pause* can be.
 FRAME_WAIT = 0.03
 
 
@@ -247,6 +249,10 @@ class PlaySession(CartSession):
     )
 
     _buttons: Buttons = field(default=Buttons.NONE, init=False)
+    #: :meth:`set_buttons` is called from the worker's reading thread as a
+    #: press arrives and from the worker's own thread while a load pulses
+    #: Start, so the compare-and-write it does is under this.
+    _buttons_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _paused: bool = field(default=False, init=False)
 
     #: The ``BRK`` this run is stopped at, once it has been read off the
@@ -278,7 +284,7 @@ class PlaySession(CartSession):
             self.prepare()
         finally:
             self.core.set_volume(MASTER_VOLUME)
-        self.core.capture_video(self._receive)
+        self.core.capture_video(self._receive, on_frame_done=self._frame_done)
 
     # -- the exception handler ---------------------------------------------
 
@@ -331,7 +337,6 @@ class PlaySession(CartSession):
         way an edit that exists nowhere but the editor's memory gets tested.
         """
         options = options or PlayOptions()
-        self.prepare()
         # Raises for a level this path cannot express, before the machine is
         # asked to do anything with it.
         level_request_bytes(level)
@@ -698,7 +703,7 @@ class PlaySession(CartSession):
                 where.offset(where.overworld_level_events) + translevel,
             )
             settings = read(*where.at(OW_LEVEL_TILE_SETTINGS + translevel))
-            if event == OW_NO_EVENT:
+            if event == NO_EVENT:
                 # No event to replay, so beating it twice would show nothing.
                 if settings & 0x80:
                     return {"done": False, "message": "already beaten"}
@@ -804,14 +809,12 @@ class PlaySession(CartSession):
         calling whether or not anything moved -- every device frame while the
         game runs, about 30 a second while it is paused -- and without this a
         window sitting on a paused game would be handed a quarter of a
-        megabyte thirty times a second to draw the same picture. The
-        ``presented`` counter deliberately counts *before* that dedupe: it is
-        the emulator's own delivery rate, which is what the frame-rate
-        readout reports -- see :meth:`presented`.
+        megabyte thirty times a second to draw the same picture. Nothing is
+        counted here: the renderer's calls are not the emulator's frames, and
+        :meth:`_frame_done` is.
         """
         checksum = zlib.crc32(pixels)
         with self._frame_lock:
-            self._presented += 1
             if self._latest is not None and checksum == self._checksum:
                 return
             self._checksum = checksum
@@ -819,13 +822,11 @@ class PlaySession(CartSession):
             self._latest = Frame(self._sequence, width, height, pixels)
             self._frame_lock.notify_all()
 
-    def frame(self, seen: int = 0) -> Frame | None:
-        """The newest picture, or ``None`` if ``seen`` is already it."""
+    def _frame_done(self) -> None:
+        """Count a frame the emulator finished. **Runs on Mesen's emulation
+        thread**, once per ``PpuFrameDone``."""
         with self._frame_lock:
-            latest = self._latest
-        if latest is None or latest.sequence == seen:
-            return None
-        return latest
+            self._presented += 1
 
     def await_frame(self, seen: int = 0, timeout: float = FRAME_WAIT) -> Frame | None:
         """The next picture that is not ``seen``, waited for.
@@ -852,15 +853,21 @@ class PlaySession(CartSession):
 
     @property
     def presented(self) -> int:
-        """How many frames the emulator has delivered, duplicates included.
+        """How many frames the emulator has finished, identical ones included.
 
-        The device rate, and deliberately not :attr:`Frame.sequence`'s
+        The machine's rate, and deliberately not :attr:`Frame.sequence`'s
         distinct-picture count: a frame the game lagged through and a static
-        menu both re-present the same picture, and a rate that dropped for
+        menu both draw the same picture again, and a rate that dropped for
         either read as the *emulator* faltering when it was the game --
         vanilla SMW loses ~7 frames a second to its own slowdown in ordinary
         play. This counts what the emulator produced; whether the game filled
         every frame is the game's business, visible in the picture itself.
+
+        Counted at ``PpuFrameDone`` rather than at the render callback, which
+        this once did: the render thread re-renders the old picture every
+        32 ms when no new one has come, so a count of its calls ran *above*
+        60 exactly while frames were late -- measured at 63 on a run that was
+        visibly stuttering.
         """
         with self._frame_lock:
             return self._presented
@@ -875,10 +882,11 @@ class PlaySession(CartSession):
         times a second to say the same thing.
         """
         held = Buttons(buttons)
-        if held == self._buttons:
-            return
-        self._buttons = held
-        self.core.set_buttons(controller_state(held))
+        with self._buttons_lock:
+            if held == self._buttons:
+                return
+            self._buttons = held
+            self.core.set_buttons(controller_state(held))
 
     @property
     def paused(self) -> bool:

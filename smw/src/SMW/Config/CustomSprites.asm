@@ -211,10 +211,7 @@ endif
 ; slot at statuses $09 and up runs its main after the game's behaviour,
 ; and the second extra property byte's top bits reroute any status -- so
 ; every custom sprite needs the dispatch, declared status rows or none.
-!SMW_CustomSprites_StatusWanted #= !FALSE
-if !Define_SMW_CustomSprites == !TRUE
-	!SMW_CustomSprites_StatusWanted #= !TRUE
-endif
+!SMW_CustomSprites_StatusWanted #= !Define_SMW_CustomSprites
 
 ;#############################################################################################################
 ;# The tables, emitted from the declared rows.
@@ -276,13 +273,12 @@ macro SMW_CustomSprites_DispatchVanilla(table)
 	JMP.w [!RAM_SMW_Misc_ScratchRAM00]	; Into the game's routine
 endmacro
 
-; Read one custom rows table for the slot's true number: leaves A 16-bit
-; holding the row -- the routine's address in this bank, or zero -- with
-; XY 8-bit and the slot back in X, preserved through $03 because a long
-; read only indexes by X. Ends on the row's own compare, so the caller
-; branches on it directly.
-macro SMW_CustomSprites_Row(table)
-	LDA.l !RAM_SMW_CustomSprites_TrueSpriteID,x
+; Read one rows table for the number in A: leaves A 16-bit holding the row
+; -- the routine's address in this bank, or zero -- with XY 8-bit and X
+; back as it was, preserved through $03 because a long read only indexes
+; by X. Ends on the row's own compare, so the caller branches on it
+; directly.
+macro SMW_CustomSprites_RowOf(table)
 	STX.b !RAM_SMW_Misc_ScratchRAM03	; "Push" X
 	REP.b #$30			; AXY->16
 	AND.w #$00FF
@@ -292,6 +288,12 @@ macro SMW_CustomSprites_Row(table)
 	SEP.b #$10			; XY->8, A still 16
 	LDX.b !RAM_SMW_Misc_ScratchRAM03	; "Pull" X
 	CMP.w #$0000
+endmacro
+
+; The same row for the slot in X, by its true number.
+macro SMW_CustomSprites_Row(table)
+	LDA.l !RAM_SMW_CustomSprites_TrueSpriteID,x
+	%SMW_CustomSprites_RowOf(<table>)
 endmacro
 
 ; One custom status entry point, inside the status stub: run the true
@@ -318,15 +320,7 @@ endmacro
 macro SMW_CustomSprites_KindStub(kind, vanillatable, return)
 	CMP.b #!Define_SMW_CustomSprites_<kind>Count
 	BCC.b ?Vanilla
-	STX.b !RAM_SMW_Misc_ScratchRAM03	; "Push" X
-	REP.b #$30			; AXY->16
-	AND.w #$00FF
-	ASL				;\ Two bytes a row
-	TAX				;/
-	LDA.l SMW_CustomSprites_<kind>Rows,x
-	SEP.b #$10			; XY->8, A still 16
-	LDX.b !RAM_SMW_Misc_ScratchRAM03	; "Pull" X
-	CMP.w #$0000
+	%SMW_CustomSprites_RowOf(SMW_CustomSprites_<kind>Rows)
 	BEQ.b ?None
 	JSR.w SMW_CustomSprites_Call
 	JML.l <return>
@@ -868,7 +862,6 @@ macro SMW_PlaceCustomSpriteData()
 if !Define_SMW_CustomSprites == !TRUE
 SMW_CustomSprites_Data:
 	incsrc "code/sprites/custom-sprites-data.asm"
-	assert (pc()>>$10) == !Define_SMW_SpriteBank, "A custom sprite's file left the sprite bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/sprites/."
-	assert pc() <= !Loc_SMW_SpriteBank_End, "The custom sprites' code has outgrown the sprite bank: less fits in it than the editor was told. Check code/sprites/."
+	%SMW_AssertCodeInBank(!Define_SMW_SpriteBank, !Loc_SMW_SpriteBank_End, sprite, "A custom sprite's file", "The custom sprites' code", code/sprites/)
 endif
 endmacro

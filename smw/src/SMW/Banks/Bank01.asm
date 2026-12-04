@@ -2088,9 +2088,16 @@ Bank01:
 	LDA.b !RAM_SMW_NorSpr_YPosLo_x
 	CLC
 	ADC.b #$50			; | if the sprite has gone off the bottom of the level...
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteBottom	;\ ...past the level's own height (Config/LevelDimensions.asm)
+	NOP					;|
+	NOP					;|
+	NOP					;/
+else
 	LDA.w !RAM_SMW_NorSpr_YPosHi,x	; | (if adding 0x50 to the sprite y position would make the high byte >= 2)
 	ADC.b #$00
 	CMP.b #$02
+endif
 	BPL.b .EraseSprite		; /    ...erase the sprite
 	LDA.w !RAM_SMW_NorSpr_PropertyBits167A,x	; \ if "process offscreen" flag is set, return
 	AND.b #!Define_SMW_NorSpr_167AProp_TrackWhenOffScreen
@@ -4260,7 +4267,12 @@ CODE_0194BF:
 	STA.b !RAM_SMW_Misc_ScratchRAM0D	;/
 	REP.b #$20			; A->16
 	LDA.b !RAM_SMW_Misc_ScratchRAM0C	;\The position past the bottom of the horizontal level (past the bottom subscreen boundary).
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.b !RAM_SMW_LevelDimensions_Height	;\ The level's own bottom (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	CMP.w #$01B0			;/
+endif
 	SEP.b #$20			; A->8
 	BCS.b CODE_0194B4		;>If exceed (outside the level), treat as of there are no blocks exist there
 	LDA.b !RAM_SMW_NorSpr_XPosLo_x	;\Set clipping points (x pos) in $0A
@@ -4282,18 +4294,34 @@ CODE_0194BF:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00	;>Set some bits by x position high byte
 	STA.b !RAM_SMW_Misc_ScratchRAM00	;>Store to $00
 	LDX.b !RAM_SMW_Misc_ScratchRAM0B	;>Add by $0B (x position high byte)
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x	;>Low byte map16 pointers
+endif
 	LDY.w !RAM_SMW_Misc_ScratchRAM7E185E	;>Tile generation RAM
 	BEQ.b CODE_01950D		;>If zero, branch
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x	;>Replace with another set of tables
+endif
 CODE_01950D:
 	CLC				;\Table add by y pos (equivalent to adding index by #$10 on the $C800s index)
 	ADC.b !RAM_SMW_Misc_ScratchRAM00	;|
 	STA.b !RAM_SMW_Misc_ScratchRAM05	;/
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x	;>Load pointer table
+endif
 	LDY.w !RAM_SMW_Misc_ScratchRAM7E185E	;\If tile generation RAM zero, branch
 	BEQ.b CODE_01951F		;/
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x	;>Replace with another set of tables
+endif
 CODE_01951F:
 	ADC.b !RAM_SMW_Misc_ScratchRAM0D	;>Add by Y pos high byte
 	STA.b !RAM_SMW_Misc_ScratchRAM06	;>And store to $06
@@ -17855,9 +17883,17 @@ CODE_01D977:
 	PLA
 	LDX.b !RAM_SMW_Misc_ScratchRAM03
 	CLC
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	ADC.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	STA.b !RAM_SMW_Misc_ScratchRAM05
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	ADC.b !RAM_SMW_Misc_ScratchRAM01
 	STA.b !RAM_SMW_Misc_ScratchRAM06
 CODE_01D989:

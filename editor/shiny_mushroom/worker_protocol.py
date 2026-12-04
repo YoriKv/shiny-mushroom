@@ -25,8 +25,10 @@ naming the framing must not mean naming a core.
 
 from __future__ import annotations
 
+import base64
 import json
 import struct
+from collections.abc import Mapping, Sequence
 from typing import Any, BinaryIO
 
 _LENGTH = struct.Struct(">I")
@@ -41,11 +43,13 @@ _LENGTH = struct.Struct(">I")
 #: state and a RuntimeWarning saying so.
 WORKER_FLAG = "--emu-worker"
 
-#: What a worker is asked to be when it opens a ROM, and therefore what kind of
-#: core it builds: ``render`` has no renderer, no sound and no input at all,
-#: ``play`` has a software renderer and a sound device. Mesen keeps its emulator
-#: in a file-scope singleton, so this is settled once per process rather than
-#: per request -- which is why testing a level is a second worker.
+#: What a worker is asked to be when it opens, and therefore what kind of core
+#: it builds: ``render`` has no renderer, no sound and no input at all,
+#: ``play`` has a software renderer and a sound device, and ``audition`` has a
+#: sound device alone -- it opens no cartridge, and plays the ``.spc`` files it
+#: is handed one at a time. Mesen keeps its emulator in a file-scope singleton,
+#: so this is settled once per process rather than per request -- which is why
+#: testing a level is a second worker and hearing a song a third.
 #:
 #: Here rather than in :mod:`shiny_mushroom.emu.worker` for the same reason
 #: :data:`WORKER_FLAG` is: both ends need them, and the parent reaching into the
@@ -53,6 +57,7 @@ WORKER_FLAG = "--emu-worker"
 #: built around.
 MODE_RENDER = "render"
 MODE_PLAY = "play"
+MODE_AUDITION = "audition"
 
 #: Refuse absurd headers rather than allocating on a corrupt or desynchronised
 #: stream. Headers are a few hundred bytes.
@@ -143,3 +148,44 @@ def _read_exactly(stream: BinaryIO, count: int) -> bytes:
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
+
+
+def encode_patches(patches: Mapping[int, bytes] | None) -> dict[str, str]:
+    """ROM patches as a request's ``patches`` value: image offset to bytes,
+    JSON-shaped. A request is a header alone, so the bytes ride it as base64.
+    """
+    return {
+        str(offset): base64.b64encode(data).decode()
+        for offset, data in (patches or {}).items()
+    }
+
+
+def decode_patches(encoded: Mapping[str, str]) -> dict[int, bytes]:
+    """The patches :func:`encode_patches` wrote, back as offset to bytes."""
+    return {int(offset): base64.b64decode(data) for offset, data in encoded.items()}
+
+
+def flat_blobs(snapshot: object, fields: Sequence[str]) -> list[bytes]:
+    """A snapshot's ``fields``, as the flat list of blobs the framing carries.
+
+    A field that is a tuple of equal-length tables travels as their
+    concatenation: the framing carries a flat list and not a nested one, and
+    the far side divides by a count it already has -- :func:`split_blob` --
+    rather than being told where the cuts are.
+    """
+    blobs = []
+    for name in fields:
+        value = getattr(snapshot, name)
+        blobs.append(b"".join(value) if isinstance(value, tuple) else value)
+    return blobs
+
+
+def split_blob(blob: bytes, parts: int) -> tuple[bytes, ...]:
+    """``blob`` as ``parts`` equal slices, or nothing if it is empty.
+
+    What :func:`flat_blobs`' concatenation is undone with.
+    """
+    if not blob:
+        return ()
+    size = len(blob) // parts
+    return tuple(blob[n * size : (n + 1) * size] for n in range(parts))

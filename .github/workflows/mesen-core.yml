@@ -1,0 +1,168 @@
+name: Mesen core
+
+# Builds the emulator core the editor drives, for every platform we ship, from
+# the one commit packaging/mesen-pin.json names, with packaging/mesen-patches/
+# applied.
+#
+# The editor calls MesenCore through Mesen's internal C++/C# boundary rather
+# than a public API, so the cores it ships must all come from one known commit -
+# a mixed set would mean the memory layout differs between platforms with no
+# diagnostic when it does. That is what this workflow exists to guarantee, and
+# why the pin file is the only place a version is written down.
+#
+# It is the first stage of the Release workflow (workflow_call), which freezes
+# each platform's app around the core built here in the same run, so a release
+# always ships cores built from the pin and the patches at the released commit.
+# No core is committed anywhere.
+#
+# On its own it runs on demand only (Actions > Mesen core > Run workflow, or
+# `gh workflow run mesen-core.yml`): run it after changing the pin, a patch or
+# the build script, because a patch that no longer applies or builds on one
+# platform is otherwise first found by the release. Each job uploads
+# mesen-core-<os>-<arch>; mesen-cores-all holds every platform as <os>-<arch>/
+# folders, which unzip into mesen-cores/ at the repository root -- where
+# packaging/build.py and the editor look for them.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One platform failing should not hide whether the others work: a broken
+      # macOS toolchain is worth knowing about at the same time as everything
+      # else, not one run later.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          # Two native macOS builds, matching the two apps the release workflow
+          # produces. lipo could merge them, but each app only ever loads one,
+          # and a fat library would double the size of both.
+          - os: macos-latest
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x64
+          - os: windows-latest
+            platform: windows-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pin
+        id: pin
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          pin = json.load(open("packaging/mesen-pin.json"))
+          print("repository=" + pin["repository"].removeprefix("https://github.com/"))
+          print("commit=" + pin["commit"])
+          PY
+
+      # By commit, not by tag: a tag can be moved, a commit cannot, and the
+      # release attaches the source of exactly this commit. The build script
+      # refuses a --source checkout that is not at the pinned commit.
+      - name: Check out MesenCE at the pin
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: mesen-source
+
+      # SDL2 is a link-time dependency of the core. It is never called - the
+      # editor initialises with NULL window handles, which constructs no
+      # renderer, sound manager or key manager - but the makefile links it and
+      # -Wl,-z,defs makes an unresolved symbol a build failure.
+      #
+      # clang because the build script takes it whenever it is installed and
+      # falls back to gcc otherwise, and gcc's core costs half as much again in
+      # CPU per emulated frame. The runner image does not promise clang.
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libsdl2-dev libx11-dev
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sdl2
+
+      # The makefile is POSIX-only; on Windows the same library is the output of
+      # the InteropDLL project, so the build needs MSBuild on PATH.
+      - name: Set up MSBuild (Windows)
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+
+      # The build script and the ctypes binding it smoke-tests import nothing
+      # beyond the standard library and each other, so the runner's own Python
+      # is enough - no uv, no project sync, nothing to install. The script puts
+      # both source trees on the path itself; test_packaging.py holds that true.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Relative paths on purpose. A run step starts in the workspace, so they
+      # resolve there on every runner -- and an absolute ${{ github.workspace }}
+      # would not survive the trip: on Windows it is D:\a\repo\repo, and bash
+      # treats those backslashes as escapes.
+      - name: Build the core
+        shell: bash
+        run: >
+          python packaging/build_mesen_core.py
+          --source mesen-source
+          --output out
+
+      # The build script already loaded the library and read its version, which
+      # is the real check. This only proves the artifact contains what the
+      # provenance says it does.
+      - name: Show what was built
+        shell: bash
+        run: |
+          ls -la out/${{ matrix.platform }}
+          cat out/${{ matrix.platform }}/provenance.json
+
+      # The name the Release workflow's build legs download by.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesen-core-${{ matrix.platform }}
+          path: out/${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 30
+
+  # Every platform that built, in one download that unzips into mesen-cores/.
+  bundle:
+    name: bundle
+    needs: build
+    # Whatever built, even when one platform failed.
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mesen-core-*
+          path: cores
+
+      - name: Lay the set out as mesen-cores/<os>-<arch>/
+        run: |
+          mkdir -p mesen-cores
+          for dir in cores/mesen-core-*; do
+            platform="${dir#cores/mesen-core-}"
+            mkdir -p "mesen-cores/$platform"
+            cp -r "$dir"/. "mesen-cores/$platform/"
+          done
+          find mesen-cores -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesen-cores-all
+          path: mesen-cores
+          if-no-files-found: error
+          retention-days: 30

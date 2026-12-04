@@ -428,8 +428,8 @@ SFX_INSTRUMENTS = 19
 #: The two pointer tables in the sound effect bank, in the order they are
 #: written, with the mailbox each answers and how many entries it has.
 SFX_TABLES = (
-    (0x7E1DFC, 52),
-    (0x7E1DF9, 42),
+    (SFX_PORTS[2], 52),
+    (SFX_PORTS[0], 42),
 )
 
 #: The three commands a sound effect stream has, and how many bytes follow

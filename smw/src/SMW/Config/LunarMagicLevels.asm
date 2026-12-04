@@ -1,89 +1,108 @@
 includeonce
 
 ;#############################################################################################################
-;# Lunar Magic level compatibility: the four bytes Lunar Magic adds to a
-;# level's secondary header, and the Layer 2 scroll settings they carry.
+;# Lunar Magic level compatibility: every arrival placed from one table, a
+;# level's Layer 2 scroll settings, and its background and sprite spawn
+;# settings.
 ;#
-;# Lunar Magic extends the secondary header by four bytes per level, kept in
-;# four $200-byte tables of its own and carried in a level container's
-;# level-information slot. Setting !Define_SMW_LunarMagicLevels to !TRUE
-;# gives this cartridge the same four tables, one fragment per byte under
-;# levels/properties/, emitted in sequence in the level bank behind the
-;# per-level code and ahead of the custom palettes (Config/LevelBank.asm):
+;# Lunar Magic describes where the player enters a level three times over --
+;# a level's main entrance across seven of its secondary-header bytes, a
+;# secondary entrance across six bytes of its own, a separate midway
+;# entrance across four more -- and the secondary entrance's six have a
+;# place for everything the other two say. Setting
+;# !Define_SMW_LunarMagicLevels to !TRUE gives this cartridge one table of
+;# such rows, levels/properties/arrivals.asm, and places the player by one
+;# row of it at every load:
 ;#
-;# - lunar-magic-entrance.asm, IWPXXtTT: the level is slippery, the level
-;#   is water, the main entrance is placed by the second method with XX its
-;#   high X bits, and the sprite spawn settings -- which are read by nothing
-;#   here yet.
+;#   the destination level's low byte
+;#   bbffyyyy  Layer 2's and Layer 1's starting camera height, the row
+;#   xxxSSSSS  the column, the screen
+;#   IPXXDAAA  slippery, placed at a tile, the column's high bits, the
+;#             destination's ninth bit, the entrance action
+;#   EFYYYYYY  an exit to the overworld, the camera offset's sign, the tile
+;#             row's high bits
+;#   RLW--...  the camera placed from the player, facing left, water
+;#
+;# Rows $000-$1FF are the secondary entrances, by entrance number; rows
+;# $200-$3FF each level's main entrance and rows $400-$5FF each level's
+;# midway row, both by level. A midway row is its screen alone -- the main
+;# entrance moved there, as the stock game has it -- unless bit 4 of its
+;# last byte gives the level a midway entrance of its own, which is then the
+;# row whole.
+;#
+;# **The stock tables' entrance bits are not what places the player.** The
+;# stock load still runs, and still reads the secondary header's and the
+;# secondary entrances' rows; this file's load stub then places the player,
+;# the camera, the entrance action and the midway screen again from the
+;# row, so nothing those bits say survives the load. What the secondary
+;# header still decides is the level's own: its Layer 2 scroll nibble, its
+;# Layer 3 setting, the no-Yoshi-intro flag and the two layout bits. A
+;# secondary entrance's destination is read from the row too, at the moment
+;# the stock load would have read its own table.
+;#
+;# Three more tables hold a level's own Lunar Magic settings, one byte per
+;# level each, a fragment per table under levels/properties/:
+;#
 ;# - lunar-magic-scroll.asm, SHCvvvvv: S says the level scrolls Layer 2 by
-;#   two settings rather than the header's pair, vvvvv the vertical one;
+;#   two settings rather than the header's pair, vvvvv the vertical one and
+;#   H the horizontal one's fifth bit, over the header's nibble;
 ;#   C is the tool's own auto-set-screens flag.
-;# - lunar-magic-entrance-y.asm, OFYYYYYY: O places the background relative
-;#   to Layer 1 rather than to its own height, F is the relative offset's
-;#   high bit, YYYYYY the second method's high Y bits.
-;# - lunar-magic-background.asm, RL-ooooo: R places the camera relative to
-;#   the player, L faces the player left, ooooo the background's height in
-;#   rows less one -- or its offset from Layer 1, where O is set.
+;# - lunar-magic-background.asm, O--ooooo: ooooo the background's height in
+;#   rows less one, or with O its offset from Layer 1 -- read where an
+;#   arrival places the camera from the player.
+;# - lunar-magic-spawn.asm, -----tTT: TT which vertical spawn window the
+;#   level's sprites keep to under Lunar Magic's sprite list format, handed
+;#   to the level dimensions' walker (Config/LevelDimensions.asm) at the
+;#   load, and t the smart-spawn flag, read by nothing here.
 ;#
-;# The entrance bits are the main entrance's. A level entered through a
-;# secondary entrance takes that entrance's own -- Lunar Magic keeps two
-;# tables per secondary entrance for them -- which this cartridge does not
-;# hold yet, so on that path the stock placement stands untouched.
+;# A level Lunar Magic has not touched is $20, $1A and $00 in those, and the
+;# shipped arrival rows are the stock tables' own entrances with none of
+;# Lunar Magic's flags, so the tables with nothing edited change nothing a
+;# stock level does -- but for one thing: a midway entrance lands on the
+;# level's own axis, where the stock game puts its screen on X even in a
+;# vertical level. No shipped level with a midway point is vertical.
 ;#
-;# Every row ships as Lunar Magic writes a level it has not touched --
-;# $00, $20, $00, $1A -- so the tables with nothing edited change nothing.
+;# **A midway entrance can be another level's.** Bit 3 of a midway row's
+;# last byte, beside bit 4, says the level's midway entrance is the level
+;# the row's destination names -- its low byte, and D its ninth bit -- and
+;# the load then starts over for that level, entering it by its own midway
+;# row. Once: a level redirected to is entered, wherever its own row points.
 ;#
-;# **Layer 2 scrolls as it does under Lunar Magic.** The stock game picks a
-;# horizontal and a vertical setting together, out of eight pairs the
-;# header's nibble indexes, and knows four values of each: none, constant,
-;# half and slow. Lunar Magic keeps the pair for a level whose S bit is
-;# clear -- with four more pairs in the nibble's upper half, which the two
-;# tables in SMW_SpecifySublevelToLoad gain under this define -- and for a
-;# level whose S bit is set takes the nibble whole as the horizontal setting
-;# and vvvvv as the vertical one. Either way a setting is one of thirty-two:
+;# **A screen exit and a secondary entrance can each name their own ninth
+;# bit.** The stock game takes a destination's ninth bit from the overworld
+;# map the player is on, so a level on the main map reaches levels and
+;# entrances $000-$0FF and one on a submap $100-$1FF. Lunar Magic lets both
+;# say otherwise. A screen exit's flag nibble is wush: with u set, h is the
+;# ninth bit of what the exit names -- the level, or with s the secondary
+;# entrance -- and with u clear the map's stands. A secondary entrance's
+;# row has D, the ninth bit of the level it loads, which is read for any
+;# row with something written in it; a blank row loads the level the stock
+;# game would, the entrance number's own half.
 ;#
-;#   $00  none: the layer stays where the load put it
-;#   $01  constant, 1:1               $05  1:8, Lunar Magic's medium 3
-;#   $02  1:2, medium                 $06  1:16, medium 4
-;#   $03  1:32, slow                  $07  1:64, slow 2
-;#   $04  1:4, medium 2               $08  6:5, fast
-;#   $09-$0F  none
-;#   $10-$15  the layer scrolls by itself, $40, $80, $100, $200, $300, $400
-;#            256ths of a pixel a frame, rightwards or downwards
-;#   $16-$1B  the same six, leftwards or upwards
-;#   $1C-$1F  the layer scrolls by itself at no speed
+;# Two things are carried and read by nothing yet: w on a screen exit with
+;# u, Lunar Magic's water flag for the level it leads to; and E, a secondary
+;# entrance that leaves for the overworld.
 ;#
-;# **The main entrance places as it does under Lunar Magic.** The second
-;# position method (P) puts the player at a tile rather than at one of the
-;# stock table's positions: the column is XXxxx, the header's three X bits
-;# under the two high ones, times sixteen; the row YYYYYYyyyy the same way,
-;# the header's four under the six high ones. The entrance screen the stock
-;# code wrote into the high byte stays: on a horizontal level the column's
-;# high bit is lost past the screen's sixteen and the row keeps YYYYYY, on
-;# a vertical level the reverse -- Lunar Magic hooks ahead of that store,
-;# and its tile-precise axis is the one the screen does not count along.
-;# Relative placement (R) starts
-;# the camera at the player's Y plus Fffbb, a signed offset in rows the
-;# header's FG/BG nibble and the F bit spell, rather than at the header's
-;# fixed height; and it starts Layer 2 either so that the bottom of a
-;# background ooooo+1 rows tall meets the bottom of the level when the
-;# camera is there, or, with O set, ooooo rows from Layer 1: $00-$0F that
-;# many rows down, $11-$1F counting back from $20, and $10 at the level's
-;# top outright, the wiki's "absolute 0". The two flags are the level's
-;# slippery (I) and water
-;# (W) flags, and L faces the player left and shoots them leftwards out of
-;# a pipe entrance.
-;#
-;# Six hooks give those their meaning, each exactly one JSL or JML over
+;# Nine hooks give those their meaning, each exactly one JSL or JML over
 ;# instructions of the same size, at the spots Lunar Magic hooks for its own:
 ;#
+;# - SMW_ExtendedObj00_ScreenExit (Banks/Bank0D.asm), the screen-exit
+;#   object's two stores: the exit's four flags are kept whole for its
+;#   screen, and the level's secondary flag is the one bit that says so.
+;# - SMW_SpecifySublevelToLoad (Banks/Bank05.asm, ahead of CODE_05D7D2),
+;#   where the overworld map becomes a destination's ninth bit: the exit's
+;#   own h is answered instead where its u says so.
+;# - SMW_SpecifySublevelToLoad (Banks/Bank05.asm, LM250Hijack_Expand05F800),
+;#   where the stock load reads a secondary entrance's destination: the
+;#   entrance's row is staged and its first byte returned instead.
 ;# - SMW_SpecifySublevelToLoad (Banks/Bank05.asm, CODE_05DA17), after the
-;#   stock load has taken the header's pair and placed the entrance: a level
-;#   with S set has its two settings written over the pair, one with P its
-;#   position rewritten, one with R its camera and Layer 2 placed.
+;#   stock load has taken the header's pair and placed the entrance: the
+;#   arrival's row is staged if it is not yet, the player is placed by it,
+;#   a level with S set has its two settings written over the pair, and an
+;#   arrival with R has its camera and Layer 2 placed.
 ;# - SMW_InitializeLevelRAM (Banks/Bank00.asm, LM000Hijack_JSLTo05DD00):
-;#   the slippery and water flags, where the stock init decides the same
-;#   from the entrance action.
+;#   the arrival's slippery and water flags, where the stock init decides
+;#   the same from the entrance action.
 ;# - SMW_GameMode11_LoadSublevel (Banks/Bank00.asm, CODE_00A796), the
 ;#   routine that fixes Layer 2's vertical offset from Layer 1 once per
 ;#   load: taken over whole, so the self-scrolling settings start their
@@ -114,9 +133,12 @@ includeonce
 ;# and is free while no such sprite is active: a level that has one keeps
 ;# the sprite and the setting is not stepped.
 ;#
-;# Every rule here was measured against a Lunar Magic 3.63 save running
-;# the same level: the tables edited, the level entered, the placement
-;# read back off work RAM, on both cartridges.
+;# Every rule of a main entrance's placement and of the scroll settings was
+;# measured against a Lunar Magic 3.63 save running the same level: the
+;# tables edited, the level entered, the placement read back off work RAM,
+;# on both cartridges. A secondary and a midway entrance are placed by the
+;# same code from the same row, and were measured against the main
+;# entrance's placement rather than against the tool's.
 ;#
 ;# The define needs a cartridge assembled at 1 MB or larger, which the
 ;# bank's reservation says rather than letting the image quietly double.
@@ -128,41 +150,65 @@ if defined("Define_SMW_LunarMagicLevels") == 0
 	!Define_SMW_LunarMagicLevels = !FALSE
 endif
 
-; The four tables, one byte per level each. What the whole block comes to
-; -- these and the stubs behind them -- is !Define_SMW_Block_LunarMagicLevels,
-; declared with every other block in Config/PackedRuns.asm because the
-; palettes behind it are read past the same figure and the editor prices
-; the bank against it. The placement asserts what it emitted against it.
+; The three per-level tables, one byte per level each, and the arrival
+; table, six bytes a row. What the whole block comes to -- these and the
+; stubs behind them -- is !Define_SMW_Block_LunarMagicLevels, declared with
+; every other block in Config/PackedRuns.asm because the palettes behind it
+; are read past the same figure and the editor prices the bank against it.
+; The placement asserts what it emitted against it.
 !Define_SMW_LunarMagicLevelsTableBytes	#= $0200
-!Define_SMW_LunarMagicLevelsTablesBytes	#= $0004*!Define_SMW_LunarMagicLevelsTableBytes
+!Define_SMW_LunarMagicLevelsTablesBytes	#= $0003*!Define_SMW_LunarMagicLevelsTableBytes
+
+; The arrival table: three kinds of $200 rows, six bytes a row.
+!Define_SMW_LunarMagicLevels_RowBytes		#= $0006
+!Define_SMW_LunarMagicLevels_SecondaryRow	#= $0000	;> by entrance number
+!Define_SMW_LunarMagicLevels_MainRow		#= $0200	;> by level
+!Define_SMW_LunarMagicLevels_MidwayRow		#= $0400	;> by level
+!Define_SMW_LunarMagicLevels_Rows		#= $0600
+!Define_SMW_LunarMagicLevelsArrivalBytes	#= !Define_SMW_LunarMagicLevels_Rows*!Define_SMW_LunarMagicLevels_RowBytes
+
+; A row's bits, by byte.
+!Define_SMW_LunarMagicLevels_Screen		= $1F	;> byte 2, SSSSS
+!Define_SMW_LunarMagicLevels_Slippery		= $80	;> byte 3, I
+!Define_SMW_LunarMagicLevels_Tile		= $40	;> byte 3, P: the entrance at a tile
+!Define_SMW_LunarMagicLevels_HighX		= $30	;> byte 3, XX: the tile column's high two bits
+!Define_SMW_LunarMagicLevels_Action		= $07	;> byte 3, AAA
+!Define_SMW_LunarMagicLevels_OffsetHigh		= $40	;> byte 4, F: the camera offset's sign
+!Define_SMW_LunarMagicLevels_HighY		= $3F	;> byte 4, YYYYYY: the tile row's high six bits
+!Define_SMW_LunarMagicLevels_Relative		= $80	;> byte 5, R: the camera from the player
+!Define_SMW_LunarMagicLevels_FaceLeft		= $40	;> byte 5, L
+!Define_SMW_LunarMagicLevels_Water		= $20	;> byte 5, W
+!Define_SMW_LunarMagicLevels_SeparateMidway	= $10	;> byte 5 of a midway row: an entrance of the level's own
+!Define_SMW_LunarMagicLevels_MidwayRedirect	= $08	;> byte 5 of a midway row: that entrance is another level's
+!Define_SMW_LunarMagicLevels_DestinationHigh	= $08	;> byte 3, D: the destination's ninth bit
+
+; A screen exit's flags, the low nibble of its second byte, wush.
+!Define_SMW_LunarMagicLevels_ExitHigh		= $01	;> h: the ninth bit, where u says it is the exit's own
+!Define_SMW_LunarMagicLevels_ExitSecondary	= $02	;> s: the exit names a secondary entrance
+!Define_SMW_LunarMagicLevels_ExitOwnHigh	= $04	;> u: h is this exit's, not the map's
+!Define_SMW_LunarMagicLevels_ExitFlags		= $0F
 
 ; The scroll byte's bits.
 !Define_SMW_LunarMagicLevels_SeparateScroll	= $80	;> S: the two settings below, not the header's pair
+!Define_SMW_LunarMagicLevels_HorizontalHigh	= $40	;> H: the horizontal setting's fifth bit, over the header's nibble
 !Define_SMW_LunarMagicLevels_VerticalScroll	= $1F	;> vvvvv: the vertical setting
 
-; The entrance byte's bits.
-!Define_SMW_LunarMagicLevels_Slippery		= $80	;> I
-!Define_SMW_LunarMagicLevels_Water		= $40	;> W
-!Define_SMW_LunarMagicLevels_SecondMethod	= $20	;> P: the entrance at a tile
-!Define_SMW_LunarMagicLevels_HighX		= $18	;> XX: the tile column's high two bits
-
-; The entrance Y byte's bits.
-!Define_SMW_LunarMagicLevels_BackgroundRelative	= $80	;> O: Layer 2 from Layer 1, not from its height
-!Define_SMW_LunarMagicLevels_OffsetHigh		= $40	;> F: the camera offset's sign
-!Define_SMW_LunarMagicLevels_HighY		= $3F	;> YYYYYY: the tile row's high six bits
-
 ; The background byte's bits.
-!Define_SMW_LunarMagicLevels_Relative		= $80	;> R: the camera from the player
-!Define_SMW_LunarMagicLevels_FaceLeft		= $40	;> L
+!Define_SMW_LunarMagicLevels_BackgroundRelative	= $80	;> O: Layer 2 from Layer 1, not from its height
 !Define_SMW_LunarMagicLevels_BackgroundRows	= $1F	;> ooooo: the background's rows less one, or its offset
 
+; The spawn byte's bits.
+!Define_SMW_LunarMagicLevels_SpawnWindow	= $03	;> TT
+
 ; The stock horizontal level: how far the camera may scroll down, and how
-; many rows of a background the bottom of the screen leaves above the
-; level's bottom when the camera is there -- the terms Lunar Magic's
-; relative placement works in, fixed here because this cartridge's levels
-; are the stock height.
+; tall the level is -- the terms Lunar Magic's relative placement works in.
+; The two are read out of the RAM the level dimensions keep them in
+; (Config/LevelDimensions.asm), which the load stub below writes the stock
+; figures into first, so a cartridge without that feature reads these and
+; one with it reads the level's own.
 !Define_SMW_LunarMagicLevels_MaxCameraY		= $00C0
-!Define_SMW_LunarMagicLevels_RowsAboveBottom	= $0E
+!Define_SMW_LunarMagicLevels_StockHeight	= $01B0
+!Define_SMW_LunarMagicLevels_Row		= $0010	;> a row of blocks, in pixels
 
 ; The pipe shoot direction the load writes: rightwards, or leftwards for L.
 !Define_SMW_LunarMagicLevels_ShootRight		= $40
@@ -175,30 +221,154 @@ endif
 !Define_SMW_LunarMagicLevels_SelfScrollSpeeds	= $0C	;> six speeds each way
 
 ;#############################################################################################################
-;# Where they go: behind the per-level code's block, or the level graphics',
-;# or at the packed head -- Config/LevelBank.asm works the address out --
-;# and ahead of the custom palettes, whose blobs are the packed head's
-;# growing end.
+;# Where they go: behind the per-level code's block, or at the packed
+;# head -- Config/LevelBank.asm works the address out -- and ahead of the
+;# custom palettes, whose blobs are the packed head's growing end.
 ;#############################################################################################################
 
 ; Place the four tables and the stubs. Called from %SMW_PlaceLevelBank
 ; behind the per-level code's block.
 macro SMW_PlaceLunarMagicLevels()
 if !Define_SMW_LunarMagicLevels == !TRUE
-	assert pc() == !Loc_SMW_LevelBank_LunarMagic, "The Lunar Magic tables must follow the per-level code, the level graphics, or lead the level bank: they have to sit at one address per cartridge."
+	assert pc() == !Loc_SMW_LevelBank_LunarMagic, "The Lunar Magic tables must follow the per-level code, or lead the level bank: they have to sit at one address per cartridge."
 
-; The four tables, each a fragment the editor writes rows into, in the
-; order Lunar Magic keeps them.
+; The three per-level tables and the arrival table, each a fragment the
+; editor writes rows into.
 namespace SMW_LunarMagicLevels
-	incsrc "levels/properties/lunar-magic-entrance.asm"
-	assert pc() == SMW_LunarMagicLevels_Entrance+!Define_SMW_LunarMagicLevelsTableBytes, "The Lunar Magic entrance table is not $200 rows. Check levels/properties/lunar-magic-entrance.asm."
 	incsrc "levels/properties/lunar-magic-scroll.asm"
 	assert pc() == SMW_LunarMagicLevels_Scroll+!Define_SMW_LunarMagicLevelsTableBytes, "The Lunar Magic scroll table is not $200 rows. Check levels/properties/lunar-magic-scroll.asm."
-	incsrc "levels/properties/lunar-magic-entrance-y.asm"
-	assert pc() == SMW_LunarMagicLevels_EntranceY+!Define_SMW_LunarMagicLevelsTableBytes, "The Lunar Magic entrance Y table is not $200 rows. Check levels/properties/lunar-magic-entrance-y.asm."
 	incsrc "levels/properties/lunar-magic-background.asm"
 	assert pc() == SMW_LunarMagicLevels_Background+!Define_SMW_LunarMagicLevelsTableBytes, "The Lunar Magic background table is not $200 rows. Check levels/properties/lunar-magic-background.asm."
+	incsrc "levels/properties/lunar-magic-spawn.asm"
+	assert pc() == SMW_LunarMagicLevels_Spawn+!Define_SMW_LunarMagicLevelsTableBytes, "The Lunar Magic spawn table is not $200 rows. Check levels/properties/lunar-magic-spawn.asm."
+	incsrc "levels/properties/arrivals.asm"
+	assert pc() == SMW_LunarMagicLevels_Arrivals+!Define_SMW_LunarMagicLevelsArrivalBytes, "The arrival table is not $600 rows of six bytes. Check levels/properties/arrivals.asm."
 namespace off
+
+; The secondary-entrance hook in bank $05 lands here, in place of the read
+; of the destination's low byte out of the stock table: entered with A
+; 8-bit and XY 16-bit, the data bank $05, and Y the entrance number the
+; stock load built from the screen exit's byte and the overworld map. The
+; entrance's row is staged whole, for the load stub and the two after it to
+; place the player by, and its first byte is the destination the stock read
+; would have returned. Y is kept: the stock load indexes its own tables
+; with it next.
+SMW_LunarMagicLevels_SecondaryArrival:
+	REP.b #$20				; A->16
+	TYA
+	AND.w #$01FF
+	JSR.w SMW_LunarMagicLevels_Stage
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival	;\ A row with nothing in its first
+	ORA.l !RAM_SMW_LunarMagicLevels_Arrival+$02	;| four bytes names no level: the
+	SEP.b #$20				;| entrance number's half stands
+	BEQ.b .Named				;/ A->8
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$03
+	AND.b #!Define_SMW_LunarMagicLevels_DestinationHigh
+	LSR					;\ D, as the ninth bit of the level
+	LSR					;| the load goes on to read
+	LSR					;/
+	STA.b !RAM_SMW_Misc_ScratchRAM0F
+.Named:
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival	;> The destination's low byte
+	RTL
+
+; The screen-exit object's hook in bank $0D lands here, in place of its two
+; stores: entered with AXY 8-bit, X the exit's screen and the exit's second
+; byte in $0B. The four flags are kept whole for the screen, where the stock
+; game kept the low one and read it nowhere; the level's secondary flag is
+; the one bit that says so, where the stock game shifted the whole byte
+; down and so took any flag above it for the same.
+SMW_LunarMagicLevels_ExitFlags:
+	LDA.b !RAM_SMW_Misc_ScratchRAM0B
+	AND.b #!Define_SMW_LunarMagicLevels_ExitFlags
+	STA.w !RAM_SMW_Misc_SubscreenExitProperties,x
+	AND.b #!Define_SMW_LunarMagicLevels_ExitSecondary
+	STA.w !RAM_SMW_Flag_UseSecondaryEntrance
+	RTL
+
+; Extended object 02, the expanded screen exit, dispatched here from bank
+; $0D's extended-object table in place of the stock table's null entry:
+; 000ppppp 0000---- 00000010 dddddddd HHHHw11h, the stock exit with its flag
+; nibble wush moved to the low nibble of a fifth byte, u and s always set.
+; Entered as every extended object is, AXY 8-bit, the record's first byte in
+; $0A and the level data pointer at its fourth. The stock exit's two stores
+; are made the same way -- the destination's low byte for the screen, the
+; flags through the stub above -- and the pointer is stepped past both
+; bytes. HHHH, the destination's bits past the ninth, would name secondary
+; entrances past the $1FF this cartridge holds rows for, and are not read.
+; Returns through an RTS in bank $0D, to the dispatcher whose JSR is the
+; return on the stack.
+SMW_LunarMagicLevels_ExpandedExit:
+	LDY.b #$01
+	LDA.b [!RAM_SMW_Pointer_Layer1DataLo],y	;\ HHHHw11h: its low nibble is
+	STA.b !RAM_SMW_Misc_ScratchRAM0B	;/ where the stock exit keeps wush
+	DEY
+	LDA.b [!RAM_SMW_Pointer_Layer1DataLo],y	;> dddddddd
+	PHA
+	REP.b #$20				; A->16
+	LDA.b !RAM_SMW_Pointer_Layer1DataLo	;\ Past the record's last two bytes
+	CLC					;|
+	ADC.w #$0002				;|
+	STA.b !RAM_SMW_Pointer_Layer1DataLo	;/
+	SEP.b #$20				; A->8
+	LDA.b !RAM_SMW_Misc_ScratchRAM0A	;\ The exit's screen
+	AND.b #$1F				;|
+	TAX					;/
+	PLA
+	STA.w !RAM_SMW_Misc_SubscreenExitEntranceNumberLo,x
+	JSL.l SMW_LunarMagicLevels_ExitFlags
+	JML.l SMW_ExtendedObj01_ScreenJump_Return
+
+; The load's hook in bank $05 lands here as a screen exit is taken, in place
+; of the two instructions that turn the overworld map into a destination's
+; ninth bit: entered with AXY 8-bit, A the map the player is on, zero for
+; the main one, and X the screen whose exit is being taken. Returns the
+; ninth bit in A -- the exit's own h where its u says so, and otherwise the
+; map's, one for any submap -- and settles from the same screen's flags
+; whether this exit names a secondary entrance, so a level may hold both
+; kinds.
+SMW_LunarMagicLevels_ExitHigh:
+	TAY					;> The map, kept
+	LDA.w !RAM_SMW_Misc_SubscreenExitProperties,x
+	AND.b #!Define_SMW_LunarMagicLevels_ExitSecondary
+	STA.w !RAM_SMW_Flag_UseSecondaryEntrance
+	LDA.w !RAM_SMW_Misc_SubscreenExitProperties,x
+	BIT.b #!Define_SMW_LunarMagicLevels_ExitOwnHigh
+	BEQ.b .Map
+	AND.b #!Define_SMW_LunarMagicLevels_ExitHigh
+	RTL
+.Map:
+	TYA
+	BEQ.b .Return
+	LDA.b #$01
+.Return:
+	RTL
+
+; Stage row A of the arrival table: the six bytes into
+; !RAM_SMW_LunarMagicLevels_Arrival, where every stub of this file reads
+; the arrival from. A and XY 16-bit; the scratch word at $08 is spent.
+SMW_LunarMagicLevels_Stage:
+	JSR.w SMW_LunarMagicLevels_RowOffset
+; ...and the entry for a row whose offset X already holds.
+SMW_LunarMagicLevels_StageAt:
+	LDA.l SMW_LunarMagicLevels_Arrivals,x
+	STA.l !RAM_SMW_LunarMagicLevels_Arrival
+	LDA.l SMW_LunarMagicLevels_Arrivals+$02,x
+	STA.l !RAM_SMW_LunarMagicLevels_Arrival+$02
+	LDA.l SMW_LunarMagicLevels_Arrivals+$04,x
+	STA.l !RAM_SMW_LunarMagicLevels_Arrival+$04
+	RTS
+
+; Row A's offset into the arrival table, in X: the row times six. A and XY
+; 16-bit; the scratch word at $08 is spent.
+SMW_LunarMagicLevels_RowOffset:
+	ASL
+	STA.b !RAM_SMW_Misc_ScratchRAM08
+	ASL
+	CLC
+	ADC.b !RAM_SMW_Misc_ScratchRAM08
+	TAX
+	RTS
 
 ; The load hook in bank $05 lands here, in place of the SEP and the read
 ; that follow the stock load's last store of the pair, once
@@ -208,12 +378,186 @@ namespace off
 ; the data bank is $05, whose low addresses mirror work RAM. The level
 ; number is the word the shared stash keeps (Config/LevelNumberStash.asm),
 ; stored earlier in the same routine.
+;
+; Four things in turn. The arrival's row is staged: a secondary entrance's
+; already is, by the hook above; a level entered from the map through its
+; midway point takes its midway row, or its main row on the midway row's
+; screen where that is all the midway row holds -- or, where the row says
+; the midway entrance is another level's, the load starts over for that
+; level from the point the stock code has a level number and nothing else,
+; and comes back through here for it; every other load takes the level's
+; main row. The player is placed by it -- the entrance action,
+; the position, the screen on the level's own axis, and the two layers'
+; starting heights -- over whatever the stock load placed from its own
+; tables. A level with S set has its two scroll settings written over the
+; pair. And an arrival with R has its camera and Layer 2 placed from the
+; player.
 SMW_LunarMagicLevels_ScrollSettings:
 	REP.b #$30				; AXY->16
+	LDA.w #!Define_SMW_LunarMagicLevels_MaxCameraY	;\ The stock floor and height, for
+	STA.l !RAM_SMW_LevelDimensions_MaxCameraY	;| the relative placement and the
+	LDA.w #!Define_SMW_LunarMagicLevels_StockHeight	;| RAM initialisation to read, on a
+	STA.b !RAM_SMW_LevelDimensions_Height	;/ cartridge with no heights of its own
+; ...and the entry a cartridge with heights takes, its load having measured
+; the level's own into the same two places first (Config/LevelDimensions.asm).
+; AXY 16-bit.
+SMW_LunarMagicLevels_ScrollSettings_Sized:
 	LDA.l !RAM_SMW_LevelNumberStash_LoadedLevel
 	AND.w #$01FF
-	TAX					;> The level, as the tables' index
+	STA.b !RAM_SMW_Misc_ScratchRAM04	;> The level, as the tables' index
 	SEP.b #$20				; A->8
+	LDA.w !RAM_SMW_Counter_SublevelsEntered
+	BEQ.b .FromMap
+	LDA.w !RAM_SMW_Flag_UseSecondaryEntrance
+	BNE.b .Staged				;> A secondary entrance: staged as its level was chosen
+.Main:
+	REP.b #$20				; A->16
+	LDA.b !RAM_SMW_Misc_ScratchRAM04
+	CLC
+	ADC.w #!Define_SMW_LunarMagicLevels_MainRow
+	JSR.w SMW_LunarMagicLevels_Stage
+	BRA.b .Staged
+.FromMap:
+	REP.b #$20				; A->16
+	LDA.b !RAM_SMW_Misc_ScratchRAM04
+	CLC
+	ADC.w #!Define_SMW_LunarMagicLevels_MidwayRow
+	JSR.w SMW_LunarMagicLevels_RowOffset
+	SEP.b #$20				; A->8
+	LDA.l SMW_LunarMagicLevels_Arrivals+$02,x	;\ The midway screen, which is also
+	AND.b #!Define_SMW_LunarMagicLevels_Screen	;| what lets the level record a
+	STA.w !RAM_SMW_Misc_MidwayEntranceScreen	;/ midway point at all
+	STA.b !RAM_SMW_Misc_ScratchRAM06
+	LDA.w !RAM_SMW_Flag_OverrideNoYoshiIntroForMidwayEntrance
+	BEQ.b .Main				;> The midway point has not been passed
+	LDA.l SMW_LunarMagicLevels_Arrivals+$05,x
+	BIT.b #!Define_SMW_LunarMagicLevels_SeparateMidway
+	BEQ.b .Moved
+	AND.b #!Define_SMW_LunarMagicLevels_MidwayRedirect
+	BEQ.b .Own
+	LDA.l !RAM_SMW_LunarMagicLevels_Redirected
+	BNE.b .Moved				;> Redirected here already: this level is the one entered
+	INC
+	STA.l !RAM_SMW_LunarMagicLevels_Redirected
+	LDA.l SMW_LunarMagicLevels_Arrivals,x	;\ The level the row names, into the
+	STA.b !RAM_SMW_Misc_ScratchRAM0E	;| scratch the stock load keeps the
+	LDA.l SMW_LunarMagicLevels_Arrivals+$03,x	;| level number in
+	AND.b #!Define_SMW_LunarMagicLevels_DestinationHigh	;|
+	LSR					;|
+	LSR					;|
+	LSR					;|
+	STA.b !RAM_SMW_Misc_ScratchRAM0F	;/
+	PLA					;\ The hook's return is dropped: the
+	PLA					;| load starts over where the stock
+	PLA					;/ code reads the level's pointers
+	JML.l SMW_SpecifySublevelToLoad_CODE_05D8B7
+.Own:
+	REP.b #$20				; A->16
+	JSR.w SMW_LunarMagicLevels_StageAt	;> A midway entrance of the level's own
+	BRA.b .Staged
+.Moved:
+	REP.b #$20				; A->16
+	LDA.b !RAM_SMW_Misc_ScratchRAM04
+	CLC
+	ADC.w #!Define_SMW_LunarMagicLevels_MainRow
+	JSR.w SMW_LunarMagicLevels_Stage
+	SEP.b #$20				; A->8
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$02	;\ The main entrance, on the
+	AND.b #!Define_SMW_LunarMagicLevels_Screen^$FF	;| midway screen
+	ORA.b !RAM_SMW_Misc_ScratchRAM06	;|
+	STA.l !RAM_SMW_LunarMagicLevels_Arrival+$02	;/
+.Staged:
+	SEP.b #$30				; AXY->8
+	LDA.b #$00				;\ The next load may be redirected
+	STA.l !RAM_SMW_LunarMagicLevels_Redirected	;/ again
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$03
+	AND.b #!Define_SMW_LunarMagicLevels_Action
+	STA.w !RAM_SMW_Misc_LevelHeaderEntranceSettings
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$03
+	BIT.b #!Define_SMW_LunarMagicLevels_Tile
+	BNE.b .Tile
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$02	;\ The stock method: xxx and yyyy
+	LSR					;| index the stock load's shared
+	LSR					;| positions
+	LSR					;|
+	LSR					;|
+	LSR					;|
+	TAX					;|
+	LDA.l SMW_SpecifySublevelToLoad_EntranceXPosLo,x	;|
+	STA.b !RAM_SMW_Player_XPosLo		;|
+	LDA.l SMW_SpecifySublevelToLoad_EntranceXPosHi,x	;|
+	STA.b !RAM_SMW_Player_XPosHi		;|
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$01	;|
+	AND.b #$0F				;|
+	TAX					;|
+	LDA.l SMW_SpecifySublevelToLoad_EntranceYPosLo,x	;|
+	STA.b !RAM_SMW_Player_YPosLo		;|
+	LDA.l SMW_SpecifySublevelToLoad_EntranceYPosHi,x	;|
+	STA.b !RAM_SMW_Player_YPosHi		;/
+	BRA.b .Positioned
+.Tile:
+	AND.b #!Define_SMW_LunarMagicLevels_HighX	;\ The column XXxxx times sixteen:
+	LSR					;| XX's high bit is the pixel's
+	LSR					;| ninth, its low bit the low
+	LSR					;| byte's top
+	LSR					;|
+	LSR					;|
+	STA.b !RAM_SMW_Player_XPosHi		;|
+	LDA.b #$00				;|
+	ROR					;|
+	STA.b !RAM_SMW_Player_XPosLo		;|
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$02	;|
+	LSR					;|
+	AND.b #$70				;|
+	TSB.b !RAM_SMW_Player_XPosLo		;/
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$01	;\ The row YYYYYYyyyy times
+	ASL					;| sixteen
+	ASL					;|
+	ASL					;|
+	ASL					;|
+	STA.b !RAM_SMW_Player_YPosLo		;|
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$04	;|
+	AND.b #!Define_SMW_LunarMagicLevels_HighY	;|
+	STA.b !RAM_SMW_Player_YPosHi		;/
+.Positioned:
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$02
+	AND.b #!Define_SMW_LunarMagicLevels_Screen
+	TAY					;> The screen, along the level's own axis
+	LDA.b !RAM_SMW_Misc_LevelLayoutFlags
+	LSR
+	BCS.b .VerticalLevel
+	STY.b !RAM_SMW_Player_XPosHi
+	BRA.b .Camera
+.VerticalLevel:
+	STY.b !RAM_SMW_Player_YPosHi
+	STY.b !RAM_SMW_Mirror_CurrentLayer1YPosHi
+	LDA.w !RAM_SMW_Flag_Layer2VerticalScrollLevelSetting
+	CMP.b #$03				;> The slow setting's background keeps to its first screen
+	BEQ.b .Camera
+	STY.b !RAM_SMW_Mirror_CurrentLayer2YPosHi
+.Camera:
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$05
+	BMI.b .Scroll				;> R: placed from the player, once the settings are final
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$01
+	LSR					;\ ff, Layer 1's starting height
+	LSR					;|
+	LSR					;|
+	LSR					;|
+	AND.b #$03				;|
+	TAX					;|
+	LDA.l SMW_SpecifySublevelToLoad_Layer1InitialYPositions,x	;|
+	STA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo	;/
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$01
+	ASL					;\ bb, Layer 2's
+	ROL					;|
+	ROL					;|
+	AND.b #$03				;|
+	TAX					;|
+	LDA.l SMW_SpecifySublevelToLoad_Layer2InitialYPositions,x	;|
+	STA.b !RAM_SMW_Mirror_CurrentLayer2YPosLo	;/
+.Scroll:
+	REP.b #$10				; XY->16
+	LDX.b !RAM_SMW_Misc_ScratchRAM04	;> The level
 	LDA.l SMW_LunarMagicLevels_Scroll,x
 	BPL.b .Paired				;> S clear: the header's pair stands
 	AND.b #!Define_SMW_LunarMagicLevels_VerticalScroll
@@ -224,48 +568,30 @@ SMW_LunarMagicLevels_ScrollSettings:
 	LSR					;| bits the stock load indexed
 	LSR					;/ its pair with
 	STA.w !RAM_SMW_Flag_Layer2HorizontalScrollLevelSetting
+	LDA.l SMW_LunarMagicLevels_Scroll,x
+	AND.b #!Define_SMW_LunarMagicLevels_HorizontalHigh
+	BEQ.b .Paired
+	LDA.b #$10				;> H: the setting's fifth bit, over the nibble
+	TSB.w !RAM_SMW_Flag_Layer2HorizontalScrollLevelSetting
 .Paired:
-	LDA.w !RAM_SMW_Flag_UseSecondaryEntrance
-	BNE.b .Done				;> A secondary entrance's own bytes: not held yet
-	LDA.l SMW_LunarMagicLevels_Entrance,x
-	BIT.b #!Define_SMW_LunarMagicLevels_SecondMethod
-	BEQ.b .Placed
-	AND.b #!Define_SMW_LunarMagicLevels_HighX
-	ASL					;\ XX to bits 7 and 8: the column
-	ASL					;| times sixteen, high bits first
-	ASL					;|
-	ASL					;/
-	STA.b !RAM_SMW_Player_XPosLo
-	ROL					;> Bit 8 on its own
-	PHA
-	LDA.b !RAM_SMW_Misc_LevelLayoutFlags
-	LSR					;> Carry: the level is vertical
-	PLA
-	BCC.b .Column				;> Horizontal: the high byte keeps the screen
-	STA.b !RAM_SMW_Player_XPosHi
-.Column:
-	LDA.l SMW_SpecifySublevelToLoad_SecondaryHeader2,x
-	ASL					;\ xxx under them
-	ASL					;|
-	ASL					;|
-	ASL					;|
-	AND.b #$70				;/
-	TSB.b !RAM_SMW_Player_XPosLo
-	LDA.l SMW_SpecifySublevelToLoad_SecondaryHeader1,x
-	ASL					;\ The row: yyyy times sixteen
-	ASL					;|
-	ASL					;|
-	ASL					;/
-	STA.b !RAM_SMW_Player_YPosLo
-	LDA.b !RAM_SMW_Misc_LevelLayoutFlags
-	LSR
-	BCS.b .Placed				;> Vertical: the high byte keeps the screen
-	LDA.l SMW_LunarMagicLevels_EntranceY,x
-	AND.b #!Define_SMW_LunarMagicLevels_HighY
-	STA.b !RAM_SMW_Player_YPosHi		;> YYYYYY over it
-.Placed:
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$05
+	BPL.b .Done				;> R clear: the fixed camera stands
 	LDA.l SMW_LunarMagicLevels_Background,x
-	BPL.b .Done				;> R clear: the header's fixed camera stands
+	PHA
+	AND.b #!Define_SMW_LunarMagicLevels_BackgroundRows
+	STA.b !RAM_SMW_Misc_ScratchRAM0B		;> ooooo
+	PLA
+	AND.b #!Define_SMW_LunarMagicLevels_BackgroundRelative
+	STA.b !RAM_SMW_Misc_ScratchRAM0A		;> O, and F under it
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$04
+	AND.b #!Define_SMW_LunarMagicLevels_OffsetHigh
+	TSB.b !RAM_SMW_Misc_ScratchRAM0A
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$01
+	LSR					;\ The offset's low four bits: the
+	LSR					;| camera nibble, as the row
+	LSR					;| stores it
+	LSR					;/
+	STA.b !RAM_SMW_Misc_ScratchRAM02
 	JSR.w SMW_LunarMagicLevels_Relative
 .Done:
 	SEP.b #$30				; AXY->8, the displaced SEP
@@ -273,16 +599,17 @@ SMW_LunarMagicLevels_ScrollSettings:
 	RTL
 
 ; The relative placement: the camera from the player, Layer 2 from its
-; height or from Layer 1. Entered from the load stub with A 8-bit, XY
-; 16-bit and X the level; the scroll settings are final, the player's
-; position is, and $02 still holds SecondaryHeader3 -- the main entrance's
-; FG/BG nibble in its low four bits. Leaves the widths as it found them
-; and X gone: the stub sets its own after.
+; height or from Layer 1. Entered from the load stub with A 8-bit and XY
+; 16-bit; the scroll settings are final, the player's position is, $02
+; holds the offset's low four bits, $0A the level's O bit over the
+; arrival's F, and $0B the level's ooooo. Leaves the widths as it found
+; them and X gone: the stub sets its own after.
 ;
-; The camera: the player's Y plus Fffbb times sixteen -- ffbb the nibble,
-; F the sign, so a row from -16 to +15 -- and never above the level's top.
+; The camera: the player's Y plus the five-bit offset times sixteen -- the
+; nibble under F, the sign, so a row from -16 to +15 -- and never above the
+; level's top.
 ; Riding Yoshi the camera sits eight pixels higher again in one case only:
-; an offset of exactly seven rows up (F with ffbb = 9) in a level whose
+; an offset of exactly seven rows up (F over a nibble of 9) in a level whose
 ; header vertical scroll is its second or third setting, and for the third
 ; not when the camera is already as far down as it goes. Lunar Magic's own
 ; rule, measured against its 3.63 save with every setting and offset.
@@ -296,16 +623,12 @@ SMW_LunarMagicLevels_ScrollSettings:
 ; from $20 -- and $10 puts the layer at the level's top, not at the camera
 ; -- and the offset what keeps that.
 SMW_LunarMagicLevels_Relative:
-	LDA.l SMW_LunarMagicLevels_EntranceY,x
-	STA.b !RAM_SMW_Misc_ScratchRAM0A		;> OFYYYYYY
-	LDA.l SMW_LunarMagicLevels_Background,x
-	STA.b !RAM_SMW_Misc_ScratchRAM0B		;> RL-ooooo
 	SEP.b #$10				; XY->8
 	REP.b #$20				; A->16
 	LDA.b !RAM_SMW_Misc_LevelLayoutFlags	;\ A vertical level's furthest
 	LSR					;| camera is the screen before
 	BCS.b .Vertical				;| its last, in pixels -- the
-	LDA.w #!Define_SMW_LunarMagicLevels_MaxCameraY	;| count the load just placed
+	LDA.l !RAM_SMW_LevelDimensions_MaxCameraY	;| count the load just placed
 	BRA.b .Bounded				;| in the byte above the
 .Vertical:					;| horizontal one, so the word
 	LDA.b !RAM_SMW_Camera_LastScreenHoriz	;| read there is the count times
@@ -376,12 +699,16 @@ SMW_LunarMagicLevels_Relative:
 	AND.b #!Define_SMW_LunarMagicLevels_BackgroundRows
 	REP.b #$20				; A->16
 	AND.w #$00FF
-	SEC
-	SBC.w #!Define_SMW_LunarMagicLevels_RowsAboveBottom
-	ASL					;\ Rows to pixels
-	ASL					;|
-	ASL					;|
-	ASL					;/
+	ASL					;\ Rows to pixels, less the rows
+	ASL					;| between the camera's floor and
+	ASL					;| the level's bottom, less one:
+	ASL					;| fourteen on the stock level,
+	CLC					;| and the level's own where
+	ADC.l !RAM_SMW_LevelDimensions_MaxCameraY	;| Config/LevelDimensions.asm has
+	SEC					;| given it a height
+	SBC.b !RAM_SMW_LevelDimensions_Height	;|
+	CLC					;|
+	ADC.w #!Define_SMW_LunarMagicLevels_Row	;/
 	STA.b !RAM_SMW_Mirror_CurrentLayer2YPosLo
 	LDY.w !RAM_SMW_Flag_Layer2VerticalScrollLevelSetting
 	BEQ.b .Return				;> None: the layer stays there
@@ -445,31 +772,35 @@ SMW_LunarMagicLevels_ScaleAny:
 
 ; The RAM-initialisation hook in bank $00 lands here, in place of the read
 ; and compare that decide whether vertical scrolling opens: entered with
-; AXY 8-bit and the data bank $00. The main entrance's slippery and water
-; flags go into the two the stock init would set from an entrance action;
-; a secondary entrance's are its own, not held yet. Then the displaced
-; pair, whose flags the hook's branch reads. Y is the caller's -- the
-; facing direction it stores after the hook -- so the flags go in through
-; X, which the table read has already spent.
+; AXY 8-bit and the data bank $00. The arrival's slippery and water flags
+; go into the two the stock init would set from an entrance action. Then
+; the displaced pair, whose flags the hook's branch reads. Y is the
+; caller's -- the facing direction it stores after the hook -- so the flags
+; go in through X.
 SMW_LunarMagicLevels_EntranceFlags:
-	LDA.w !RAM_SMW_Flag_UseSecondaryEntrance
-	BNE.b .Displaced
-	REP.b #$30				; AXY->16
-	LDA.l !RAM_SMW_LevelNumberStash_LoadedLevel
-	AND.w #$01FF
-	TAX
-	SEP.b #$20				; A->8
-	LDA.l SMW_LunarMagicLevels_Entrance,x
-	SEP.b #$10				; XY->8
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$03
 	BPL.b .NotSlippery
 	LDX.b #$80
 	STX.b !RAM_SMW_Flag_IceLevel
 .NotSlippery:
-	BIT.b #!Define_SMW_LunarMagicLevels_Water
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$05
+	AND.b #!Define_SMW_LunarMagicLevels_Water
 	BEQ.b .Displaced
 	LDX.b #$01
 	STX.b !RAM_SMW_Flag_UnderwaterLevel
 .Displaced:
+	REP.b #$20				; A->16
+	LDA.l !RAM_SMW_LevelDimensions_MaxCameraY	;\ A level whose floor is not the.Displaced:
+	REP.b #$20				; A->16
+	LDA.l !RAM_SMW_LevelDimensions_MaxCameraY	;\ A level whose floor is not the
+	CMP.w #$00C0				;| stock $C0 -- one with its own
+	BEQ.b .Stock				;| height under Config/
+	LDA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo	;| LevelDimensions.asm -- compares
+	CMP.l !RAM_SMW_LevelDimensions_MaxCameraY	;| the camera's whole Y with it
+	SEP.b #$20				; A->8
+	RTL					;/
+.Stock:
+	SEP.b #$20				; A->8
 	LDA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo	;\ The displaced pair, for the
 	CMP.b #$C0				;/ branch under the hook
 	RTL
@@ -480,7 +811,7 @@ SMW_LunarMagicLevels_EntranceFlags:
 ; and Layer 2's starting positions are in their mirrors by now, the two
 ; settings are final, and the RAM initialisation has faced the player
 ; right. Three things are settled: which way the player faces and is shot
-; out of a pipe, from the main entrance's L; the self-scrolling settings'
+; out of a pipe, from the arrival's L; the self-scrolling settings'
 ; speed and accumulators, for both axes; and the vertical offset -- Layer
 ; 2's start less Layer 1's start scaled as the stock routine scales it,
 ; the whole distance for constant, half for medium and an eighth for every
@@ -491,28 +822,30 @@ SMW_LunarMagicLevels_EntranceFlags:
 ; setting that never moves the layer leaves the offset alone, since
 ; nothing reads it; a self-scrolling one starts at the unscaled distance
 ; and moves it from there; and a relative entrance keeps the offset the
-; load placed with the layer. What follows the stock routine's offset --
+; load placed with the layer. The level's sprite spawn window is handed
+; to the sprite walker on the way. What follows the stock routine's offset --
 ; the static camera region's start -- is handed back to it.
 SMW_LunarMagicLevels_InitialOffset:
 	LDA.b #!Define_SMW_LunarMagicLevels_ShootRight
 	STA.b !RAM_SMW_LM_Misc_PipeShootDirection
-	STZ.b !RAM_SMW_Misc_ScratchRAM0C		;> The main entrance's byte, or none
-	LDA.w !RAM_SMW_Flag_UseSecondaryEntrance
-	BNE.b .Facing
 	REP.b #$30				; AXY->16
 	LDA.l !RAM_SMW_LevelNumberStash_LoadedLevel
 	AND.w #$01FF
 	TAX
 	SEP.b #$20				; A->8
-	LDA.l SMW_LunarMagicLevels_Background,x
-	STA.b !RAM_SMW_Misc_ScratchRAM0C
+	LDA.l SMW_LunarMagicLevels_Spawn,x	;\ TT: which vertical spawn window the
+	AND.b #!Define_SMW_LunarMagicLevels_SpawnWindow	;| level's sprites keep to under the
+	STA.l !RAM_SMW_LevelDimensions_SpawnWindow	;/ list format (Config/LevelDimensions.asm)
 	SEP.b #$10				; XY->8
+	LDA.l !RAM_SMW_LunarMagicLevels_Arrival+$05
+	STA.b !RAM_SMW_Misc_ScratchRAM0C		;> R and L, for the tests below
 	BIT.b #!Define_SMW_LunarMagicLevels_FaceLeft
 	BEQ.b .Facing
 	STZ.b !RAM_SMW_Player_FacingDirection
 	LDA.b #!Define_SMW_LunarMagicLevels_ShootLeft
 	STA.b !RAM_SMW_LM_Misc_PipeShootDirection
 .Facing:
+	REP.b #$20				; A->16, the displaced REP.Facing:
 	REP.b #$20				; A->16, the displaced REP
 	LDX.w !RAM_SMW_Flag_Layer2HorizontalScrollLevelSetting
 	JSR.w SMW_LunarMagicLevels_Speed
@@ -539,8 +872,7 @@ SMW_LunarMagicLevels_InitialOffset:
 	LSR					;/ the stock routine has it
 .Scaled:
 	EOR.w #$FFFF				;\ Layer 2's start less that
-	INC					;|
-	CLC					;|
+	SEC					;|
 	ADC.b !RAM_SMW_Mirror_CurrentLayer2YPosLo	;/
 	STA.w !RAM_SMW_Camera_Layer2YPosRelativeToLayer1Lo
 .Done:
@@ -807,6 +1139,16 @@ SMW_LunarMagicLevels_Scale:
 	ADC.b !RAM_SMW_Misc_ScratchRAM0C
 	RTS
 
-	assert pc() == SMW_LunarMagicLevels_Entrance+!Define_SMW_Block_LunarMagicLevels, "The Lunar Magic tables' block is not the size Config/PackedRuns.asm states. The palettes behind it are read past the same figure, so pin the new figure in Define_SMW_Block_LunarMagicLevels."
+; Entered by JML from the head of the background's column builder in bank
+; $05 (SMW_BufferScrollingTiles_Layer2_Background) on a cartridge with
+; neither the custom tiles nor the level dimensions, in place of its PHP,
+; SEP and screen read, with AXY 8-bit: the stock background's column, its
+; five rows past the twenty-seven the blank tile, which the scroll settings
+; can bring on screen, sent whole (Config/BackgroundRows.asm).
+SMW_LunarMagicLevels_BackgroundColumn:
+	PHP
+	%SMW_BackgroundRows_StockColumn()
+
+	assert pc() == SMW_LunarMagicLevels_Scroll+!Define_SMW_Block_LunarMagicLevels, "The Lunar Magic tables' block is not the size Config/PackedRuns.asm states. The palettes behind it are read past the same figure, so pin the new figure in Define_SMW_Block_LunarMagicLevels."
 endif
 endmacro

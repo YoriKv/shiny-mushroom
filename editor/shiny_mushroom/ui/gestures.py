@@ -25,7 +25,7 @@ from enum import Flag, auto
 from PySide6.QtCore import QPoint, QRect, Qt
 
 from shiny_mushroom.fields import Field
-from shiny_mushroom.level import BLOCK
+from shiny_mushroom.level_geometry import BLOCK
 from shiny_mushroom.objects import LevelObject
 from shiny_mushroom.sprites import Sprite
 from shiny_mushroom.tile_clipboard import GridStamp

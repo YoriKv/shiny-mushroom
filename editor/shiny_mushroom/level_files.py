@@ -102,19 +102,20 @@ class ContainerNames:
 
 @dataclass(frozen=True)
 class CarriedRegion:
-    """One slot the build never inserts, and how many bytes it takes up.
+    """One container region the build never inserts, and how many bytes it
+    takes up.
 
-    Lunar Magic writes all eight slots whether or not the disassembly reads
+    Lunar Magic writes all eight regions whether or not the disassembly reads
     them, so every container carries a palette, an entrance list and the rest
     (:data:`~shiny_mushroom.mwl.CARRIED`). Saying so is worth a line: the bytes
     are real, a save keeps them, and a container imported from somewhere else
     is where they stop being the cart's own.
     """
 
-    slot: int
+    region: int
     name: str
 
-    #: The bytes the container gives the slot, its own leading bytes included.
+    #: The bytes the container gives the region, its own leading bytes included.
     size: int
 
 
@@ -149,7 +150,8 @@ class LevelFileRow:
     #: Every level number that reads the container, in order.
     used_by: tuple[ContainerUse, ...]
 
-    #: The slots the build never inserts, with their sizes -- empty for a
+    #: The container regions the build never inserts, with their sizes -- empty
+    #: for a
     #: container that could not be read.
     carries: tuple[CarriedRegion, ...]
 
@@ -218,7 +220,7 @@ class LevelFileRow:
         """Whether the recorded level number is one of the levels that read the
         file. False is a real fact about the cart worth surfacing, not an
         error: five shipped files disagree. A container no pointer table reads
-        -- Chocolate Island 2's sub-levels resolve dynamically -- has nothing
+        -- Chocolate Island 2's sublevels resolve dynamically -- has nothing
         to disagree with."""
         return (
             self.recorded_level is None
@@ -274,15 +276,22 @@ def level_choices(names: Mapping[int, ContainerNames]) -> tuple[Choice, ...]:
 
 
 @cache
-def numbered_levels() -> tuple[Choice, ...]:
-    """Every level as a bare number, for a picker with nothing to name them by.
+def numbered_levels(submap: bool | None = None) -> tuple[Choice, ...]:
+    """Every level as a bare number, for a picker with nothing to name them by
+    -- or one half of them: ``submap`` ``False`` is the main map's ``$000``
+    to ``$0FF``, ``True`` the submaps' ``$100`` to ``$1FF``, which is the half
+    a secondary entrance can name.
 
     What a picker offers before a cartridge's tree has been read -- and in a
-    test, which has no tree at all. Built once: it is the same 512 rows every
-    time, and :func:`~shiny_mushroom.ui.properties.field_widget` keys its
+    test, which has no tree at all. Built once per answer: it is the same rows
+    every time, and :func:`~shiny_mushroom.ui.properties.field_widget` keys its
     shared list model on the tuple.
     """
-    return tuple(Choice(level, hexnum(level, 3)) for level in range(LEVEL_COUNT))
+    return tuple(
+        Choice(level, hexnum(level, 3))
+        for level in range(LEVEL_COUNT)
+        if submap is None or (level >= LEVEL_COUNT // 2) is submap
+    )
 
 
 def _container_detail(names: ContainerNames | None, level: int) -> str:
@@ -323,9 +332,9 @@ def level_file_rows(
 
     used: dict[str, dict[int, list[bool]]] = {}
     for level, where in placed.items():
-        for path, slot in ((where.layer1, 0), (where.sprites, 1)):
+        for path, stream in ((where.layer1, 0), (where.sprites, 1)):
             flags = used.setdefault(path.stem, {}).setdefault(level, [False, False])
-            flags[slot] = True
+            flags[stream] = True
 
     inserted: dict[str, list[Insertion]] = {}
     regions: dict[str, set[str]] = {}
@@ -408,8 +417,10 @@ def _row(
     def size(kind: str) -> int | None:
         if container is None or not kinds[kind]:
             return None
-        slot = _KINDS[kind]
-        return len(container.payload(slot)) if slot < len(container.regions) else None
+        region = _KINDS[kind]
+        return (
+            len(container.payload(region)) if region < len(container.regions) else None
+        )
 
     sizes = {kind: size(kind) for kind in _KINDS}
     carried = () if container is None else _carried(container)
@@ -443,12 +454,13 @@ def _row(
 
 
 def _carried(container: mwl.Container) -> tuple[CarriedRegion, ...]:
-    """The slots the build never inserts, skipping any the file stops short of."""
+    """The regions the build never inserts, skipping any the file stops short
+    of."""
     carried = []
-    for slot in mwl.CARRIED:
-        size = container.region_size(slot)
+    for region in mwl.CARRIED:
+        size = container.region_size(region)
         if size is not None:
             carried.append(
-                CarriedRegion(slot=slot, name=mwl.SLOT_NAMES[slot], size=size)
+                CarriedRegion(region=region, name=mwl.REGION_NAMES[region], size=size)
             )
     return tuple(carried)

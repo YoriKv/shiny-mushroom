@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Shiny Mushroom
+GenericName=Romhack Editor
+Comment=Super Mario World romhack editor
+Exec=shiny-mushroom %f
+Icon=shiny-mushroom
+Terminal=false
+Categories=Development;
+Keywords=SMW;Super Mario World;romhacking;level editor;SNES;
+StartupWMClass=shiny-mushroom

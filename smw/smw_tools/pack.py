@@ -19,13 +19,14 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .asm_includes import include_in
+
 # -- the tree, read ----------------------------------------------------------
 
 _ORG = re.compile(
     r"^\s*org\s+\$([0-9A-Fa-f]{1,6})(?:\s*\+\s*(\$[0-9A-Fa-f]+|\d+))?\s*(?::\s*(.*))?$",
     re.IGNORECASE,
 )
-_INCSRC = re.compile(r'^\s*incsrc\s+"?([^"\s;]+)"?', re.IGNORECASE)
 _IF = re.compile(r"^\s*if\s+(.*?)\s*$", re.IGNORECASE)
 _ELSE = re.compile(r"^\s*else\s*$", re.IGNORECASE)
 _ENDIF = re.compile(r"^\s*endif\s*$", re.IGNORECASE)
@@ -142,8 +143,8 @@ def _read_file(
             stack.pop()
             depth_here -= 1
             continue
-        if m := _INCSRC.match(line):
-            _read_file(tree, path.parent / m.group(1), tuple(stack), seen)
+        if (inc := include_in(line)) is not None and inc.directive == "incsrc":
+            _read_file(tree, path.parent / inc.path, tuple(stack), seen)
             continue
         if m := _ORG.match(line):
             address = int(m.group(1), 16)

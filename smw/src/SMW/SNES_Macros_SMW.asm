@@ -72,10 +72,12 @@ elseif defined("SMW_LevelDeleted_<Label>")
 		%SMW_ManagedLevelFit(!SMW_LevelStreamSize)
 	endif
 <Label>:
-	if stringsequal("<Data>", "SPRITES")
-		db $00,$FF
-	else
-		db $00,$00,$00,$00,$00,$FF
+	if !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns
+		if stringsequal("<Data>", "SPRITES")
+			db $00,$FF
+		else
+			db $00,$00,$00,$00,$00,$FF
+		endif
 	endif
 else
 %SMW_ResolveLevelData(<LevelName>, <VerDif>, <Data>)
@@ -84,7 +86,28 @@ if !SMW_ManagedLevelEmit == !TRUE
 	%SMW_ManagedLevelFit(!SMW_LevelStreamSize)
 endif
 <Label>:
+if !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns
 incbin "levels/!TEMP.mwl":!ReadFileDataOffset..!ReadFileSize
+endif
+endif
+endmacro
+
+; A stream the project writes whole rather than one a container holds --
+; added level file <Name>'s paged background, both planes of it, in
+; levels/added/<Name>.background.bin -- inserted where the packing has got
+; to under its label, as %SMW_InsertLevelData inserts a stream. Only the
+; added files' fragment calls it, which only the managed level banks read.
+macro SMW_InsertLevelBackground(Label, Name)
+if !Define_SMW_ManagedLevelMemory == !TRUE && !SMW_ManagedLevelEmit == !FALSE
+else
+if !SMW_ManagedLevelEmit == !TRUE
+	!SMW_LevelStreamSize #= filesize("levels/added/<Name>.background.bin")
+	%SMW_ManagedLevelFit(!SMW_LevelStreamSize)
+endif
+<Label>:
+if !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns
+incbin "levels/added/<Name>.background.bin"
+endif
 endif
 endmacro
 

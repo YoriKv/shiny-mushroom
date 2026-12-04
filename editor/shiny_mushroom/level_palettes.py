@@ -22,7 +22,7 @@ What this module holds is the format, the document and those fragments:
 
 - :class:`LevelPalettes` -- which levels carry one, immutable, with the same
   no-op-returns-self identity every other document here keeps, so
-  :class:`~shiny_mushroom.edit.History` can recognise a step that did nothing.
+  :class:`~shiny_mushroom.history.History` can recognise a step that did nothing.
 - :class:`PaletteDocument` -- the palette panel's whole document: the global
   file's edits (:class:`~shiny_mushroom.palettes.Palette`) beside the level
   palettes, in **one** undo stack, because the panel is one surface.
@@ -43,13 +43,13 @@ from pathlib import Path
 
 from shiny_mushroom import palette_map, palettes
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.palettes import Palette, PaletteError, pack, unpack
+from shiny_mushroom.palettes import Palette, PaletteError, pack, snes_value, unpack
 from smw_tools.features import LEVEL_CUSTOM_PALETTES
-from smw_tools.levels import LEVEL_BANK_END, LEVEL_BANK_RUN
+from smw_tools.levels import LEVEL_BANK_END, LEVEL_BANK_RUN, LEVEL_COUNT
 
 #: How many levels the game has -- the pointer table's height, and the bound
 #: every level number here is checked against.
-LEVELS = 0x200
+LEVELS = LEVEL_COUNT
 
 #: One blob: the back area colour, then the 512-byte palette mirror.
 BACKDROP_AT = 0
@@ -193,11 +193,11 @@ def read_pal(data: bytes, backdrop: int = 0) -> bytes:
     if len(data) == len(TPL_MAGIC) + CGRAM_SIZE and data.startswith(TPL_MAGIC):
         return check(_backdrop_word(backdrop) + data[len(TPL_MAGIC) :])
     if len(data) == RGB_SIZE:
-        out = bytearray()
-        for at in range(0, RGB_SIZE, 3):
-            r, g, b = (component >> 3 for component in data[at : at + 3])
-            out += (r | (g << 5) | (b << 10)).to_bytes(2, "little")
-        return check(_backdrop_word(backdrop) + bytes(out))
+        out = b"".join(
+            snes_value(data[at : at + 3]).to_bytes(2, "little")
+            for at in range(0, RGB_SIZE, 3)
+        )
+        return check(_backdrop_word(backdrop) + out)
     raise PaletteError(
         f"{len(data):,} bytes is not a palette file this can read: one is "
         f"Lunar Magic's {LM_SIZE} (the colours then the back area colour), a "
@@ -289,7 +289,7 @@ class LevelPalettes:
     """Which levels wear a palette of their own, and what each one holds.
 
     Immutable, and an operation with nothing to do returns the object it was
-    called on -- the identity :class:`~shiny_mushroom.edit.History` recognises
+    called on -- the identity :class:`~shiny_mushroom.history.History` recognises
     a no-op by, same as :class:`~shiny_mushroom.palettes.Palette`.
     """
 

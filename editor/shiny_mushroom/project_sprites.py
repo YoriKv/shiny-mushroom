@@ -26,16 +26,18 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 
+from shiny_mushroom import project_files
+from shiny_mushroom.asm_import import convert_import
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.project import Project
 from shiny_mushroom.project_code import (
     CodeError,
     Imported,
-    _files,
     _number,
     _one_spelling,
     _text,
 )
+from shiny_mushroom.project_files import _write_atomic, files_in, game_path
 from smw_tools import level_code, sprite_code
 from smw_tools.symbols import SymbolTable
 
@@ -121,7 +123,7 @@ def sprite_fragments(project: Project) -> tuple[str, str, str]:
             else (sprite_code.KIND_NUMBERS)
         )
         numbered: dict[int, str] = {}
-        for stem, relative in _files(project, folder).items():
+        for stem, relative in files_in(project, folder, ".asm").items():
             number = _number(stem, numbers - 1, f"custom {kind} sprite")
             _one_spelling(numbered, number, stem, f"custom {kind} sprite")
             slug = _slug(kind, number)
@@ -134,7 +136,7 @@ def sprite_fragments(project: Project) -> tuple[str, str, str]:
             data.append(level_code.namespaced(slug, relative.as_posix()))
         if kind != "normal":
             continue
-        for stem, relative in _metadata(project, folder).items():
+        for stem, relative in files_in(project, folder, ".json").items():
             number = _number(stem, numbers - 1, f"custom {kind} sprite")
             slug = _slug(kind, number)
             try:
@@ -165,16 +167,18 @@ def sprite_fragments(project: Project) -> tuple[str, str, str]:
     return rows_text, "\n".join(properties), "".join(data)
 
 
-def _metadata(project: Project, folder: Path) -> dict[str, Path]:
-    """Every ``.json`` a project put beside its sprites, by stem."""
-    held = project.overlay / project.base.name / folder
-    if not held.is_dir():
-        return {}
-    return {
-        found.stem: folder / found.name
-        for found in sorted(held.glob("*.json"))
-        if found.is_file()
-    }
+def write_metadata(path: Path, meta: dict, project: Project | None = None) -> None:
+    """Write a sprite's metadata sibling, and stamp the project it belongs to.
+
+    Through the atomic writer, like every other file in the project: a
+    half-written sibling is a sprite whose extra-byte count the build reads
+    wrong. The project, when the caller has one, gets its ``modified`` stamp,
+    as it does for any other saved work.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps(meta, indent=1) + "\n")
+    if project is not None:
+        project.mark_modified()
 
 
 __all__ = ["Imported"]
@@ -199,11 +203,15 @@ def next_free_number(project: Project, kind: str) -> int:
     first, last = number_range(kind)
     taken = {
         held
-        for held in (_hex(stem) for stem in _files(project, KIND_FOLDERS[kind]))
+        for held in (
+            _hex(stem) for stem in files_in(project, KIND_FOLDERS[kind], ".asm")
+        )
         if held is not None
     } | {
         held
-        for held in (_hex(stem) for stem in _metadata(project, KIND_FOLDERS[kind]))
+        for held in (
+            _hex(stem) for stem in files_in(project, KIND_FOLDERS[kind], ".json")
+        )
         if held is not None
     }
     for number in range(first, last + 1):
@@ -264,17 +272,18 @@ def create_sprite(project: Project, kind: str, number: int) -> tuple[Path, ...]:
             f"cannot mark: Lunar Magic spends both of its extra bits on secret "
             f"exits."
         )
-    folder = project.overlay / project.base.name / KIND_FOLDERS[kind]
+    folder = game_path(project, KIND_FOLDERS[kind])
     code = folder / f"{number:02X}.asm"
     meta = folder / f"{number:02X}.json"
     for held in (code, meta):
         if held.exists():
             raise CodeError(f"{KIND_FOLDERS[kind] / held.name} already exists.")
     folder.mkdir(parents=True, exist_ok=True)
-    code.write_text(template(kind, number), encoding="utf-8", newline="\n")
+    _write_atomic(code, template(kind, number))
     landed = [code.relative_to(project.overlay)]
     if kind == "normal":
-        meta.write_text(
+        _write_atomic(
+            meta,
             json.dumps(
                 {
                     "ActLike": sprite_code.DEFAULT_ACTS_LIKE,
@@ -283,10 +292,9 @@ def create_sprite(project: Project, kind: str, number: int) -> tuple[Path, ...]:
                 indent=1,
             )
             + "\n",
-            encoding="utf-8",
-            newline="\n",
         )
         landed.append(meta.relative_to(project.overlay))
+    project.mark_modified()
     return tuple(landed)
 
 
@@ -300,7 +308,7 @@ def import_sprites(
 
     Three rewrites, each mechanical: ``print "MAIN", pc`` declarations
     become labels at the same position, ROM literals become this build's own
-    labels (:func:`shiny_mushroom.patches.convert_import`, which leaves RAM
+    labels (:func:`shiny_mushroom.asm_import.convert_import`, which leaves RAM
     and conditional-line addresses alone), and a ``.json`` sibling in that
     tool's own schema is copied beside the code unchanged -- the properties
     fragment reads it as it stands.
@@ -310,13 +318,11 @@ def import_sprites(
     counting from the kind's first custom number, so an imported extended
     sprite cannot shadow one of the game's own.
     """
-    from shiny_mushroom.patches import convert_import
-
     if kind not in KIND_FOLDERS:
         raise CodeError(
             f"{kind} is not a sprite kind; they are {', '.join(KIND_FOLDERS)}"
         )
-    folder = project.overlay / project.base.name / KIND_FOLDERS[kind]
+    folder = game_path(project, KIND_FOLDERS[kind])
     landed: list[Path] = []
     notes: list[str] = []
     for path in paths:
@@ -332,18 +338,18 @@ def import_sprites(
         )
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"{number:02X}.asm"
-        target.write_text(header + converted.source, encoding="utf-8", newline="\n")
+        _write_atomic(target, header + converted.source)
         landed.append(target.relative_to(project.overlay))
         notes.append(f"{path.name} -> {KIND_FOLDERS[kind] / target.name}")
         notes += [f"  {note}" for note in converted.notes]
         sibling = path.with_suffix(".json")
         if kind == "normal" and sibling.is_file():
             meta = folder / f"{number:02X}.json"
-            meta.write_text(
-                sibling.read_text(encoding="latin-1"), encoding="utf-8", newline="\n"
-            )
+            _write_atomic(meta, sibling.read_text(encoding="latin-1"))
             landed.append(meta.relative_to(project.overlay))
             notes.append(f"  {sibling.name} copied beside it")
+    if landed:
+        project.mark_modified()
     return Imported(tuple(landed), tuple(notes))
 
 
@@ -359,7 +365,7 @@ def import_routines(project: Project, paths: Iterable[Path]) -> Imported:
     ``%SpawnSprite()`` and lands as ``SpawnSprite.asm`` -- and a name that
     could not be a macro is refused before anything is written.
     """
-    folder = project.overlay / project.base.name / ROUTINES
+    folder = game_path(project, ROUTINES)
     landed: list[Path] = []
     notes: list[str] = []
     for path in paths:
@@ -370,13 +376,13 @@ def import_routines(project: Project, paths: Iterable[Path]) -> Imported:
             raise CodeError(str(error)) from None
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"{name}.asm"
-        target.write_text(
-            sprite_code.plain_labels(path.read_text(encoding="latin-1")),
-            encoding="utf-8",
-            newline="\n",
+        _write_atomic(
+            target, sprite_code.plain_labels(path.read_text(encoding="latin-1"))
         )
         landed.append(target.relative_to(project.overlay))
         notes.append(f"{path.name} -> {ROUTINES / target.name}")
+    if landed:
+        project.mark_modified()
     return Imported(tuple(landed), tuple(notes))
 
 
@@ -418,7 +424,7 @@ def extra_byte_counts(project: Project) -> dict[int, int]:
     """How many extra bytes each custom number's records carry, from the
     metadata siblings -- the *next* build's stride. The built cartridge's
     own answer is its count table
-    (:func:`shiny_mushroom.rom_patches.extra_byte_counts`), and the two
+    (:func:`shiny_mushroom.cart_image.extra_byte_counts`), and the two
     differ for exactly as long as a build is owed.
 
     A sibling that does not parse contributes nothing here rather than
@@ -426,7 +432,7 @@ def extra_byte_counts(project: Project) -> dict[int, int]:
     problem is refused with its name on it.
     """
     found: dict[int, int] = {}
-    for stem, relative in _metadata(project, KIND_FOLDERS["normal"]).items():
+    for stem, relative in files_in(project, KIND_FOLDERS["normal"], ".json").items():
         try:
             number = int(stem, 16)
             meta = json.loads(_text(project, relative))
@@ -447,7 +453,7 @@ def custom_placements(project: Project, number: int) -> tuple[int, ...]:
     only move while no stream places the number. Walked with the current
     counts, which is what the streams were written under.
     """
-    from shiny_mushroom.level import ANY_SHAPE
+    from shiny_mushroom.level_geometry import ANY_SHAPE
     from shiny_mushroom.sprites import parse_sprites
 
     counts = extra_byte_counts(project)
@@ -481,9 +487,9 @@ def custom_names(project: Project) -> dict[int, str]:
     build is where a bad file is refused with its name on it.
     """
     folder = KIND_FOLDERS["normal"]
-    metadata = _metadata(project, folder)
+    metadata = files_in(project, folder, ".json")
     found: dict[int, str] = {}
-    for stem in sorted(set(_files(project, folder)) | set(metadata)):
+    for stem in sorted(set(files_in(project, folder, ".asm")) | set(metadata)):
         number = _hex(stem)
         if number is None or not 0 <= number < sprite_code.NORMAL_NUMBERS:
             continue
@@ -521,41 +527,25 @@ FOLDERS = (*KIND_FOLDERS.values(), LIBRARY, ROUTINES)
 
 def make_folders(project: Project) -> tuple[Path, ...]:
     """Make every sprite folder exist, empty if need be -- what switching
-    the feature on does (:func:`shiny_mushroom.project_code.make_folders`'s
-    rule). Says which were made, relative to the overlay."""
-    made = []
-    for folder in FOLDERS:
-        held = project.overlay / project.base.name / folder
-        if not held.is_dir():
-            held.mkdir(parents=True, exist_ok=True)
-            made.append(held.relative_to(project.overlay))
-    return tuple(made)
+    the feature on does. Says which were made, relative to the overlay."""
+    return project_files.make_folders(project, FOLDERS)
 
 
 def carried(project: Project) -> tuple[Path, ...]:
-    """Every sprite file the project holds -- code, metadata and library --
-    which is what keeps the feature's switch down while there are any."""
-    found: list[Path] = []
-    for folder in (*KIND_FOLDERS.values(), LIBRARY):
-        held = project.overlay / project.base.name / folder
-        if not held.is_dir():
-            continue
-        found += sorted(
-            path.relative_to(project.overlay)
-            for path in held.iterdir()
-            if path.is_file() and path.suffix in (".asm", ".json")
-        )
-    return tuple(found)
+    """Every sprite file the project holds -- code, metadata, library and
+    shared routines -- which is what keeps the feature's switch down while
+    there are any."""
+    return project_files.carried(project, FOLDERS, (".asm", ".json"))
 
 
 def library_fragment(project: Project) -> str:
     """The fragment assembling the sprite library, one file per line."""
-    return sprite_code.lib_fragment(_files(project, LIBRARY))
+    return sprite_code.lib_fragment(files_in(project, LIBRARY, ".asm"))
 
 
 def routines_fragment(project: Project) -> str:
     """The fragment giving each shared routine its macro and its body."""
     try:
-        return sprite_code.routines_fragment(_files(project, ROUTINES))
+        return sprite_code.routines_fragment(files_in(project, ROUTINES, ".asm"))
     except sprite_code.SpriteCodeError as error:
         raise CodeError(str(error)) from None

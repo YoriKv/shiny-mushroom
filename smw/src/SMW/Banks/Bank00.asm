@@ -1981,8 +1981,13 @@ RegularNMI:
 	LDA.w !RAM_SMW_Misc_NMIToUseFlag
 	LSR
 #LM170Hijack_VRAMRearrangement1:
+if !Define_SMW_LevelGraphics == !TRUE
+	JML.l SMW_LevelGraphics_CompactLag	;\ A compact level's scroll held in a lag frame
+	NOP					;/ (Config/LevelGraphics.asm)
+else
 	BEQ.b NMINotSpecialLv
 	JMP.w CODE_00827A
+endif
 
 RunRegularNMI:
 	INC.b !RAM_SMW_Flag_Lagging	; Allow the game loop to run after NMI.
@@ -2003,7 +2008,11 @@ CODE_0081F7:
 
 CODE_008209:
 #LM170Hijack_VRAMRearrangement2:
+if !Define_SMW_LevelGraphics == !TRUE
+	JSL.l SMW_LevelGraphics_CompactUpload	;| Update Layer 1/2 tilemaps, a compact level's its own way (Config/LevelGraphics.asm).
+else
 	JSL.l SMW_UploadLevelLayer1And2Tilemaps_Main	;| Update Layer 1/2 tilemaps.
+endif
 	LDA.w !RAM_SMW_Flag_UploadLoadScreenLettersToVRAM
 	BEQ.b CODE_008217		;|| If set to do so, upload graphics for black screen messages (MARIO START/GAME OVER/TIME UP/etc).
 	JSR.w SMW_UploadLoadingLettersTiles_Main	;||  Then skip way down to the $12 tilemap handling.
@@ -2056,6 +2065,7 @@ NMINotSpecialLv:
 	STA.w !REGISTER_BG2VertScrollOffset	;|
 	LDA.b !RAM_SMW_Mirror_CurrentLayer2YPosHi	;|
 	STA.w !REGISTER_BG2VertScrollOffset	;/
+NMIScrollWritten:
 	LDA.w !RAM_SMW_Misc_NMIToUseFlag	; \ If in a normal (not special) level, branch
 	BEQ.b CODE_008292		; /
 CODE_00827A:
@@ -2564,9 +2574,15 @@ namespace SMW_UploadLevelAnimations
 ; colour 64. Note: LM will still show the animations.
 Main:
 #LM160Hijack_UploadLevelExAnimationData:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Upload	;\ The game's three uploads, the level's animations and colour $64 (Config/LevelAnimations.asm)
+	RTS					;|
+	NOP #2					;/ never reached
+else
 	REP.b #$20							;\ LM: Hijacks this location if the level ExAnimation feature is used (1.60+)
 	LDY.b #$80							;| This routine is for uploading the animation data to VRAM.
 	STY.w !REGISTER_VRAMAddressIncrementValue			;/
+endif
 	LDA.w #((!REGISTER_WriteToVRAMPortLo&$0000FF)<<8)+$01
 	STA.w DMA[$02].Parameters	; Parameters for DMA Transfer
 	LDY.b #!RAM_SMW_Graphics_DecompressedGFX33>>16
@@ -3162,8 +3178,12 @@ CODE_00872D:
 	ORA.b #$01
 	STA.w DMA[!Define_SMW_TilemapUploadDMAChannel].Parameters	; Parameters for DMA Transfer
 #LM170Hijack_VRAMRearrangement3:
+if !Define_SMW_LevelGraphics == !TRUE
+	JSL.l SMW_LevelGraphics_CompactStripe	;> A16, the address -- a compact level's layer stripes moved onto its maps (Config/LevelGraphics.asm)
+else
 	REP.b #$20			; A->16
 	LDA.b !RAM_SMW_Misc_ScratchRAM03				;\ Note: Layer GFX locations must be hardcoded due to this routine.
+endif
 	STA.w !REGISTER_VRAMAddressLo					;/
 	LDA.b [!RAM_SMW_Misc_ScratchRAM00],y
 	XBA
@@ -3227,14 +3247,23 @@ Main:
 	JMP.w DoneUpdatingLayer1	;/
 
 ModifyLayer1:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_UploadKind1	;> Or a horizontal level's row (Config/LevelDimensions.asm)
+else
 	LDA.b !RAM_SMW_Misc_LevelLayoutFlags	;\ Need to update Layer 1.
 	AND.b #$01			;| Jump down if in a vertical level.
+endif
 	BEQ.b HorizontalLayer1Level	;|
 	JMP.w VerticalLayer1Leve1	;/
 
 HorizontalLayer1Level:
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_UploadColumns1	;\ The four transfers sized to the level's height
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	LDY.b #$81			; \ Set "VRAM Address Increment Value" to x81
 	STY.w !REGISTER_VRAMAddressIncrementValue	; /  ; VRAM Address Increment Value
+endif
 	LDA.w !RAM_SMW_Blocks_Layer1VRAMUploadAddressHi
 	STA.w !REGISTER_VRAMAddressLo	; Address for VRAM Read/Write (Low Byte)
 	LDA.w !RAM_SMW_Blocks_Layer1VRAMUploadAddressLo
@@ -3369,14 +3398,23 @@ DoneUpdatingLayer1:
 	JMP.w DoneUpdatingLayer2	; Else, return.
 
 ModifyLayer2:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_UploadKind2	;> Or a horizontal level's row (Config/LevelDimensions.asm)
+else
 	LDA.b !RAM_SMW_Misc_LevelLayoutFlags	;\ Need to update Layer 2.
 	AND.b #$02			;| Jump down if in a vertical level.
+endif
 	BEQ.b HorizontalLayer2Level	;|
 	JMP.w VerticalLayer2Leve1	;/
 
 HorizontalLayer2Level:
+if !Define_SMW_LevelDimensions == !TRUE
+	JML.l SMW_LevelDimensions_UploadColumns2	;\ The four transfers sized to the level's height
+	NOP					;/ (Config/LevelDimensions.asm)
+else
 	LDY.b #$81
 	STY.w !REGISTER_VRAMAddressIncrementValue
+endif
 	LDA.w !RAM_SMW_Blocks_Layer2VRAMUploadAddressHi
 	STA.w !REGISTER_VRAMAddressLo	; Address for VRAM Read/Write (Low Byte)
 	LDA.w !RAM_SMW_Blocks_Layer2VRAMUploadAddressLo
@@ -3892,9 +3930,17 @@ NotInMode7Level:
 	JSL.l !RAM_SMW_Sprites_ResetSpriteOAMRt	; Move all sprites offscreen
 	JSL.l SMW_HandleStandardLevelCameraScroll_Main	;>Handle screen scrolling
 	JSL.l SMW_HandleScrollSpriteAndLayer3Scrolling_Main
+if !Define_SMW_LevelGraphics == !TRUE
+	JSL.l SMW_LevelGraphics_CompactScroll	; A compact level's tilemaps, or the stock check (Config/LevelGraphics.asm)
+else
 	JSL.l SMW_CheckIfLevelTilemapsNeedScrollUpdate_Main
+endif
 #LM160Hijack_LevelExAnimations2:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Frame		; The level's animations, the game's own with them (Config/LevelAnimations.asm)
+else
 	JSL.l SMW_LevelTileAnimations_Main
+endif
 NotInNormalLevel:
 	LDA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo	;\
 	PHA				;|
@@ -4432,17 +4478,44 @@ DecompressGFX32And33:
 	LDA.b #(SMW_GFX33>>16)
 	STA.b !RAM_SMW_Misc_ScratchRAM8C
 #LM000Hijack_4BPPGFX33_1:
+; A project with the managed graphics may hold GFX33 at 4bpp, declared in
+; graphics/added/formats.asm: then it decompresses straight into the
+; animated tiles' own buffer and the expansion below is stepped over. The
+; two buffers are in one bank, which Config/ManagedGraphicsMemory.asm
+; asserts, so the bank store stands for both.
+!SMW_GFX33Wide = !FALSE
+if !Define_SMW_ManagedGraphicsMemory == !TRUE
+	if defined("SMW_GFX33_Format")
+		!SMW_GFX33Wide = !TRUE
+	endif
+endif
+if !SMW_GFX33Wide == !TRUE
+	LDY.w #!RAM_SMW_Graphics_DecompressedGFX33
+else
 	LDY.w #!RAM_SMW_Graphics_DecompressedGFX32		; LM: Changes this to point to !RAM_SMW_Graphics_DecompressedGFX33 if the below hijack exists.
+endif
 	STY.b !RAM_SMW_Misc_ScratchRAM00	; |Store the address 7E/2000 at $00-$02
 	LDA.b #!RAM_SMW_Graphics_DecompressedGFX32>>16
 	STA.b !RAM_SMW_Misc_ScratchRAM02
 	JSR.w BeginDecompression	; decompression routine
 #LM000Hijack_4BPPGFX33_2:
+if !SMW_GFX33Wide == !TRUE
+	; The same eleven bytes as the five below: the file is already the
+	; buffer's shape, so the expansion is stepped over with the widths it
+	; would have left, and GFX32 is pointed at the staging area the
+	; expansion would have left the destination naming.
+	REP.b #$30			; AXY->16
+	LDA.w #!RAM_SMW_Graphics_DecompressedGFX32
+	STA.b !RAM_SMW_Misc_ScratchRAM00
+	BRA.b CODE_00B8D7
+	NOP #2				;> The bytes the displaced code leaves, never anything else
+else
 	LDA.b #!RAM_SMW_Graphics_DecompressedGFX33>>16		;\ LM: This code gets skipped over so that GFX33's graphics can be 4BPP
 	STA.b !RAM_SMW_Misc_ScratchRAM8F			;|
 	REP.b #$30						;|
 	LDA.w #!RAM_SMW_Graphics_DecompressedGFX33+$2FFE	;|
 	STA.b !RAM_SMW_Misc_ScratchRAM8D			;|
+endif
 	LDX.w #$23FF						;|
 CODE_00B8AD:							;|
 	LDY.w #$0008						;|
@@ -4616,7 +4689,7 @@ CODE_00B98F:
 
 ; Pointers to GFX00 through GFX31, low byte. Under
 ; !Define_SMW_ManagedGraphicsMemory these three tables stay here and go
-; unread: Main takes every file's pointer off the 256-row table at the head
+; unread: Main takes every file's pointer off the files table at the head
 ; of the graphics bank instead.
 GraphicsPtrLo:
 	db SMW_GFX00,SMW_GFX01,SMW_GFX02,SMW_GFX03,SMW_GFX04,SMW_GFX05,SMW_GFX06,SMW_GFX07
@@ -4655,14 +4728,16 @@ Main:
 	PLB				; / -> data bank
 if !Define_SMW_ManagedGraphicsMemory == !TRUE
 	; The same twenty-seven bytes as the three reads and the six stores
-	; below. The stub reads the file's pointer off the 256-row table at
-	; the head of the graphics bank, into the same scratch, so a file may
-	; be any number up to $FE and lie wherever the packing put it; the
-	; three tables below stay, unread. It then writes the destination the
-	; file's format byte calls for, which for a file larger than the
-	; buffer is the staging area at $7E2000 rather than the buffer the
-	; stores below always name. Y is the file number, 8-bit at every
-	; caller. See Config/ManagedGraphicsMemory.asm.
+	; below. The stub reads the file's pointer off the files table at the
+	; head of the graphics bank, into the same scratch, so a file may lie
+	; wherever the packing put it; the three tables below stay, unread. It
+	; then writes the destination the file's format byte calls for, which
+	; for a file larger than the buffer is the staging area at $7E2000
+	; rather than the buffer the stores below always name. Y is the file
+	; number, 8-bit at every caller, so this entry reaches $00-$FF; a file
+	; past $FF is decompressed by its whole number through
+	; LM_JMLHere_DecompressAnyGraphics below. See
+	; Config/ManagedGraphicsMemory.asm.
 	JSL.l SMW_ManagedGraphics_Pointer
 	NOP #23				;> The bytes the displaced reads and stores leave, never anything else
 else
@@ -8292,7 +8367,12 @@ CODE_00F472:
 	REP.b #$20			; A->16
 	LDA.b !RAM_SMW_Blocks_YPosLo
 #LM300Hijack_CustomLevelDimensions03:
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.b !RAM_SMW_LevelDimensions_Height	;\ The level's own bottom (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	CMP.w #$01B0			;|of #$01BO, branch
+endif
 	SEP.b #$20			; A->8
 	BCS.b CODE_00F4A0
 	AND.b #$F0			;>Round down to nearest 16x16
@@ -8308,11 +8388,19 @@ CODE_00F472:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00	;>Get few bits off of $00 (left 4 bits) the y position of blocks as it relates to the $C800 format (YYYYXXXX each screen).
 	CLC
 #LM300Hijack_CustomLevelDimensions04:
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.l !RAM_SMW_LevelDimensions_ScreenLo,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	ADC.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L1,x
+endif
 	STA.b !RAM_SMW_Misc_ScratchRAM00	;>And store to $00
 	LDA.b !RAM_SMW_Blocks_YPosHi
 #LM300Hijack_CustomLevelDimensions05:
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.l !RAM_SMW_LevelDimensions_ScreenHi,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	ADC.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L1,x
+endif
 	BRA.b CODE_00F4CD
 
 CODE_00F4A0:
@@ -8373,7 +8461,12 @@ CODE_00F4EC:
 	REP.b #$20			; A->16
 	LDA.b !RAM_SMW_Blocks_YPosLo
 #LM300Hijack_CustomLevelDimensions06:
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.b !RAM_SMW_LevelDimensions_Height	;\ The level's own bottom (Config/LevelDimensions.asm)
+	NOP					;/
+else
 	CMP.w #$01B0
+endif
 	SEP.b #$20			; A->8
 	BCS.b CODE_00F4E7		;>If x position beyond $01B0, branch
 	AND.b #$F0			;>Round down to nearest 16x16
@@ -8389,11 +8482,19 @@ CODE_00F4EC:
 	ORA.b !RAM_SMW_Misc_ScratchRAM00	;>Get few bits off of $00 (left 4 bits) the y position of blocks as it relates to the $C800 format (YYYYXXXX each screen).
 	CLC
 #LM300Hijack_CustomLevelDimensions07:
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.l !RAM_SMW_LevelDimensions_ScreenLo+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	ADC.l SMW_LevelDataLayoutTables_EightBitLo_Horizontal_L2,x
+endif
 	STA.b !RAM_SMW_Misc_ScratchRAM00	;>And store to $00
 	LDA.b !RAM_SMW_Blocks_YPosHi
 #LM300Hijack_CustomLevelDimensions08:
+if !Define_SMW_LevelDimensions == !TRUE
+	ADC.l !RAM_SMW_LevelDimensions_ScreenHi+!Define_SMW_LevelDimensions_Layer2Screen,x	;> The level's own screens (Config/LevelDimensions.asm)
+else
 	ADC.l SMW_LevelDataLayoutTables_EightBitHi_Horizontal_L2,x
+endif
 	BRA.b CODE_00F4CD		;>Get map16 number (player)
 
 CODE_00F51B:
@@ -8647,7 +8748,15 @@ CODE_00862F:
 	STA.w DMA[!Define_SMW_TilemapUploadDMAChannel].Destination	; / ; B Address
 	STY.w !REGISTER_DMAEnable	; Start DMA ; Regular DMA Channel Enable
 	STZ.b !RAM_SMW_Mirror_OAMAddressLo	; Clear the current OAM address.
+if !Define_SMW_LevelGraphics == !TRUE
+	; The same four bytes as the JSL below. The stub squares the four Layer
+	; 3 graphics slots with what the load wants -- a level's own, or the
+	; game's GFX28-GFX2B -- and then makes the displaced call. See
+	; Config/LevelGraphics.asm.
+	JSL.l SMW_LevelGraphics_Layer3Tiles
+else
 	JSL.l !RAM_SMW_Sprites_ResetSpriteOAMRt	;\ Clear OAM data.
+endif
 	JMP.w SMW_UploadOAMBuffer_Main	;/
 
 PARAMS_008649:
@@ -8669,8 +8778,13 @@ namespace SMW_InitializeFirst8KBOfRAM
 ; table (by setting $7F837B to #$0000 and the start of $7F837D to #$FF).
 Main:
 #LM160Hijack_ClearExAnimationDMASize:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Reset		;\ The animations' queue and triggers zeroed, then these two (Config/LevelAnimations.asm)
+	NOP					;/
+else
 	REP.b #$30				;\ LM: Hijacks here to jump to a routine in the expanded area that clears out the ExAnimation DMA size RAM addresses.
 	LDX.w #$1FFE				;/ Most likely used to prevent VRAM corruption
+endif
 CODE_008A53:
 #SA1Pack_VectorJMLsAndClearSA1RAM:
 if defined("Define_SMW_SA1")
@@ -8874,7 +8988,11 @@ CODE_00BED6:
 	STA.b !RAM_SMW_Blocks_YPosHi
 	LDY.b !RAM_SMW_Misc_ScratchRAM0C
 CODE_00BEEC:
+if !Define_SMW_LevelDimensions == !TRUE
+	CPY.w !RAM_SMW_LevelDimensions_GenerateBound	;> The tilemap's rows, or a tall level's (Config/LevelDimensions.asm)
+else
 	CPY.w #$0200
+endif
 	BCS.b ADDR_00BEBB
 	LDA.w !RAM_SMW_Misc_CurrentLayerBeingProcessedLo
 	ASL
@@ -8909,8 +9027,12 @@ endif
 	CLC
 	ADC.b !RAM_SMW_Misc_ScratchRAM07
 	TAY
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_GeneratePointer	;> The screen's pointer from the level's own screens (Config/LevelDimensions.asm)
+else
 	LDA.b [!RAM_SMW_Misc_ScratchRAM04],y
 	STA.b !RAM_SMW_Pointer_LoMap16BlockDataLo
+endif
 	STA.b !RAM_SMW_Pointer_HiMap16BlockDataLo
 	INY
 	LDA.b [!RAM_SMW_Misc_ScratchRAM04],y
@@ -8997,8 +9119,12 @@ CODE_00BF9B:
 	TAX
 	LDY.b !RAM_SMW_Mirror_CurrentLayer2YPosLo
 CODE_00BFB2:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_GenerateWindow	;> The edges, and a tall or compact level's rows (Config/LevelDimensions.asm)
+else
 	STX.b !RAM_SMW_Misc_ScratchRAM08
 	STY.b !RAM_SMW_Misc_ScratchRAM0A
+endif
 	JSR.w CODE_00BFBC
 CODE_00BFB9:
 	PLX
@@ -9874,10 +10000,16 @@ HandleMode7BossGFX:
 	BEQ.b NotIggyLarryOrReznor	; If zero flag set, don't update the tileset
 	JSR.w ConvertGFX27IntoNormallFormat
 NotIggyLarryOrReznor:
+if !Define_SMW_LevelGraphics == !TRUE
+	; The same four bytes as the two loads below. The stub also marks the
+	; four slots' high parts $0F, so with the $FF the loop stores the cache
+	; holds $FFF, the one number no file has. See Config/LevelGraphics.asm.
+	JSL.l SMW_LevelGraphics_Sentinel
+elseif !Define_SMW_ManagedGraphicsMemory == !TRUE
 	LDX.b #$03
-if !Define_SMW_ManagedGraphicsMemory == !TRUE
-	LDA.b #$FF			;> A number no file has: $80 is a file the managed graphics may add, and $FF never is
+	LDA.b #$FF			;> A number no slot holds: $80 is a file the managed graphics may add, and without the per-level graphics every slot's file is a stock one
 else
+	LDX.b #$03
 	LDA.b #$80			; my guess is that it gets called in the same set of routines
 endif
 Store80:
@@ -9887,7 +10019,12 @@ Store80:
 	RTS
 
 UploadGFXFile:
-if !Define_SMW_ManagedGraphicsMemory == !TRUE
+if !Define_SMW_LevelGraphics == !TRUE
+	; The same four bytes as the JSL below. The stub takes the slot's
+	; file's high part from beside $04-$07 and hands the whole number to
+	; the managed graphics' upload. See Config/LevelGraphics.asm.
+	JSL.l SMW_LevelGraphics_Upload
+elseif !Define_SMW_ManagedGraphicsMemory == !TRUE
 	; The same four bytes as the JSL below. The stub makes that call, then
 	; reads the file's format byte off the table at the head of the
 	; graphics bank: a 3bpp file returns here to the expansion below, a
@@ -10729,7 +10866,10 @@ CODE_00A01B:
 	TRB.b !RAM_SMW_Mirror_ColorMathSelectAndEnable
 CODE_00A01F:
 #LM230Hijack_CustomLayer3:
-if !Define_SMW_Layer3Settings == !TRUE
+if !Define_SMW_LevelGraphics == !TRUE
+	JML.l SMW_LevelGraphics_Layer3Map	;\ The level's own Layer 3 settings, then its own
+	NOP				;/ tilemap or this image (Config/LevelGraphics.asm)
+elseif !Define_SMW_ExtendedLevelHeader == !TRUE
 	JML.l SMW_Layer3Settings_Init	;\ The level's own Layer 3 settings, then
 	NOP				;/ this image (Config/Layer3Settings.asm)
 else
@@ -10855,7 +10995,11 @@ GameMode1FEntry:
 	JSL.l Bank0C			; Run main routines.
 	INC.b !RAM_SMW_Counter_LocalFrames
 #LM160Hijack_LevelExAnimations1:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Frame		; The level's animations, the game's own with them (Config/LevelAnimations.asm)
+else
 	JSL.l SMW_LevelTileAnimations_Main	; Handle tile animation.
+endif
 	JMP.w SMW_CompressOAMTileSizeBuffer_Main	; Prep OAM for upload.
 namespace off
 	%SetDuplicateOrNullPointer(SMW_GameMode1D_LoadYoshisHouse_GameMode1FEntry, SMW_GameMode1F_ShowYoshisHouse_Main)
@@ -11817,7 +11961,15 @@ namespace SMW_BufferLoadingLetterTiles
 Main:
 	LDY.b #$0F
 #LM000Hijack_DecompressAndConverGFXTo3BPP1:
+if !Define_SMW_ManagedGraphicsMemory == !TRUE
+	; The same four bytes as the JSL below. The stub makes that call and,
+	; for a GFX0F the project holds at 4bpp, folds the decompressed file
+	; back to 3bpp in place, so the copy below reads the shape it expects.
+	; See Config/ManagedGraphicsMemory.asm.
+	JSL.l SMW_ManagedGraphics_Collapse
+else
 	JSL.l SMW_GraphicsDecompressionRoutines_Main				; LM: Changes this to a JSL.l to $0EFC00
+endif
 	LDA.w !RAM_SMW_Flag_ActiveBonusGame
 	REP.b #$30			; AXY->16
 	BEQ.b CODE_00A842
@@ -11853,7 +12005,15 @@ CODE_00A85A:
 	SEP.b #$30			; AXY->8
 	LDY.b #$00
 #LM221Hijack_DisableSP1VRAMBackup2:
+if !Define_SMW_ManagedGraphicsMemory == !TRUE
+	; The same four bytes as the JSL below. The stub makes that call and,
+	; for a GFX00 the project holds at 4bpp, copies the twelve tiles whole
+	; and returns to CODE_00A8B3 past the 3bpp copy below. See
+	; Config/ManagedGraphicsMemory.asm.
+	JSL.l SMW_ManagedGraphics_SaveSP1
+else
 	JSL.l SMW_GraphicsDecompressionRoutines_Main				;\ LM: Skips the code indicated by this comment block. (2.21+)
+endif
 	REP.b #$30								;| This part of the routine is responsible for preserving tiles 4A-4F/5A-5F so they can be restored after the loading letters are done displaying
 	LDA.w #SMW_GraphicDecompressionBuffer[$4A].Tile				;| However, this is unnecessary in ROM hacks because Lunar Magic forces the graphics to reload regardless of which ones were loaded previously, meaning the loading letters will always be overwritten before the level fades in.
 	STA.b !RAM_SMW_Misc_ScratchRAM00					;| In the original SMW, it's unnecesary 99% of the time because switching between the overworld/levels will cause SP1 to load GFX 0F/00 and thus cause it to reload.
@@ -12236,7 +12396,15 @@ CODE_00A11B:
 	JSR.w SMW_UploadGraphicsFiles_Main
 	LDY.b #$14
 #LM000Hijack_Unknown00A149:
+if !Define_SMW_ManagedGraphicsMemory == !TRUE
+	; The same four bytes as the JSL below: GFX14 stays in the buffer for
+	; the overworld's water and waterfall tiles, which are read out of it as
+	; 3bpp every frame, so a 4bpp GFX14 is folded back to 3bpp in place.
+	; See Config/ManagedGraphicsMemory.asm.
+	JSL.l SMW_ManagedGraphics_Collapse
+else
 	JSL.l SMW_GraphicsDecompressionRoutines_Main
+endif
 	JSR.w SMW_BufferPalettesRoutines_Overworld_Sub
 	JSR.w SMW_UpdateEntirePalette_Main
 #LM000Hijack_Unknown00A153:
@@ -14708,7 +14876,11 @@ Main:
 	JMP.w CODE_00F75C		;>Vertical level code
 
 CODE_00F70D:
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.w !RAM_SMW_LevelDimensions_MaxCameraY	;> The level's own floor (Config/LevelDimensions.asm)
+else
 	LDA.w #$00C0			;>The lowest Y position the screen is allowed to scroll down in horizontal levels.
+endif
 	JSR.w CODE_00F7F4		;>Handle vertical scrolling.
 	LDY.w !RAM_SMW_Flag_Layer1HorizontalScrollLevelSetting	;\if horizontal scroll is disabled, skip to a jump to layer 2 scrolling
 	BEQ.b CODE_00F75A		;/
@@ -14941,9 +15113,17 @@ CODE_00F883:
 CODE_00F892:
 	CLC
 	ADC.b !RAM_SMW_Mirror_CurrentLayer1YPosLo
+if !Define_SMW_LevelDimensions == !TRUE
+	CMP.w !RAM_SMW_LevelDimensions_CameraFloor,y	;> The same three, the last the level's own floor (Config/LevelDimensions.asm)
+else
 	CMP.w DATA_00F6AD,y		;>Compare with #$00, unless if misc upwards scrolling, #$00C0
+endif
 	BPL.b CODE_00F89D		;>If below that point scroll the screen downwards.
+if !Define_SMW_LevelDimensions == !TRUE
+	LDA.w !RAM_SMW_LevelDimensions_CameraFloor,y
+else
 	LDA.w DATA_00F6AD,y
+endif
 CODE_00F89D:
 	STA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo
 	LDA.b !RAM_SMW_Misc_ScratchRAM04	;\Last screen for vertical level check
@@ -15093,8 +15273,12 @@ CODE_0096FA:
 	JSR.w SMW_HandleSPCUploads_CODE_008134	; Upload the level's music.
 	JSR.w SMW_InitializeLevelRAM_Main	; Initialize RAM, prepare Mario's entrance animation.
 #LM300Hijack_HorizontalScrollFixAndInitialFaceLeft:
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_Init	;> The level's height, and the last screen the pair set (Config/LevelDimensions.asm)
+else
 	LDA.b #$20			;\ Set maximum screen number to 0x20.
 	STA.b !RAM_SMW_Camera_LastScreenHoriz	;/
+endif
 	JSR.w CODE_00A796		; Get initial Layer 2 scroll positions.
 	INC.w !RAM_SMW_Flag_ScrollUpToPlayer	; Enable "vertical scroll at will" by default.
 	JSL.l SMW_HandleStandardLevelCameraScroll_Main	; Reset layer positions.
@@ -15184,7 +15368,11 @@ Main:
 	STZ.w !RAM_SMW_Flag_UploadLoadScreenLettersToVRAM
 	JSR.w SMW_SetStandardPPUSettings_Main
 	JSR.w SMW_InitializeStatusBarTilemap_Main
+if !Define_SMW_LevelGraphics == !TRUE
+	JSL.l SMW_LevelGraphics_PrepareLayers	; ->here; whether the level is compact, then the draw (Config/LevelGraphics.asm)
+else
 	JSL.l SMW_InitializeLevelLayer1And2Tilemaps_Main	; ->here
+endif
 	LDA.w !RAM_SMW_Misc_NMIToUseFlag
 	BPL.b PrepareNormalLevel
 	JSR.w PrepareMode7Level		; Working on this routine
@@ -15537,7 +15725,11 @@ Main:
 	TRB.b !RAM_SMW_Counter_LocalFrames
 -:
 #LM160Hijack_LevelExAnimations3:
+if !Define_SMW_LevelAnimations == !TRUE
+	JSL.l SMW_LevelAnimations_Frame		; The level's animations, the game's own with them (Config/LevelAnimations.asm)
+else
 	JSL.l SMW_LevelTileAnimations_Main
+endif
 	JSR.w SMW_UploadLevelAnimations_Main
 	INC.b !RAM_SMW_Counter_LocalFrames
 	LDA.b !RAM_SMW_Counter_LocalFrames
@@ -16289,6 +16481,8 @@ CODE_00A6CC:
 #LM000Hijack_JSLTo05DD00:
 if !Define_SMW_LunarMagicLevels == !TRUE
 	JSL.l SMW_LunarMagicLevels_EntranceFlags		;> The level's slippery and water flags (Config/LunarMagicLevels.asm)
+elseif !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_ScrollOpens			;> The camera against the level's own floor (Config/LevelDimensions.asm)
 else
 	LDA.b !RAM_SMW_Mirror_CurrentLayer1YPosLo			;\ LM: Inserts a JSL.l SMW_$05DD00 here.
 	CMP.b #$C0							;/

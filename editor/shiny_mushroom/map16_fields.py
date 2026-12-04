@@ -24,20 +24,22 @@ Qt-free, like every module a document lives in.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from shiny_mushroom.fields import Field, Number, Switch, readout
-from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.map16 import DEF_SIZE, TILE_COUNT, file_of, is_shared
-from shiny_mushroom.overworld_fields import (
-    CHAR_MASK,
+from shiny_mushroom.fields import (
     MIXED,
-    PALETTE_MASK,
-    PRIORITY_MASK,
-    X_FLIP_MASK,
-    Y_FLIP_MASK,
+    MIXED_TEXT,
+    EditableWordCells,
+    Field,
+    Number,
+    Readout,
+    readout,
+    uniform_text,
+    word_attribute_fields,
 )
+from shiny_mushroom.map16 import DEF_SIZE, TILE_COUNT, file_of, is_shared
+from shiny_mushroom.tilemap_word import CHAR_MASK
 
 #: The sheet's geometry: 16 tiles to a row, and the cell grid at twice that.
 SHEET_COLUMNS = 16
@@ -146,7 +148,7 @@ class _Words:
 
 
 @dataclass(frozen=True)
-class CellsEntry(_Words):
+class CellsEntry(EditableWordCells, _Words):
     """One or many 8x8 cells under edit, keyed by the cell grid."""
 
     keys: frozenset[int] = frozenset()
@@ -159,18 +161,9 @@ class CellsEntry(_Words):
     def _word(self, key: int) -> int:
         return self.word_in(*self._place(key))
 
-    def uniform(self, extract: Callable[[int], int]) -> int:
-        """What ``extract`` answers over every key, or :data:`MIXED`."""
-        values = {extract(self._word(key)) for key in self.keys}
-        return values.pop() if len(values) == 1 else MIXED
-
-    def with_bits(self, mask: int, bits: int) -> CellsEntry:
-        """This entry with ``mask``'s bits set to ``bits`` on every key."""
-        changes = {
-            self._place(key): (self._word(key) & ~mask & 0xFFFF) | bits
-            for key in self.keys
-        }
-        return replace(self, files=self._written(changes))
+    def _with_words(self, changes: dict[int, int]) -> CellsEntry:
+        placed = {self._place(key): word for key, word in changes.items()}
+        return replace(self, files=self._written(placed))
 
 
 @dataclass(frozen=True)
@@ -195,34 +188,16 @@ class TilesEntry(_Words):
         """Whether every key holds the all-``$FF`` unused definition."""
         return all(self.raw(tile) == b"\xff" * DEF_SIZE for tile in self.keys)
 
-    def _one(self, of: Callable[[int], str]) -> str:
-        """What ``of`` answers over every key, or ``mixed``."""
-        answers = {of(tile) for tile in self.keys}
-        return answers.pop() if len(answers) == 1 else "mixed"
-
     def file(self) -> str:
         """Where the tiles' bytes live and how far an edit reaches, or
         ``mixed`` across files."""
-        return self._one(lambda tile: file_note(tile, self.tileset, self.castle))
+        return uniform_text(
+            file_note(tile, self.tileset, self.castle) for tile in self.keys
+        )
 
     def definition(self) -> str:
         """The held bytes as hex, or ``mixed`` where the tiles differ."""
-        return self._one(lambda tile: self.raw(tile).hex().upper())
-
-
-def _mixed_hex(value: int, digits: int) -> str:
-    return "mixed" if value == MIXED else hexnum(value, digits)
-
-
-def _cell_flag(entry: CellsEntry, key: str, label: str, mask: int, hint: str) -> Field:
-    return Field(
-        key=key,
-        label=label,
-        kind=Switch(),
-        read=lambda e, mask=mask: e.uniform(lambda word: 1 if word & mask else 0),
-        write=lambda e, value, mask=mask: e.with_bits(mask, mask if value else 0),
-        hint=hint,
-    )
+        return uniform_text(self.raw(tile).hex().upper() for tile in self.keys)
 
 
 def cell_fields(entry: CellsEntry) -> list[Field]:
@@ -239,32 +214,38 @@ def cell_fields(entry: CellsEntry) -> list[Field]:
             write=lambda e, value: e.with_bits(CHAR_MASK, value & CHAR_MASK),
             hint="The 8x8 char this cell names, into the four graphics slots.",
         ),
-        Field(
-            key="palette-row",
-            label="Palette row",
-            kind=Number(0, 7),
-            read=lambda e: e.uniform(lambda word: (word >> 10) & 7),
-            write=lambda e, value: e.with_bits(PALETTE_MASK, (value & 7) << 10),
-            hint="Which sixteen-colour row the char's pixels index.",
-        ),
-        _cell_flag(
-            entry, "x-flip", "X flip", X_FLIP_MASK, "Mirror the char left to right."
-        ),
-        _cell_flag(
-            entry, "y-flip", "Y flip", Y_FLIP_MASK, "Mirror the char top to bottom."
-        ),
-        _cell_flag(
-            entry,
-            "priority",
-            "Priority",
-            PRIORITY_MASK,
-            "Draw this char in front of lower-priority layers.",
-        ),
-        readout(
-            "Entry",
-            lambda e: _mixed_hex(e.uniform(lambda word: word), 4),
-            hint="The raw tilemap word, attributes included.",
-        ),
+        *word_attribute_fields(),
+    ]
+
+
+def _shown_text(found: Field, record: object) -> str:
+    """``found``'s value as text, a mixed selection reading as ``mixed``.
+
+    :meth:`~shiny_mushroom.fields.Field.text` renders :data:`MIXED` as the
+    number it is, which a box showing a part-filled state hides and a label
+    cannot: a row read as text says so in words instead.
+    """
+    return MIXED_TEXT if found.value(record) == MIXED else found.text(record)
+
+
+def shown_cell_fields(entry: CellsEntry) -> list[Field]:
+    """:func:`cell_fields`'s rows, read out and written nowhere.
+
+    What a cell shown from a document this grid does not own offers: the
+    same char, palette row, flips and priority a cell under edit has --
+    which is what a person selecting one wants to know -- with no write, so
+    the panel draws each as a label rather than a box that would lie about
+    what a click there does.
+    """
+    return [
+        found
+        if isinstance(found.kind, Readout)
+        else replace(
+            found,
+            write=None,
+            show=lambda record, found=found: _shown_text(found, record),
+        )
+        for found in cell_fields(entry)
     ]
 
 

@@ -23,7 +23,7 @@ survives being small, being over busy artwork, and being looked at by somebody
 who does not separate the hues.
 
 Qt-free, like everything it is composited into. A glyph is emitted as runs in
-the same form :class:`~shiny_mushroom.sprites.SpritePlane` holds, so it costs
+the same form :class:`~shiny_mushroom.sprite_plane.SpritePlane` holds, so it costs
 the same to lay down as captured artwork does and needs no second path through
 the drawing code.
 """
@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from shiny_mushroom.level import BLOCK
+from shiny_mushroom.level_geometry import BLOCK
 
 #: What each character of a shape means. Outside is *left out* rather than
 #: filled: a glyph stands in front of the level exactly as a sprite does, and a

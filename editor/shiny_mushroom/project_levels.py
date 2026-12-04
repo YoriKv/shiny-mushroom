@@ -22,14 +22,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from shiny_mushroom import level_graphics, level_palettes, mwl
+from shiny_mushroom.build_output import built_symbols
 from shiny_mushroom.header import HEADER_SIZE, field_value, needs_layer2_data
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.layer2_table import Layer2Entry, Layer2Table
 from shiny_mushroom.layer2_table import choices as layer2_table_choices
-from shiny_mushroom.layer3 import REGION_IDS as LAYER3_REGIONS
-from shiny_mushroom.layer3 import SIZE as LAYER3_SIZE
 from shiny_mushroom.level_pointers import (
+    ADDED_BACKGROUND_PREFIX,
     ADDED_LAYER1_PREFIX,
+    ADDED_LAYER2_PREFIX,
     ADDED_NAME,
     ADDED_SPRITE_PREFIX,
     BANKS_FRAGMENT,
@@ -39,33 +40,43 @@ from shiny_mushroom.level_pointers import (
     StreamTarget,
     added_insertions,
     added_labels,
+    background_blob_path,
     deleted_fragment,
     sprite_banks_fragment,
     streams_fragment,
 )
-from shiny_mushroom.lunar_magic import REGION_IDS as LUNAR_MAGIC_REGIONS
-from shiny_mushroom.lunar_magic import SIZE as LUNAR_MAGIC_SIZE
+from shiny_mushroom.level_tables import (
+    ARRIVALS,
+    EXTENDED_HEADER,
+    LAYER3,
+    LEVEL_DIMENSIONS,
+    LUNAR_MAGIC,
+    SECONDARY_HEADER,
+    LevelTableGroup,
+)
 from shiny_mushroom.mwl import MwlError, layer2_payload, read_level, write_level
 from shiny_mushroom.project_files import (
     RAW_NAME,
     ProjectError,
     _capture,
     _now,
+    _remembered,
     _restore,
     _string_list,
     _write_atomic,
 )
-from shiny_mushroom.secondary_header import REGION_IDS as SECONDARY_REGIONS
-from shiny_mushroom.secondary_header import SIZE as SECONDARY_SIZE
-from smw_tools import asm_codec, asm_room, packed
+from smw_tools import asm_codec, asm_room, growable_banks, packed
+from smw_tools import custom_tiles as custom_tiles_tools
 from smw_tools.bases import base as rom_base
-from smw_tools.features import LEVEL_CUSTOM_PALETTES, applied
+from smw_tools.features import LEVEL_CUSTOM_PALETTES, applied, feature
 from smw_tools.levels import (
+    BACKGROUND,
     EMPTY_STREAM_SIZES,
     LAYER1_TABLE,
     LAYER2_TABLE,
     LAYER_1,
     LAYER_2,
+    LEVEL_BANK_INDEX,
     LEVEL_COUNT,
     LEVELS_DIR,
     NAMESPACE,
@@ -88,6 +99,7 @@ from smw_tools.levels import (
     regions_holding,
     runs_for,
     stock_stream_sizes,
+    stream_bank_runs,
     stream_definitions,
     stream_size,
     undecorated,
@@ -129,9 +141,10 @@ class LevelBanksFull(ProjectError):
 
     :class:`LevelRegionFull`'s counterpart for a cartridge whose level banks
     are packed (:func:`smw_tools.levels.pack`): there is one budget -- the
-    two banks, and the level bank behind them where the level memory is
-    expanded -- and what will not fit is whatever the packer had to leave
-    out.
+    two banks, the level bank behind them, and as many level streams' banks
+    past that as the cartridge can map -- and what will not fit is whatever
+    the packer had to leave out. Only the last of those ends the budget, so
+    the refusal says what ends it (:attr:`~smw_tools.levels.Packing.limit`).
     """
 
     def __init__(self, packing: Packing) -> None:
@@ -139,11 +152,11 @@ class LevelBanksFull(ProjectError):
         #: How many bytes have to come back out before everything fits.
         self.over = packing.over
         first, _size = packing.unplaced[0]
+        remedy = packing.limit or f"Take {self.over:,} bytes out of a level."
         super().__init__(
             f"the level banks are full: this save needs {self.over:,} bytes "
             f"more than the level runs hold end to end, and the first "
-            f"stream left out is {first.label or first.container}. Take "
-            f"{self.over:,} bytes out of a level."
+            f"stream left out is {first.label or first.container}. {remedy}"
         )
 
 
@@ -224,6 +237,23 @@ _SLOTS = {LAYER_1: mwl.LAYER1, LAYER_2: mwl.LAYER2, SPRITES: mwl.SPRITES}
 EMPTY_LAYER1 = bytes(5) + b"\xff"
 EMPTY_SPRITES = b"\x00\xff"
 
+#: The first stock background the loader gives page ``$81``: it compares the
+#: background's address with this one's (``SMW_LoadSublevel``), and bank
+#: ``$0C`` defines the blobs in address order.
+FIRST_PAGE_81_BACKGROUND = "SMW_Backgrounds_Layer2_Cave"
+
+
+def stock_background_page(base: Path, label: str) -> int | None:
+    """The background page the stock loader draws background ``label``
+    from -- ``$80`` before :data:`FIRST_PAGE_81_BACKGROUND`, ``$81`` from it
+    on, as bank ``$0C`` orders them -- or ``None`` for a label it defines
+    no blob under."""
+    labels = list(background_definitions(base))
+    if label not in labels or FIRST_PAGE_81_BACKGROUND not in labels:
+        return None
+    second = labels.index(label) >= labels.index(FIRST_PAGE_81_BACKGROUND)
+    return mwl.STOCK_BACKGROUND_PAGES[second]
+
 
 def _payload_size(container: Path, slot: int) -> int:
     """How many bytes one region of ``container`` contributes to the ROM.
@@ -293,6 +323,11 @@ class LevelFiles:
         entry = self.layer2_table().entry(level)
         if entry.background:
             return None
+        if entry.label.startswith(ADDED_LAYER2_PREFIX):
+            name = entry.label[len(ADDED_LAYER2_PREFIX) :]
+            if self.added_layer2_kind(name) != LAYER_2:
+                return None
+            return self.base / LEVELS_DIR / f"{name}.mwl"
         return layer2_container(entry.label, self.base, self.target)
 
     def layer2_stream(self, level: int) -> tuple[bytes, bytes] | None:
@@ -332,7 +367,7 @@ class LevelFiles:
         is, as its raw-overlay key -- or ``None`` when no file matches.
 
         A background has no name in the cartridge, only a position -- see
-        :func:`~shiny_mushroom.rom_patches.layer2_background_base` -- so the file
+        :func:`~shiny_mushroom.cart_image.layer2_background_start` -- so the file
         is identified by its bytes: the image's stream is compared against
         each background as the build would write it, the overlay's re-encoding
         where this project has edited one and the shipped file otherwise. The
@@ -353,6 +388,27 @@ class LevelFiles:
                     return key
         return None
 
+    def paged_background_home(self, level: int) -> str | None:
+        """The added level file whose container holds -- or, saved, will hold
+        -- ``level``'s Layer 2 as a paged background, or ``None`` where it
+        has none: the file its Layer 2 entry names
+        (``ShinyLevel_BG_<file>``) where it names one, and otherwise the
+        level's own Layer 1 file where that is an added file -- the home a
+        stock background takes when an edit gives it a tile no stock blob
+        can hold. A level of the disassembly's own files has no such home."""
+        try:
+            entry = self.layer2_table().entry(level)
+        except (OSError, ValueError):
+            return None
+        added = self.added_level_files()
+        if entry.label.startswith(ADDED_BACKGROUND_PREFIX):
+            name = entry.label[len(ADDED_BACKGROUND_PREFIX) :]
+            return name if name in added else None
+        where = self.level_file(level)
+        if where is None or where.layer1.stem not in added:
+            return None
+        return where.layer1.stem
+
     def save_level(
         self,
         level: int,
@@ -365,6 +421,11 @@ class LevelFiles:
         graphics: bytes | None = None,
         lunar_magic: bytes | None = None,
         layer3: bytes | None = None,
+        extended_header: bytes | None = None,
+        dimensions: bytes | None = None,
+        arrivals: bytes | None = None,
+        paged_background: tuple[str, Sequence[int]] | None = None,
+        animation: bytes | None = None,
     ) -> list[Path]:
         """Write level ``level`` into the overlay, and say which files moved.
 
@@ -425,17 +486,41 @@ class LevelFiles:
         others shares the row with them, as :meth:`also_changes` says.
 
         ``layer3`` is the level's four Layer 3 settings bytes, saved through
-        the ``levels.layer3_*`` regions the same way.
+        the ``levels.layer3_*`` regions the same way, and ``extended_header``
+        the three the same feature keeps its music and time limit in, through
+        ``levels.music`` and the two time regions.
 
-        ``lunar_magic`` is the level's four Lunar Magic settings bytes,
+        ``lunar_magic`` is the level's three Lunar Magic settings bytes,
         saved through the ``levels.lunar_magic_*`` asm regions exactly as
-        ``secondary`` is through its four -- the same tables, four more of
+        ``secondary`` is through its four -- the same tables, three more of
         them -- and only on a project whose cartridge has them: passed on
         one without the ``lunar-magic-levels`` feature it is refused, since
         the regions are not that cartridge's. A Layer 1 container that
-        keeps the four bytes itself, a Lunar Magic 3 file, has them written
-        into its level-information slot as well, so the file agrees with
-        the tables.
+        keeps Lunar Magic's bytes itself, a Lunar Magic 3 file, has them
+        written into its level-information slot as well, so the file agrees
+        with the tables. ``arrivals`` is the level's main and midway rows of
+        the same feature's arrival table, saved through ``levels.arrivals``
+        on the same terms.
+
+        ``dimensions`` is the level's dimensions byte, saved through the
+        ``levels.level_dimensions`` region on the same terms -- only on a
+        project whose cartridge has the ``level-dimensions`` feature -- and
+        written into a Lunar Magic 3 container's slot beside the four.
+
+        ``animation`` is the level's animations, its Layer 1 container's
+        region 6 whole (:attr:`shiny_mushroom.edit.Level.animation`), written
+        in the same rewrite where it moved; ``None`` leaves it alone.
+
+        ``paged_background`` is the level's Layer 2 as a *paged* background
+        -- the added file whose container holds it
+        (:meth:`paged_background_home`) and its tiles in the game's order --
+        written into that container's Layer 2 region
+        (:meth:`~shiny_mushroom.mwl.Container.with_layer2_tiles`) in the same
+        rewrite as the streams. Where the level's Layer 2 entry does not yet
+        name the file's background, it is pointed at it in the same save:
+        the level's background becomes its own, and every other level reading
+        the background it had keeps that one. Priced with the streams, since
+        the managed level banks pack it, and rolled back with them.
         """
         if graphics is not None:
             graphics = (
@@ -444,12 +529,16 @@ class LevelFiles:
                 else level_graphics.check(graphics)
             )
         emitted: list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]] = []
-        if secondary is not None:
-            emitted = self._emit_secondary(level, secondary, asm_runs or {})
-        if lunar_magic is not None:
-            emitted += self._emit_lunar_magic(level, lunar_magic, asm_runs or {})
-        if layer3 is not None:
-            emitted += self._emit_layer3(level, layer3, asm_runs or {})
+        for group, row in (
+            (SECONDARY_HEADER, secondary),
+            (LUNAR_MAGIC, lunar_magic),
+            (ARRIVALS, arrivals),
+            (LAYER3, layer3),
+            (EXTENDED_HEADER, extended_header),
+            (LEVEL_DIMENSIONS, dimensions),
+        ):
+            if row is not None:
+                emitted += self.emit_rows(level, group, row, asm_runs or {})
         where = self.level_file(level)
         if where is None:
             raise ProjectError(
@@ -473,10 +562,33 @@ class LevelFiles:
         paths = list(where.paths)
         if layer2_path is not None and layer2_path not in paths:
             paths.append(layer2_path)
+        paged_path = None
+        repoint: Layer2Entry | None = None
+        if paged_background is not None:
+            name, _tiles = paged_background
+            if growable_banks.CUSTOM_TILES_FEATURE not in self.next_base.features:
+                raise ProjectError(
+                    "a paged background is drawn by the Custom tiles feature, "
+                    "which this project's next build does not have"
+                )
+            if name not in self.added_level_files():
+                raise ProjectError(
+                    f"a paged background lives in an added level file, and "
+                    f"{name} is not one"
+                )
+            paged_path = self.base / LEVELS_DIR / f"{name}.mwl"
+            if paged_path not in paths:
+                paths.append(paged_path)
+            own = self._added_layer2_entry(name, BACKGROUND)
+            if self.layer2_table().entry(level) != own:
+                repoint = own
         written = []
         # Captured before the first write, so a refused save puts back exactly
         # what was there -- the same rule `_save_raws` keeps for a full region.
-        held = _capture(self.overlaid(path) for path in paths)
+        held = _capture(
+            self.overlaid(path)
+            for path in (*paths, *([self.base / LAYER2_TABLE] if repoint else []))
+        )
         for path in paths:
             container = self.source(path).read_bytes()
             held_layer1, held_sprites = read_level(container)
@@ -487,11 +599,28 @@ class LevelFiles:
                 None if path != layer2_path else layer2[0] + layer2[1],
                 graphics if path == where.layer1 else None,
                 lunar_magic if path == where.layer1 else None,
+                dimensions if path == where.layer1 else None,
+                arrivals if path == where.layer1 else None,
+                animation if path == where.layer1 else None,
             )
+            if path == paged_path and paged_background is not None:
+                try:
+                    rebuilt = (
+                        mwl.Container.read(rebuilt)
+                        .with_layer2_tiles(paged_background[1])
+                        .write()
+                    )
+                except MwlError as error:
+                    _restore(held)
+                    raise ProjectError(str(error)) from error
             destination = self.overlaid(path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(destination, rebuilt)
             written.append(destination)
+        if repoint is not None:
+            moved = self._write_layer2_pointer(level, repoint)
+            if moved is not None:
+                written.append(moved)
 
         # Asked of the written overlay rather than of the streams in hand, so
         # what is measured is what the build will read -- and so that a level
@@ -524,102 +653,131 @@ class LevelFiles:
                 _restore(held)
                 raise
 
+        if paged_background is not None:
+            # The blob the managed level banks incbin is derived from the
+            # container, so it follows the write.
+            written.extend(self.sync_level_fragments())
+
         # Priced at the top, so by here the write cannot refuse -- the same
         # order `save_world_map` keeps for its own fragments.
         written.extend(self._write_asm_regions(emitted))
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return written
 
-    def secondary_header(self, level: int) -> bytes:
-        """``level``'s four secondary-header bytes, as the build would read
-        them: one from each ``levels.secondary_header_*`` region, the
-        overlay's rows where this project has saved them."""
+    # -- the per-level byte tables ----------------------------------------------
+
+    def has_tables(self, group: LevelTableGroup) -> bool:
+        """Whether this project's cartridge keeps ``group``'s tables: every
+        cartridge does for the secondary header, and only one built with the
+        feature for a feature's group, whose build assembles no such tables
+        otherwise."""
+        return group.carried_by(self.cartridge_base)
+
+    def table_row(self, level: int, group: LevelTableGroup) -> bytes:
+        """``level``'s row of ``group``'s tables as the build would read it:
+        one byte from each region, the overlay's rows where this project has
+        saved them -- and empty on a cartridge without the tables."""
+        if not self.has_tables(group):
+            return b""
+        spans = group.spans(level)
         return bytes(
-            self.asm_rows(region_id)[0][level] for region_id in SECONDARY_REGIONS
+            value
+            for region_id in group.region_ids
+            for start, end in spans
+            for value in self.asm_rows(region_id)[0][start:end]
         )
 
-    def lunar_magic_settings(self, level: int) -> bytes:
-        """``level``'s four Lunar Magic settings bytes, as the build would
-        read them: one from each ``levels.lunar_magic_*`` region, the
-        overlay's rows where this project has saved them -- and empty on a
-        cartridge without the ``lunar-magic-levels`` feature, whose build
-        assembles no such tables."""
-        if not self.has_lunar_magic_settings:
-            return b""
-        return bytes(
-            self.asm_rows(region_id)[0][level] for region_id in LUNAR_MAGIC_REGIONS
-        )
-
-    @property
-    def has_lunar_magic_settings(self) -> bool:
-        """Whether this project's cartridge keeps the four tables."""
-        from smw_tools.lunar_magic_levels import is_enabled
-
-        return is_enabled(self.cartridge_base)
-
-    def layer3_settings(self, level: int) -> bytes:
-        """``level``'s four Layer 3 bytes, as the build would read them: one
-        from each ``levels.layer3_*`` region, the overlay's rows where this
-        project has saved them -- and empty on a cartridge without the
-        ``layer3-settings`` feature, whose build assembles no such tables."""
-        if not self.has_layer3_settings:
-            return b""
-        return bytes(self.asm_rows(region_id)[0][level] for region_id in LAYER3_REGIONS)
-
-    @property
-    def has_layer3_settings(self) -> bool:
-        """Whether this project's cartridge keeps the four Layer 3 tables."""
-        from smw_tools.layer3_settings import is_enabled
-
-        return is_enabled(self.cartridge_base)
-
-    def save_layer3_settings(
+    def save_table_row(
         self,
         level: int,
-        settings: bytes,
+        group: LevelTableGroup,
+        values: bytes,
         asm_runs: dict[str, asm_room.Run] | None = None,
     ) -> list[Path]:
-        """Write ``level``'s four Layer 3 bytes into the regions on their
-        own, with no level save to ride on. Priced and refused exactly as a
-        save's are."""
-        emitted = self._emit_layer3(level, settings, asm_runs or {})
+        """Write ``level``'s row of ``group`` into the regions on their own,
+        with no level save to ride on -- what an imported container's
+        settings land through. Priced and refused exactly as a save's are."""
+        emitted = self.emit_rows(level, group, values, asm_runs or {})
         if not emitted:
             return []
         written = self._write_asm_regions(emitted)
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return written
 
-    def _emit_layer3(
+    def emit_rows(
         self,
         level: int,
-        settings: bytes,
+        group: LevelTableGroup,
+        values: bytes,
         runs: dict[str, asm_room.Run],
     ) -> list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]]:
-        """Price ``level``'s four Layer 3 bytes as region fragments, the
-        same rule the other per-level tables keep: only the tables whose row
-        changes are emitted, and one put back to the disassembly's own is a
-        revert. Pure."""
-        if len(settings) != LAYER3_SIZE:
+        """Price ``level``'s row of ``group`` as region fragments.
+
+        Only the tables whose row actually changes are emitted -- the other
+        overlays stay exactly as they are -- and a table whose rows come back
+        to the disassembly's own is a revert, decided by
+        :meth:`_emit_asm_regions` as for any region. Pure, like the pricing
+        it delegates to. Refused on a cartridge without the tables, since the
+        regions are not that cartridge's.
+        """
+        try:
+            group.check(values)
+        except ValueError as error:
+            raise ProjectError(str(error)) from None
+        if not self.has_tables(group):
+            plural = "s" if group.size != 1 else ""
             raise ProjectError(
-                f"the Layer 3 settings are {LAYER3_SIZE} bytes, not {len(settings)}"
-            )
-        if not self.has_layer3_settings:
-            raise ProjectError(
-                "this project's cartridge has no Layer 3 tables: turn on "
-                "Per-level Layer 3 first"
+                f"this project's cartridge has no {group.name} table{plural}: "
+                f"turn on {feature(group.feature_id).name} first"
             )
         models: dict[str, object] = {}
-        for region_id, value in zip(LAYER3_REGIONS, settings, strict=True):
+        spans = group.spans(level)
+        at = 0
+        for region_id in group.region_ids:
             rows = list(self.asm_rows(region_id)[0])
-            if rows[level] == value:
+            held = list(rows)
+            for start, end in spans:
+                rows[start:end] = values[at : at + end - start]
+                at += end - start
+            if rows == held:
                 continue
-            rows[level] = value
             models[region_id] = (tuple(rows),)
         if not models:
             return []
         return self._emit_asm_regions(
             models, {found: runs[found] for found in models if found in runs}
         )
+
+    # Each group's reading and save under the name the windows ask by.
+
+    def secondary_header(self, level: int) -> bytes:
+        """``level``'s four secondary-header bytes -- :meth:`table_row`."""
+        return self.table_row(level, SECONDARY_HEADER)
+
+    def lunar_magic_settings(self, level: int) -> bytes:
+        """``level``'s three Lunar Magic bytes -- :meth:`table_row`."""
+        return self.table_row(level, LUNAR_MAGIC)
+
+    def level_arrivals(self, level: int) -> bytes:
+        """``level``'s main and midway rows of the arrival table --
+        :meth:`table_row`."""
+        return self.table_row(level, ARRIVALS)
+
+    @property
+    def has_arrivals(self) -> bool:
+        return self.has_tables(ARRIVALS)
+
+    def save_level_arrivals(
+        self,
+        level: int,
+        rows: bytes,
+        asm_runs: dict[str, asm_room.Run] | None = None,
+    ) -> list[Path]:
+        return self.save_table_row(level, ARRIVALS, rows, asm_runs)
+
+    @property
+    def has_lunar_magic_settings(self) -> bool:
+        return self.has_tables(LUNAR_MAGIC)
 
     def save_lunar_magic_settings(
         self,
@@ -627,79 +785,57 @@ class LevelFiles:
         settings: bytes,
         asm_runs: dict[str, asm_room.Run] | None = None,
     ) -> list[Path]:
-        """Write ``level``'s four bytes into the regions on their own --
-        what an imported container's settings land through, with no level
-        save to ride on. Priced and refused exactly as a save's are."""
-        emitted = self._emit_lunar_magic(level, settings, asm_runs or {})
-        if not emitted:
-            return []
-        written = self._write_asm_regions(emitted)
-        self._write_metadata({"modified": _now()})
-        return written
+        return self.save_table_row(level, LUNAR_MAGIC, settings, asm_runs)
 
-    def _emit_lunar_magic(
+    def layer3_settings(self, level: int) -> bytes:
+        """``level``'s four Layer 3 bytes -- :meth:`table_row`."""
+        return self.table_row(level, LAYER3)
+
+    @property
+    def has_layer3_settings(self) -> bool:
+        """One feature carries the extended header's seven tables, so this
+        and :attr:`has_extended_header` are one answer."""
+        return self.has_tables(LAYER3)
+
+    def save_layer3_settings(
         self,
         level: int,
         settings: bytes,
-        runs: dict[str, asm_room.Run],
-    ) -> list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]]:
-        """Price ``level``'s four Lunar Magic bytes as region fragments, the
-        secondary header's rule for the same shape of table: only the tables
-        whose row changes are emitted, and one put back to the disassembly's
-        own is a revert. Pure."""
-        if len(settings) != LUNAR_MAGIC_SIZE:
-            raise ProjectError(
-                f"the Lunar Magic settings are {LUNAR_MAGIC_SIZE} bytes, "
-                f"not {len(settings)}"
-            )
-        if not self.has_lunar_magic_settings:
-            raise ProjectError(
-                "this project's cartridge has no Lunar Magic tables: turn on "
-                "Lunar Magic level compatibility first"
-            )
-        models: dict[str, object] = {}
-        for region_id, value in zip(LUNAR_MAGIC_REGIONS, settings, strict=True):
-            rows = list(self.asm_rows(region_id)[0])
-            if rows[level] == value:
-                continue
-            rows[level] = value
-            models[region_id] = (tuple(rows),)
-        if not models:
-            return []
-        return self._emit_asm_regions(
-            models, {found: runs[found] for found in models if found in runs}
-        )
+        asm_runs: dict[str, asm_room.Run] | None = None,
+    ) -> list[Path]:
+        return self.save_table_row(level, LAYER3, settings, asm_runs)
 
-    def _emit_secondary(
+    def extended_header(self, level: int) -> bytes:
+        """``level``'s three music and time bytes -- :meth:`table_row`."""
+        return self.table_row(level, EXTENDED_HEADER)
+
+    @property
+    def has_extended_header(self) -> bool:
+        return self.has_tables(EXTENDED_HEADER)
+
+    def save_extended_header(
         self,
         level: int,
-        secondary: bytes,
-        runs: dict[str, asm_room.Run],
-    ) -> list[tuple[asm_codec.AsmRegion, dict[Path, str] | None]]:
-        """Price ``level``'s secondary-header bytes as region fragments.
+        settings: bytes,
+        asm_runs: dict[str, asm_room.Run] | None = None,
+    ) -> list[Path]:
+        return self.save_table_row(level, EXTENDED_HEADER, settings, asm_runs)
 
-        Only the tables whose row actually changes are emitted -- the other
-        overlays stay exactly as they are -- and a table whose rows come back
-        to the disassembly's own is a revert, decided by
-        :meth:`_emit_asm_regions` as for any region. Pure, like the pricing
-        it delegates to.
-        """
-        if len(secondary) != SECONDARY_SIZE:
-            raise ProjectError(
-                f"a secondary header is {SECONDARY_SIZE} bytes, not {len(secondary)}"
-            )
-        models: dict[str, object] = {}
-        for region_id, value in zip(SECONDARY_REGIONS, secondary, strict=True):
-            rows = list(self.asm_rows(region_id)[0])
-            if rows[level] == value:
-                continue
-            rows[level] = value
-            models[region_id] = (tuple(rows),)
-        if not models:
-            return []
-        return self._emit_asm_regions(
-            models, {found: runs[found] for found in models if found in runs}
-        )
+    def level_dimensions(self, level: int) -> bytes:
+        """``level``'s dimensions byte -- :meth:`table_row`."""
+        return self.table_row(level, LEVEL_DIMENSIONS)
+
+    @property
+    def has_level_dimensions(self) -> bool:
+        return self.has_tables(LEVEL_DIMENSIONS)
+
+    def save_level_dimensions(
+        self,
+        level: int,
+        dimensions: bytes,
+        asm_runs: dict[str, asm_room.Run] | None = None,
+    ) -> list[Path]:
+        return self.save_table_row(level, LEVEL_DIMENSIONS, dimensions, asm_runs)
 
     def level_room(self, region: LevelRegion) -> int:
         """How many bytes ``region`` still has spare: negative when it overflows.
@@ -793,8 +929,6 @@ class LevelFiles:
         priced at the old length until the build it already owes. Zero on a
         project that has never been built, or whose build placed no level
         bank -- which is every project without one of the bank's features."""
-        from shiny_mushroom.build import built_symbols
-
         symbols = built_symbols(self)
         if symbols is None:
             return 0
@@ -811,11 +945,40 @@ class LevelFiles:
     ) -> tuple[LevelRun, ...]:
         """The runs the packer fills on ``base`` -- the next build's, unless a
         feature switch is pricing another -- with the palettes' bytes and
-        the project's code in front of the level bank's:
-        :func:`smw_tools.levels.runs_for`."""
+        the project's code in front of the level bank's, and the level
+        streams' banks the streams need past it
+        (:attr:`~smw_tools.levels.Packing.runs`)."""
+        return self.level_packing(base, palettes).runs
+
+    def level_stream_room(
+        self, base: RomBase | None = None
+    ) -> tuple[tuple[LevelRun, ...], str]:
+        """Every level streams' bank ``base`` could reserve, as runs of the
+        packing, and the sentence that says what ends them
+        (:func:`smw_tools.growable_banks.stream_room`, ``stream_limit``):
+        the banks open one past the level animations', so where they start
+        follows from every growable run below them."""
         if base is None:
             base = self.next_base
-        return runs_for(base, self.level_bank_ahead(palettes))
+        counts = self.growable_counts(base)
+        first, most = growable_banks.stream_room(base, *counts)
+        return (
+            stream_bank_runs(first, most),
+            growable_banks.stream_limit(base, *counts),
+        )
+
+    def level_stream_banks(self, base: RomBase | None = None) -> int:
+        """How many level streams' banks this project's next build reserves
+        -- the smallest count its streams fit
+        (:attr:`~smw_tools.levels.Packing.opened`), and none where the level
+        banks are stock. What the build hands the assembler as
+        ``Define_SMW_LevelStreamsBankCount`` and what sizes the cartridge
+        (:meth:`cartridge_needed`)."""
+        if base is None:
+            base = self.next_base
+        if not is_managed(base):
+            return 0
+        return self.level_packing(base).opened
 
     def level_packing(
         self, base: RomBase | None = None, palettes: int | None = None
@@ -834,35 +997,71 @@ class LevelFiles:
         feature switch is pricing the one it is going to; ``palettes`` is
         how many levels wear a custom palette, the saved number unless a
         palette save is pricing the one it is about to make. Both decide
-        the runs (:meth:`level_runs`).
+        the runs (:meth:`level_runs`). Past the level bank the packing may
+        open every level streams' bank the cartridge could reserve
+        (:meth:`level_stream_room`) and keeps the ones it needed, so it fits
+        until those run out.
         """
         if base is None:
             base = self.next_base
-        stock = stock_stream_sizes(self.base, self.target.romid)
+        return self._packed_levels(
+            base, runs_for(base, self.level_bank_ahead(palettes))
+        )
+
+    def _streams_spill(self, base: RomBase) -> bool:
+        """Whether every stream fits with the level bank's run left wholly
+        to the occupants ahead of it -- the level streams' banks taking what
+        the level bank would have held. Where they do, those occupants are
+        bounded by the bank alone: whatever they take, the streams move on
+        past it and the build reserves another bank."""
+        run = level_bank_run(base, self.level_bank_ahead())
+        empty = LevelRun(start=run.start, end=run.start)
+        stock = runs_for(base)[:LEVEL_BANK_INDEX]
+        return self._packed_levels(base, (*stock, empty)).fits
+
+    def _packed_levels(self, base: RomBase, runs: Sequence[LevelRun]) -> Packing:
+        """:meth:`level_packing` over ``runs``, with the level streams' banks
+        behind them.
+
+        A container that cannot be read or is too short to hold a stream
+        table is a :class:`ProjectError` naming it, here where every pricing
+        of the level banks starts -- the cartridge size, the ROM Size menu,
+        an import's plan -- so one bad file is one sentence and not an
+        ``OSError`` through a caller that only expected a project's refusal."""
+        try:
+            stock = stock_stream_sizes(self.base, self.target.romid)
+        except (OSError, ValueError) as error:
+            raise ProjectError(
+                f"the level containers cannot be priced: {error}"
+            ) from error
         edited = self._edited_containers()
         deleted = set(self.deleted_level_labels())
 
         def size_of(insertion) -> int:  # noqa: ANN001 - an Insertion
             if insertion.label in deleted:
                 return EMPTY_STREAM_SIZES[insertion.kind]
-            path = edited.get(insertion.container)
-            if path is not None:
-                return stream_size(path, insertion.kind)
+            try:
+                if insertion.kind == BACKGROUND:
+                    return len(self.added_background(insertion.container) or b"")
+                path = edited.get(insertion.container)
+                if path is not None:
+                    return stream_size(path, insertion.kind)
+            except (OSError, ValueError) as error:
+                raise ProjectError(
+                    f"{insertion.container}.mwl cannot be priced: {error}"
+                ) from error
             return stock[(insertion.container, insertion.kind)]
 
         # The added files' streams last, as the close packs them: a region of
         # their own on the packer's terms, after the banks'.
         regions = list(managed_regions(self.base, self.target))
-        added = added_insertions(self.added_level_files())
+        added = added_insertions(self.added_level_files(), self.added_layer2_kinds())
         if added:
             regions.append(
                 LevelRegion(name="added", start=0, end=None, insertions=added)
             )
-        return pack(
-            regions,
-            size_of,
-            runs=self.level_runs(base, palettes),
-        )
+        room, limit = self.level_stream_room(base)
+        return pack(regions, size_of, runs=runs, room=room, limit=limit)
 
     def level_bank_spare(self, palettes: int | None = None) -> int:
         """How many bytes the level bank has left behind its occupants on
@@ -875,33 +1074,43 @@ class LevelFiles:
         the head, the project's code what the last build measured behind
         them (:meth:`level_code_bytes`), the streams the managed level banks
         pack take what follows, and what is spare is what any of them may
-        still grow into.
+        still grow into. **The streams yield**: where they all fit past the
+        level bank in the level streams' banks the cartridge can still
+        reserve, the bank's room is the occupants' ahead of them, whole.
         """
         base = self.next_base
         run = level_bank_run(base, self.level_bank_ahead(palettes))
-        if not is_managed(base):
+        if not is_managed(base) or self._streams_spill(base):
             return run.size
         packing = self.level_packing(base, palettes)
         if not packing.fits:
             return -packing.over
-        return run.size - packing.used[-1]
+        return run.size - packing.used[LEVEL_BANK_INDEX]
 
     def level_palette_capacity(self) -> int:
         """How many levels may wear a custom palette on this project's next
         build: :func:`shiny_mushroom.level_palettes.capacity` over what the
-        level bank has once the packed level streams have taken theirs --
+        level bank has ahead of the packed level streams --
         :data:`shiny_mushroom.level_palettes.CAPACITY` with the bank to
-        themselves, fewer where the streams, the project's code or the
-        per-level graphics' block ahead share it."""
+        themselves, fewer where the project's code or the per-level tables'
+        blocks ahead share it. The streams yield to the palettes, moving on
+        into the level streams' banks (:meth:`level_bank_spare`); only where
+        those cannot hold them do the streams packed into the level bank
+        take slots away."""
         base = self.next_base
         room = level_bank_run(base, self.level_code_bytes()).size
-        if is_managed(base):
+        if is_managed(base) and not self._streams_spill(base):
             held = len(self.level_palettes())
             packing = self.level_packing(base, held)
             if not packing.fits:
                 return held
-            room -= packing.used[-1]
+            room -= packing.used[LEVEL_BANK_INDEX]
         return level_palettes.capacity(room)
+
+    def edited_containers(self) -> dict[str, Path]:
+        """Container name -> the overlay's copy, for every level this has
+        saved or added -- the files that can differ from the checkout's."""
+        return self._edited_containers()
 
     def _edited_containers(self) -> dict[str, Path]:
         """Container name -> the overlay's copy, for every level this has saved."""
@@ -980,7 +1189,7 @@ class LevelFiles:
                 _write_atomic(overlaid, kept)
             removed.append(overlaid)
         if removed:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return removed
 
     def _layer2_borrowed(self, path: Path, by: Sequence[int]) -> bool:
@@ -1011,6 +1220,53 @@ class LevelFiles:
             self.overlaid(path).is_file() for path in where.paths
         )
 
+    # -- the per-level graphics -----------------------------------------------
+
+    @_remembered
+    def level_graphics(self) -> dict[int, bytes]:
+        """The graphics rows this project's levels carry, by level number --
+        the eight bytes the ``level-graphics`` feature reads for each
+        (:mod:`shiny_mushroom.level_graphics`) -- for every level whose row
+        names a file.
+
+        Read off the containers as the build would read them
+        (:meth:`level_file`, then :meth:`source`): the row is the Layer 1
+        container's, so the level numbers sharing a container -- ``$015``,
+        ``$016`` and ``$017`` -- share a row, exactly as they share the
+        level. What the build's derived fragment names
+        (:func:`smw_tools.level_graphics.fragment_from_containers`).
+
+        There is no cheap way of saying "no level has one" -- the row is in
+        each level's own container, so the answer is a read of every
+        container, about 600 ms on the DrvFs a Windows checkout is under --
+        and a patch gather asks on every redraw, so it is remembered
+        (:func:`_remembered`). Treat what comes back as read-only: every
+        caller after the first shares it.
+        """
+        return level_graphics.rows_for(self._level_containers())
+
+    def level_graphics_record(self, level: int) -> bytes:
+        """``level``'s graphics row as its container holds it, or empty for
+        none -- what a document is read with, ahead of the cartridge's own
+        row. One level's answer through the same reader as the whole
+        project's (:func:`shiny_mushroom.level_graphics.rows_for`), so the
+        two cannot disagree about what a row is."""
+        where = self.level_file(level)
+        if where is None:
+            return b""
+        return level_graphics.rows_for({level: self.source(where.layer1)}).get(
+            level, b""
+        )
+
+    def _level_containers(self) -> dict[int, Path]:
+        """Every level number and the container its Layer 1 comes out of, as
+        the build would read it -- the resolution the graphics rows are read
+        through."""
+        return {
+            level: self.source(where.layer1)
+            for level, where in self.level_map().items()
+        }
+
     # -- the Layer 2 pointer table --------------------------------------------
 
     def layer2_table(self) -> Layer2Table:
@@ -1033,17 +1289,168 @@ class LevelFiles:
         reads it: the unused levels' own Layer 2 streams are reachable only
         this way, and pointing a number at one is what makes them a level
         again. A stream whose label the project has deleted is not offered:
-        it loads as the empty level.
+        it loads as the empty level. And every added file's own Layer 2 the
+        build inserts (:meth:`added_layer2_kinds`).
         """
+        own = (
+            self._added_layer2_entry(name, kind)
+            for name, kind in self.added_layer2_kinds().items()
+        )
+        return layer2_table_choices(
+            self.layer2_table(),
+            self._stock_layer2(),
+            extra=(*self._inserted_layer2(), *own),
+        )
+
+    def _inserted_layer2(self) -> tuple[Layer2Entry, ...]:
+        """Every Layer 2 stream the level banks insert under a label the
+        project has not deleted."""
         deleted = set(self.deleted_level_labels())
-        inserted = (
+        return tuple(
             Layer2Entry(NAMESPACE + label, background=False)
             for label, one in stream_definitions(self.base, self.target).items()
             if one.kind == LAYER_2 and label not in deleted
         )
-        return layer2_table_choices(
-            self.layer2_table(), self._stock_layer2(), extra=inserted
+
+    def added_layer2_kinds(self) -> dict[str, str]:
+        """Added file -> the Layer 2 the build inserts for it, for every
+        added file that has one (:meth:`added_layer2_kind`)."""
+        found: dict[str, str] = {}
+        named = self._named_added_layer2()
+        for name in self.added_level_files():
+            kind = self._added_layer2_kind(name, named)
+            if kind is not None:
+                found[name] = kind
+        return found
+
+    def added_layer2_kind(self, name: str) -> str | None:
+        """What the build inserts of added file ``name``'s own Layer 2:
+        :data:`~smw_tools.levels.LAYER_2` for a stream of objects no stream
+        the banks insert holds, :data:`~smw_tools.levels.BACKGROUND` for a
+        background no stock blob draws -- packed as a paged background,
+        which the custom tiles' load draws, so only where the next build has
+        that feature -- and ``None`` where the tree already holds it
+        (:meth:`layer2_for_container` finds that), the file has neither, or
+        its background names a page no container numbers.
+
+        **An entry naming the file's own label keeps it inserted.** Where
+        the Layer 2 table names ``ShinyLevel_L2_<name>`` or
+        ``ShinyLevel_BG_<name>``, the tree coming to hold the same Layer 2
+        later -- a deleted stream restored -- does not take the insertion
+        away from under the entry: what the table names is what the build
+        defines. What no table entry can keep is a Layer 2 the file no
+        longer has, or a paged background without the custom tiles; the
+        build refuses those by name
+        (:meth:`undefined_layer2_entries`)."""
+        return self._added_layer2_kind(name, self._named_added_layer2())
+
+    def _named_added_layer2(self) -> frozenset[str]:
+        """Every added file's Layer 2 label the Layer 2 table names."""
+        try:
+            entries = self.layer2_table().entries
+        except (OSError, ValueError):
+            return frozenset()
+        return frozenset(
+            entry.label
+            for entry in entries
+            if entry.label.startswith((ADDED_LAYER2_PREFIX, ADDED_BACKGROUND_PREFIX))
         )
+
+    def _added_layer2_kind(self, name: str, named: frozenset[str]) -> str | None:
+        held = self._held_container(name)
+        if held is None:
+            return None
+        pinned = (
+            ADDED_LAYER2_PREFIX + name in named
+            or ADDED_BACKGROUND_PREFIX + name in named
+        )
+        if not pinned and self._layer2_match(name, held) is not None:
+            return None
+        if held.layer2_is_background:
+            if growable_banks.CUSTOM_TILES_FEATURE not in self.next_base.features:
+                return None
+            return BACKGROUND if held.layer2_tiles() is not None else None
+        try:
+            payload = held.payload(mwl.LAYER2)
+        except MwlError:
+            return None
+        return LAYER_2 if len(payload) > HEADER_SIZE else None
+
+    def undefined_layer2_entries(self) -> dict[int, str]:
+        """Level -> the added file's Layer 2 label its entry names, for every
+        level whose entry names one the next build does not define -- the
+        file gone, its Layer 2 no longer what the label is of, or a paged
+        background on a cartridge without the custom tiles. Each is an
+        undefined label to asar, which the build refuses by name first. A
+        tree with no Layer 2 table names nothing."""
+        try:
+            entries = self.layer2_table().entries
+        except FileNotFoundError:
+            return {}
+        naming = {
+            level: entry.label
+            for level, entry in enumerate(entries)
+            if entry.label.startswith((ADDED_LAYER2_PREFIX, ADDED_BACKGROUND_PREFIX))
+        }
+        if not naming:
+            return {}
+        defined = added_labels(self.added_level_files(), self.added_layer2_kinds())
+        return {level: label for level, label in naming.items() if label not in defined}
+
+    def added_background(self, name: str) -> bytes | None:
+        """Added file ``name``'s paged background as the build inserts it
+        (:func:`smw_tools.custom_tiles.paged_background`), or ``None`` for a
+        file whose background the build does not insert."""
+        if self.added_layer2_kind(name) != BACKGROUND:
+            return None
+        held = self._held_container(name)
+        tiles = None if held is None else held.layer2_tiles()
+        if tiles is None:
+            return None
+        return custom_tiles_tools.paged_background(tiles)
+
+    def _held_container(self, name: str) -> mwl.Container | None:
+        path = self.source(self.base / LEVELS_DIR / f"{name}.mwl")
+        try:
+            return mwl.Container.read(path.read_bytes())
+        except (MwlError, OSError):
+            return None
+
+    @staticmethod
+    def _added_layer2_entry(name: str, kind: str) -> Layer2Entry:
+        """The entry pointing at added file ``name``'s inserted Layer 2."""
+        if kind == BACKGROUND:
+            return Layer2Entry(
+                ADDED_BACKGROUND_PREFIX + name, background=True, paged=True
+            )
+        return Layer2Entry(ADDED_LAYER2_PREFIX + name, background=False)
+
+    def nearest_background(self, container: str) -> Layer2Entry | None:
+        """The stock background ``container``'s own background looks most
+        like -- the blob whose tilemap agrees with its low bytes on the most
+        blocks -- or ``None`` for a container whose Layer 2 is no
+        background. What an imported level whose background the tree does
+        not hold is pointed at where its number's Layer 2 is a stream of
+        objects: the cartridge would otherwise decode that stream as a
+        background's tilemap."""
+        path = self.source(self.base / LEVELS_DIR / f"{container}.mwl")
+        try:
+            held = mwl.Container.read(path.read_bytes())
+        except (MwlError, OSError):
+            return None
+        tilemap = held.layer2_tilemap() if held.layer2_is_background else None
+        if tilemap is None:
+            return None
+        best: tuple[int, str] | None = None
+        for label, blob in sorted(background_definitions(self.base).items()):
+            try:
+                decoded, _ = decompress(blob.read_bytes(), Variant.RLE1)
+            except (OSError, CorruptStream):
+                continue
+            score = sum(a == b for a, b in zip(decoded, tilemap, strict=False))
+            if best is None or score > best[0]:
+                best = (score, label)
+        return None if best is None else Layer2Entry(best[1], background=True)
 
     def layer2_for_container(self, container: str) -> Layer2Entry | None:
         """The Layer 2 entry ``container`` says its level had, or ``None``.
@@ -1055,27 +1462,47 @@ class LevelFiles:
         holds the same bytes -- by content, never by the address the region
         records, which is a fact about the ROM the file was extracted from. A
         background is matched against the seventeen blobs bank ``$0C``
-        defines; an object stream against every Layer 2 stream the banks
-        insert, the container's own first, then one a table already names.
+        defines, tile and page: one blob draws from one page, ``$80`` or
+        ``$81`` by its address (:func:`stock_background_page`), so a
+        background with a tile on any other page, or on both, is no stock
+        blob whatever its low bytes say; an object stream against every
+        Layer 2 stream the banks insert, the container's own first, then one
+        a table already names.
+
+        Where nothing in the tree matches, a file this project added answers
+        with its own Layer 2 as the build inserts it
+        (:meth:`added_layer2_kind`): the stream under ``ShinyLevel_L2_``, or
+        the paged background under ``ShinyLevel_BG_``.
 
         ``None`` for a container the tree does not hold, one whose Layer 2
-        matches nothing here -- a file imported from a hack with a background
-        of its own -- or one whose label the project has deleted. What a
-        remap should point the number's Layer 2 at, and what it says it
-        cannot when this answers ``None``.
+        matches nothing here and is not inserted, or one whose label the
+        project has deleted. What a remap should point the number's Layer 2
+        at, and what it says it cannot when this answers ``None``.
         """
-        path = self.source(self.base / LEVELS_DIR / f"{container}.mwl")
-        if not path.is_file():
+        held = self._held_container(container)
+        if held is None:
             return None
-        try:
-            held = mwl.Container.read(path.read_bytes())
-        except (MwlError, OSError):
-            return None
+        found = self._layer2_match(container, held)
+        if found is not None:
+            return found
+        if container in self.added_level_files():
+            kind = self.added_layer2_kind(container)
+            if kind is not None:
+                return self._added_layer2_entry(container, kind)
+        return None
+
+    def _layer2_match(self, container: str, held: mwl.Container) -> Layer2Entry | None:
+        """What in the tree holds the same Layer 2 as ``held``, the copy of
+        ``container`` the build reads -- :meth:`layer2_for_container`'s
+        search, without the file's own insertion."""
         if held.layer2_is_background:
             tilemap = held.layer2_tilemap()
-            if tilemap is None:
+            page = held.layer2_stock_page
+            if tilemap is None or page is None:
                 return None
             for label, blob in sorted(background_definitions(self.base).items()):
+                if stock_background_page(self.base, label) != page:
+                    continue
                 try:
                     decoded, _ = decompress(blob.read_bytes(), Variant.RLE1)
                 except (OSError, CorruptStream):
@@ -1087,7 +1514,14 @@ class LevelFiles:
             wanted = held.payload(mwl.LAYER2)
         except MwlError:
             return None
-        named = {entry.label for entry in self.layer2_choices()}
+        # The tree's own choices: an added file's insertion is what this
+        # match decides, so it cannot be asked about here.
+        named = {
+            entry.label
+            for entry in layer2_table_choices(
+                self.layer2_table(), self._stock_layer2(), extra=self._inserted_layer2()
+            )
+        }
         deleted = set(self.deleted_level_labels())
         found: list[tuple[bool, bool, str]] = []
         for label, one in stream_definitions(self.base, self.target).items():
@@ -1141,7 +1575,7 @@ class LevelFiles:
         text = repointed.text()
         moved = self._shadow_or_revert(LAYER2_TABLE, text, stock_text)
         if moved is not None:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return None if text == stock_text else moved
 
     def layer2_repoint(self, level: int) -> Layer2Entry | None:
@@ -1363,7 +1797,7 @@ class LevelFiles:
             # The sprite-bank fragment names the same labels, row for row.
             written.extend(self.sync_level_fragments())
         if written:
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
         return written
 
     def layer2_gap(
@@ -1522,10 +1956,35 @@ class LevelFiles:
             ) from error
         destination = folder / f"{name}.mwl"
         destination.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(destination, data)
-        self.sync_level_fragments()
-        self._write_metadata({"modified": _now()})
+        held = _capture([destination, *self._level_fragment_paths(name)])
+        try:
+            _write_atomic(destination, data)
+            # Priced as a save is: a file the level banks cannot hold would
+            # build as asar's refusal rather than as the level.
+            packing = self.level_packing()
+            if not packing.fits:
+                raise LevelBanksFull(packing)
+            self.sync_level_fragments()
+        except BaseException:
+            _restore(held)
+            raise
+        self.mark_modified()
         return destination
+
+    def _level_fragment_paths(self, *names: str) -> list[Path]:
+        """Every overlay path :meth:`sync_level_fragments` may write or take
+        out -- the three fragments, each paged background the folder holds,
+        and the ones ``names`` would have -- for a capture taken before an
+        add or a rename writes anything."""
+        paths = [
+            self.overlaid(self.base / relative)
+            for relative in (STREAMS_FRAGMENT, DELETIONS_FRAGMENT, BANKS_FRAGMENT)
+        ]
+        folder = self.overlaid(self.base / STREAMS_FRAGMENT.parent)
+        if folder.is_dir():
+            paths += sorted(folder.glob("*.background.bin"))
+        paths += [self.overlaid(self.base / background_blob_path(n)) for n in names]
+        return list(dict.fromkeys(paths))
 
     def rename_level_file(self, name: str, new_name: str) -> Path:
         """Call an added container something else, and say where it is now.
@@ -1557,7 +2016,33 @@ class LevelFiles:
         if new_name.lower() in taken:
             raise ProjectError(f"there is already a container called {new_name}.mwl")
         destination = folder / f"{new_name}.mwl"
-        held.rename(destination)
+        # Everything the rename writes, captured first: a failure anywhere
+        # -- a table, a fragment, a paged background -- puts the file back
+        # under its old name with every entry naming it.
+        before = _capture(
+            [
+                held,
+                destination,
+                *(
+                    self.overlaid(self.base / relative)
+                    for relative in (LAYER1_TABLE, SPRITE_TABLE, LAYER2_TABLE)
+                ),
+                *self._level_fragment_paths(name, new_name),
+            ]
+        )
+        try:
+            held.rename(destination)
+            self._rename_entries(name, new_name)
+            self.sync_level_fragments()
+        except BaseException:
+            _restore(before)
+            raise
+        self.mark_modified()
+        return destination
+
+    def _rename_entries(self, name: str, new_name: str) -> None:
+        """Rewrite every pointer entry naming added file ``name``'s labels
+        to ``new_name``'s."""
         for relative, prefix in (
             (LAYER1_TABLE, ADDED_LAYER1_PREFIX),
             (SPRITE_TABLE, ADDED_SPRITE_PREFIX),
@@ -1569,9 +2054,17 @@ class LevelFiles:
             for level in reading:
                 table = table.repointed(level, prefix + new_name)
             _write_atomic(self.overlaid(self.base / relative), table.text())
-        self.sync_level_fragments()
-        self._write_metadata({"modified": _now()})
-        return destination
+        layer2 = self.layer2_table()
+        renamed = layer2
+        for level, entry in enumerate(layer2.entries):
+            for prefix in (ADDED_LAYER2_PREFIX, ADDED_BACKGROUND_PREFIX):
+                if entry.label == prefix + name:
+                    moved = Layer2Entry(
+                        prefix + new_name, entry.background, entry.paged
+                    )
+                    renamed = renamed.repointed(level, moved)
+        if renamed is not layer2:
+            _write_atomic(self.overlaid(self.base / LAYER2_TABLE), renamed.text())
 
     def record_level_in_file(self, name: str, level: int) -> Path:
         """Stamp ``level`` as the number a container records, and say which
@@ -1598,11 +2091,11 @@ class LevelFiles:
         if stock.is_file() and stamped == stock.read_bytes():
             if held.is_file():
                 held.unlink()
-                self._write_metadata({"modified": _now()})
+                self.mark_modified()
             return stock
         held.parent.mkdir(parents=True, exist_ok=True)
         _write_atomic(held, stamped)
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return held
 
     def deleted_level_labels(self) -> tuple[str, ...]:
@@ -1618,34 +2111,12 @@ class LevelFiles:
         through one label per stream, and its Layer 2 can go while its
         layout stays. The file itself is untouched -- the checkout's, and
         any overlay copy -- which is what makes :meth:`restore_level_labels`
-        a restore. A project written before labels were the record listed
-        *files* under ``levels.deleted``; those read as every label of each,
-        and the next write records the labels.
+        a restore.
         """
         held = self.metadata.get("levels", {})
         if not isinstance(held, dict):
             return ()
-        labels = set(_string_list(held.get("deleted_labels")))
-        files = set(_string_list(held.get("deleted")))
-        if files:
-            for label, one in stream_definitions(self.base, self.target).items():
-                if one.container in files:
-                    labels.add(label)
-        return tuple(sorted(labels))
-
-    def deleted_level_files(self) -> tuple[str, ...]:
-        """The checkout's containers every label of which this project has
-        deleted, in name order: the files whose bytes no longer reach the
-        ROM at all. Derived from :meth:`deleted_level_labels`; a file with
-        only some of its labels deleted is not listed here."""
-        deleted = set(self.deleted_level_labels())
-        return tuple(
-            sorted(
-                name
-                for name, labels in self._container_labels().items()
-                if labels and set(labels) <= deleted
-            )
-        )
+        return tuple(sorted(set(_string_list(held.get("deleted_labels")))))
 
     def _container_labels(self) -> dict[str, tuple[str, ...]]:
         """Container -> every label the banks define over one of its
@@ -1656,8 +2127,6 @@ class LevelFiles:
         return {name: tuple(sorted(labels)) for name, labels in found.items()}
 
     def _write_deleted_labels(self, labels: set[str]) -> None:
-        # The whole ``levels`` key, so a legacy ``deleted`` file list is
-        # replaced by the labels it was read as.
         self._write_metadata(
             {"levels": {"deleted_labels": sorted(labels)}, "modified": _now()}
         )
@@ -1715,16 +2184,22 @@ class LevelFiles:
         the room it took is free for the streams after it.
         """
         if name in self.added_level_files():
-            reading = sorted(
-                {
-                    level
-                    for relative, label in (
-                        (LAYER1_TABLE, ADDED_LAYER1_PREFIX + name),
-                        (SPRITE_TABLE, ADDED_SPRITE_PREFIX + name),
-                    )
-                    for level in self._pointer_table(relative).levels_pointing(label)
-                }
-            )
+            reading = {
+                level
+                for relative, label in (
+                    (LAYER1_TABLE, ADDED_LAYER1_PREFIX + name),
+                    (SPRITE_TABLE, ADDED_SPRITE_PREFIX + name),
+                )
+                for level in self._pointer_table(relative).levels_pointing(label)
+            }
+            table = self.layer2_table()
+            reading |= {
+                level
+                for level, entry in enumerate(table.entries)
+                if entry.label
+                in (ADDED_LAYER2_PREFIX + name, ADDED_BACKGROUND_PREFIX + name)
+            }
+            reading = sorted(reading)
             if reading:
                 listed = ", ".join(hexnum(level, 3) for level in reading)
                 raise ProjectError(
@@ -1733,7 +2208,7 @@ class LevelFiles:
             held = self.overlaid(self.base / LEVELS_DIR / f"{name}.mwl")
             held.unlink()
             self.sync_level_fragments()
-            self._write_metadata({"modified": _now()})
+            self.mark_modified()
             return held
         shipped = self.base / LEVELS_DIR / f"{name}.mwl"
         if not shipped.is_file():
@@ -1779,7 +2254,7 @@ class LevelFiles:
         if not held.is_file():
             return None
         held.unlink()
-        self._write_metadata({"modified": _now()})
+        self.mark_modified()
         return held
 
     def sync_level_fragments(self) -> list[Path]:
@@ -1807,20 +2282,53 @@ class LevelFiles:
         """
         names = self.added_level_files()
         deleted = self.deleted_level_labels()
+        kinds = self.added_layer2_kinds()
         wanted: dict[Path, str | None] = {
             STREAMS_FRAGMENT: None,
             DELETIONS_FRAGMENT: None,
             BANKS_FRAGMENT: None,
         }
         if names:
-            wanted[STREAMS_FRAGMENT] = streams_fragment(names)
+            wanted[STREAMS_FRAGMENT] = streams_fragment(names, kinds)
         if deleted:
             wanted[DELETIONS_FRAGMENT] = deleted_fragment(deleted)
         if self.overlaid(self.base / SPRITE_TABLE).is_file():
             wanted[BANKS_FRAGMENT] = sprite_banks_fragment(
                 self._pointer_table(SPRITE_TABLE).labels
             )
-        return self._sync_fragments(wanted)
+        return self._sync_fragments(wanted) + self._sync_backgrounds(kinds)
+
+    def _sync_backgrounds(self, kinds: dict[str, str]) -> list[Path]:
+        """Write each added file's paged background where the added files'
+        fragment incbins it
+        (:func:`~shiny_mushroom.level_pointers.background_blob_path`), take
+        out any no file still has, and say which moved -- derived from the
+        files as the fragment is."""
+        folder = self.overlaid(self.base / STREAMS_FRAGMENT.parent)
+        wanted = {
+            self.overlaid(self.base / background_blob_path(name)): name
+            for name, kind in kinds.items()
+            if kind == BACKGROUND
+        }
+        moved: list[Path] = []
+        if folder.is_dir():
+            for stale in folder.glob("*.background.bin"):
+                if stale not in wanted:
+                    stale.unlink()
+                    moved.append(stale)
+        for path, name in wanted.items():
+            blob = self.added_background(name)
+            if blob is None:
+                continue
+            try:
+                found = path.read_bytes()
+            except OSError:
+                found = None
+            if found != blob:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(path, blob)
+                moved.append(path)
+        return moved
 
     def also_changes(self, level: int) -> tuple[int, ...]:
         """The other level numbers a save of ``level`` would move.

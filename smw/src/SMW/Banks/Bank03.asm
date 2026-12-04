@@ -720,9 +720,16 @@ Bank03:
 	LDA.b !RAM_SMW_NorSpr_YPosLo_x
 	CLC
 	ADC.b #$50			; | if the sprite has gone off the bottom of the level...
+if !Define_SMW_LevelDimensions == !TRUE
+	JSL.l SMW_LevelDimensions_SpriteBottom	;\ ...past the level's own height (Config/LevelDimensions.asm)
+	NOP					;|
+	NOP					;|
+	NOP					;/
+else
 	LDA.w !RAM_SMW_NorSpr_YPosHi,x	; | (if adding 0x50 to the sprite y position would make the high byte >= 2)
 	ADC.b #$00
 	CMP.b #$02
+endif
 	BPL.b .EraseSprite		; /    ...erase the sprite
 	LDA.w !RAM_SMW_NorSpr_PropertyBits167A,x	; \ if "process offscreen" flag is set, return
 	AND.b #!Define_SMW_NorSpr_167AProp_TrackWhenOffScreen
@@ -935,7 +942,14 @@ CODE_03DDB2:
 	TXY
 	BEQ.b CODE_03DDD7
 #LM000Hijack_DecompressAndConverGFXTo3BPP2:
+if !Define_SMW_ManagedGraphicsMemory == !TRUE
+	; The same four bytes as the JSL below. BufferTilemap reads the file as
+	; 3bpp, so the stub folds a 4bpp GFX0B or GFX21 back to 3bpp in place
+	; after decompressing it. See Config/ManagedGraphicsMemory.asm.
+	JSL.l SMW_ManagedGraphics_Collapse
+else
 	JSL.l SMW_GraphicsDecompressionRoutines_Main			; LM: Changes this JSL.l to point to $0EFC00
+endif
 	LDA.b #$80
 	STA.b !RAM_SMW_Misc_ScratchRAM03
 CODE_03DDD0:

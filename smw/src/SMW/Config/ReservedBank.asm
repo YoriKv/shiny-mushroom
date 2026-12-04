@@ -21,8 +21,8 @@ includeonce
 ;#
 ;# - The translevel remap table, at the head (Config/TranslevelRemap.asm).
 ;# - The relocated overworld tables (Config/OverworldTableRelocation.asm).
-;# - The custom tiles' pages, acts-like words and stubs (Config/CustomTiles.asm).
-;# - The music and time limit bypass objects (Config/HeaderBypasses.asm).
+;# - The custom tiles' page directory and stubs (Config/CustomTiles.asm).
+;# - The level animations' index and engine (Config/LevelAnimations.asm).
 ;# - The relocated strings, with their stubs (Config/StringTableRelocation.asm).
 ;#
 ;# The order is fixed, and it is a fact the reading side depends on: an
@@ -70,26 +70,12 @@ endif
 ; bank, so either of the two PLBs that follow lands on it.
 !Define_SMW_ReservedBankDBR #= !Define_SMW_ReservedBank*$0101
 
-; Whether anything wants the bank at all. A build with none of the five
-; features on reserves nothing, so a stock cartridge gains no RATS tag and no
+; Whether anything wants the bank at all. A build with none of the run's
+; occupants on reserves nothing, so a stock cartridge gains no RATS tag and no
 ; symbol -- and the editor's memory map draws the expansion banks free from
 ; end to end, which is what they are.
-!SMW_ReservedBankWanted #= !FALSE
-if !Define_SMW_RelocateOverworldTables == !TRUE
-	!SMW_ReservedBankWanted #= !TRUE
-endif
-if !Define_SMW_TranslevelRemap == !TRUE
-	!SMW_ReservedBankWanted #= !TRUE
-endif
-if !Define_SMW_RelocateStringTables == !TRUE
-	!SMW_ReservedBankWanted #= !TRUE
-endif
-if !Define_SMW_CustomTiles == !TRUE
-	!SMW_ReservedBankWanted #= !TRUE
-endif
-if !Define_SMW_HeaderBypasses == !TRUE
-	!SMW_ReservedBankWanted #= !TRUE
-endif
+; The switches are 0 or 1, so the OR of them is whether any is on.
+!SMW_ReservedBankWanted #= !Define_SMW_RelocateOverworldTables|!Define_SMW_TranslevelRemap|!Define_SMW_RelocateStringTables|!Define_SMW_CustomTiles|!Define_SMW_LevelAnimations
 
 !Loc_SMW_ReservedBank_Tag	#= !Define_SMW_ReservedBankBase+$0000	;> the RATS tag, 8 bytes
 !Loc_SMW_ReservedBank_Packed	#= !Define_SMW_ReservedBankBase+$0008	;> the run, and SMW_ReservedBankStart
@@ -137,7 +123,7 @@ if !SMW_ReservedBankWanted == !TRUE
 	%SMW_PlaceTranslevelLevelTable()
 	%SMW_PlaceRelocatedOverworldTables()
 	%SMW_PlaceCustomTiles()
-	%SMW_PlaceHeaderBypasses()
+	%SMW_PlaceLevelAnimations()
 	%SMW_PlaceRelocatedStrings()
 endif
 endmacro

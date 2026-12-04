@@ -28,20 +28,34 @@ class RomImage:
     size: int
 
 
-def strip_copier_header(buf: bytes) -> tuple[bytes, bool]:
-    """Detect and remove an SMC/SWC/FIG-style 512-byte copier header.
+#: An SMC/SWC/FIG-style copier header: 512 bytes ahead of the cartridge.
+COPIER_HEADER_SIZE = 512
 
-    A cartridge ROM is always a whole number of KiB, so a file that is 512 bytes
-    over a KiB boundary carries one::
+
+def has_copier_header(buf: bytes) -> bool:
+    """Whether ``buf`` carries a copier header.
+
+    Asked of its **length** and nothing else: nothing reads what is in the
+    block. A cartridge ROM is always a whole number of KiB, so a file that is
+    512 bytes over a KiB boundary carries one::
 
         (size & 0x3FF) == 0x200
 
     Testing against 32 KiB instead is the intuitive move -- LoROM banks are that
     size -- but it is narrower than the rule the format actually guarantees, and
     would miss the header on any image whose payload is not a multiple of 32 KiB.
+
+    A file that is nothing but the header is not one, because there would be no
+    cartridge left underneath it.
     """
-    if (len(buf) & 0x3FF) == 0x200:
-        return buf[512:], True
+    return len(buf) > COPIER_HEADER_SIZE and (len(buf) & 0x3FF) == COPIER_HEADER_SIZE
+
+
+def strip_copier_header(buf: bytes) -> tuple[bytes, bool]:
+    """``buf`` without its copier header, and whether it had one
+    (:func:`has_copier_header`)."""
+    if has_copier_header(buf):
+        return buf[COPIER_HEADER_SIZE:], True
     return buf, False
 
 
@@ -58,6 +72,17 @@ def read_rom(path: Path | str) -> RomImage:
         md5=hashlib.md5(data).hexdigest(),
         size=len(data),
     )
+
+
+#: How long a RATS tag is: ``"STAR"`` and two words, ahead of the label that
+#: names what it protects (``%RATSTagStart``). Part of the reserved run rather
+#: than something in front of it -- the tag is bytes in the image, and a report
+#: that left it out would offer eight bytes nothing can have.
+RATS_TAG_SIZE = 8
+
+#: Where a run that reserves a whole expansion bank starts within the bank:
+#: past the tag at the bank's first byte.
+BANK_RUN = 0x8000 + RATS_TAG_SIZE
 
 
 def pc_to_snes(pc: int) -> int:
@@ -83,9 +108,17 @@ def snes_to_pc(address: int) -> int:
     return ((bank & 0x7F) << 15) | (within - 0x8000)
 
 
+def format_bank_addr(addr: int) -> str:
+    """``$05:D000``. :func:`smw_tools.address_index.format_addr` writes the
+    other spelling, ``$05D000``, and the two are named apart so an import from
+    the wrong module cannot quietly change what a tool prints."""
+    return f"${addr >> 16:02X}:{addr & 0xFFFF:04X}"
+
+
 def format_snes(pc: int) -> str:
-    a = pc_to_snes(pc)
-    return f"${a >> 16:02X}:{a & 0xFFFF:04X}"
+    """The file offset ``pc``, as the bank-and-address spelling of the SNES
+    address it maps to."""
+    return format_bank_addr(pc_to_snes(pc))
 
 
 @dataclass

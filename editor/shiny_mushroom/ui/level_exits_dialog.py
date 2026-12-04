@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from shiny_mushroom.level_exits import ScreenExit, exit_columns, exit_rows
 from shiny_mushroom.ui.table_editor import TableEditorDialog
+from shiny_mushroom.words import counted
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -197,9 +198,5 @@ class LevelExits:
 def _heading(exits: int, screens: int) -> str:
     """What the rows are of: how many of the level's screens lead out of it."""
     if not exits:
-        return f"No exits -- {_plural(screens, 'screen')}, none of them leading out"
-    return f"{_plural(exits, 'exit')} over {_plural(screens, 'screen')}"
-
-
-def _plural(count: int, what: str) -> str:
-    return f"{count} {what}{'' if count == 1 else 's'}"
+        return f"No exits -- {counted(screens, 'screen')}, none of them leading out"
+    return f"{counted(exits, 'exit')} over {counted(screens, 'screen')}"

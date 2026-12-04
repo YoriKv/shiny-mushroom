@@ -824,12 +824,12 @@ REGIONS: tuple[AsmRegion, ...] = (
         widths=(1,),
         counts=(0x200,),
     ),
-    # The four tables the lunar-magic-levels feature adds to the secondary
-    # header: one byte per level each, in the same shape as the four above,
-    # and only on a cartridge built with the feature (`feature=`) -- the
-    # stock game has no such tables, the fragments are emitted only under the
-    # define, and their roles are declared by the feature. The placement
-    # asserts each fragment's run is exactly its $200 rows.
+    # The three per-level tables the lunar-magic-levels feature adds: one
+    # byte per level each, in the same shape as the four above, and only on
+    # a cartridge built with the feature (`feature=`) -- the stock game has
+    # no such tables, the fragments are emitted only under the define, and
+    # their roles are declared by the feature. The placement asserts each
+    # fragment's run is exactly its $200 rows.
     *(
         FixedTables(
             id=region_id,
@@ -843,28 +843,51 @@ REGIONS: tuple[AsmRegion, ...] = (
         )
         for region_id, path, role in zip(
             (
-                "levels.lunar_magic_entrance",
                 "levels.lunar_magic_scroll",
-                "levels.lunar_magic_entrance_y",
                 "levels.lunar_magic_background",
+                "levels.lunar_magic_spawn",
             ),
             (
-                Path("levels/properties/lunar-magic-entrance.asm"),
                 Path("levels/properties/lunar-magic-scroll.asm"),
-                Path("levels/properties/lunar-magic-entrance-y.asm"),
                 Path("levels/properties/lunar-magic-background.asm"),
+                Path("levels/properties/lunar-magic-spawn.asm"),
             ),
             (
-                "lunar_magic_entrance",
                 "lunar_magic_scroll",
-                "lunar_magic_entrance_y",
                 "lunar_magic_background",
+                "lunar_magic_spawn",
             ),
             strict=True,
         )
     ),
-    # The four tables the layer3-settings feature adds: one byte per level
-    # each, the same shape again, and only on a cartridge built with it.
+    # The same feature's arrival table: $600 rows of six bytes, one run of
+    # bytes under one label -- the secondary entrances, then every level's
+    # main entrance, then every level's midway row.
+    FixedTables(
+        id="levels.arrivals",
+        path=Path("levels/properties/arrivals.asm"),
+        namespace="SMW_LunarMagicLevels",
+        owner="levels",
+        sections=("arrivals",),
+        widths=(1,),
+        counts=(0x2400,),
+        feature="lunar-magic-levels",
+    ),
+    # The one table the level-dimensions feature adds: a byte per level, the
+    # same shape, and only on a cartridge built with it.
+    FixedTables(
+        id="levels.level_dimensions",
+        path=Path("levels/properties/level-dimensions.asm"),
+        namespace="SMW_LevelDimensions",
+        owner="levels",
+        sections=("level_dimensions",),
+        widths=(1,),
+        counts=(0x200,),
+        feature="level-dimensions",
+    ),
+    # The four Layer 3 tables the extended-level-header feature adds: one
+    # byte per level each, the same shape again, and only on a cartridge
+    # built with it.
     *(
         FixedTables(
             id=region_id,
@@ -874,7 +897,7 @@ REGIONS: tuple[AsmRegion, ...] = (
             sections=(role,),
             widths=(1,),
             counts=(0x200,),
-            feature="layer3-settings",
+            feature="extended-level-header",
         )
         for region_id, path, role in zip(
             (
@@ -894,6 +917,38 @@ REGIONS: tuple[AsmRegion, ...] = (
                 "layer3_vertical",
                 "layer3_offset_x",
                 "layer3_offset_y",
+            ),
+            strict=True,
+        )
+    ),
+    # The extended level header's other three: the music the level names and
+    # the two bytes its time limit is spelled across.
+    *(
+        FixedTables(
+            id=region_id,
+            path=path,
+            namespace="SMW_ExtendedLevelHeader",
+            owner="levels",
+            sections=(role,),
+            widths=(1,),
+            counts=(0x200,),
+            feature="extended-level-header",
+        )
+        for region_id, path, role in zip(
+            (
+                "levels.music",
+                "levels.time_digits",
+                "levels.time_setting",
+            ),
+            (
+                Path("levels/properties/music.asm"),
+                Path("levels/properties/time-digits.asm"),
+                Path("levels/properties/time-setting.asm"),
+            ),
+            (
+                "level_music",
+                "level_time_digits",
+                "level_time_setting",
             ),
             strict=True,
         )

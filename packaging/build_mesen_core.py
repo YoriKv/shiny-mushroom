@@ -12,16 +12,31 @@ the result in ``mesen-cores/<os>-<arch>/`` at the repository root -- uncommitted
 and the first place :func:`shiny_mushroom.emu.core.library_path` looks. That is the
 development path: build a core, and the editor and its tests use it.
 
-``--vendor`` writes into ``editor/shiny_mushroom/resources/mesen/`` instead, which is
-what ships. Releases normally take those from the *Mesen core* workflow, which
-builds all platforms from the same pin; use ``--vendor`` locally only when you
-mean to commit the result.
+``--source <MesenCE checkout>`` builds from a local checkout instead of
+cloning. The checkout must be at the pinned commit and is never written: it is
+copied, without its ``.git``, into ``smw/tmp/mesen-copy/`` and built there.
+
+Either tree is reused only while it is the same commit with the same patches
+(:func:`tree_stamp`); any other is put back to the pristine commit first, build
+objects included, because Mesen's makefile does not track header dependencies
+and a patch that changes a header would otherwise link objects compiled against
+the old layout.
+
+``--output <dir>`` installs into ``<dir>/<os>-<arch>/`` instead. No core is
+committed: a release builds every platform's with this script in the *Mesen
+core* workflow, which it calls first, and bundles them.
 
 Build dependencies:
 
-- **Linux** -- ``libsdl2-dev`` and ``libx11-dev``, plus a C++17 compiler.
+- **Linux** -- ``libsdl2-dev`` and ``libx11-dev``, plus ``clang``; ``g++`` is
+  the fallback when no ``clang++`` is on the path.
 - **macOS** -- ``brew install sdl2``.
 - **Windows** -- Visual Studio 2022 build tools; the build runs through MSBuild.
+
+**Compiler.** clang is the makefile's default and what upstream releases are
+built with, and on Linux it makes a core that spends a third less CPU per
+emulated frame than gcc's. So the build takes clang whenever ``clang++`` is
+installed, says so when it falls back to gcc, and ``--gcc`` forces gcc.
 
 SDL's renderer and key manager are linked but never called: the editor passes a
 software renderer and ``noInput``, so nothing needs a display at runtime. Its
@@ -33,16 +48,18 @@ suite silent on a developer's machine and runnable on a CI box with no card.
 **Licence.** Mesen is GPLv3 and so is this repository, so bundling it is
 permitted; what it obliges is offering Mesen's corresponding source alongside any
 release. The pin file and the ``provenance.json`` written next to each library
-are what that offer points at -- which is why this script builds from a clone of
-a known commit rather than from whatever tree happens to be lying around.
+are what that offer points at -- which is why this script builds only from a
+commit git can name, never from whatever tree happens to be lying around.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -50,9 +67,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PIN_FILE = Path(__file__).resolve().parent / "mesen-pin.json"
-VENDOR_ROOT = REPO / "editor/shiny_mushroom/resources/mesen"
 DEV_ROOT = REPO / "mesen-cores"
 CHECKOUT_ROOT = REPO / "smw/tmp/mesen-src"
+COPY_ROOT = REPO / "smw/tmp/mesen-copy"
+#: The file in a build tree that says which commit and patches it holds.
+STAMP = ".shiny-mushroom-tree"
 PATCH_DIR = Path(__file__).resolve().parent / "mesen-patches"
 
 #: The source trees :func:`smoke_test` puts on the path. Both, because the
@@ -75,7 +94,7 @@ def pin() -> dict[str, str]:
 
 
 def platform_dir() -> str:
-    """``<os>-<arch>`` for this machine, matching the vendor layout."""
+    """``<os>-<arch>`` for this machine, as ``mesen-cores/`` lays cores out."""
     system = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[
         platform.system()
     ]
@@ -112,6 +131,51 @@ def checkout(ref: str, into: Path) -> Path:
     return into
 
 
+def check_source(source: Path) -> str:
+    """The commit of a local MesenCE checkout, after checking it is the pin's."""
+    if not (source / "Core").is_dir() or not (source / "InteropDLL").is_dir():
+        raise SystemExit(f"{source} is not a MesenCE checkout (no Core/, InteropDLL/)")
+    commit = _git(source, "rev-parse", "HEAD")
+    if commit != pin()["commit"]:
+        raise SystemExit(
+            f"{source} is at {commit or 'no commit git can name'}, not the pinned "
+            f"{pin()['commit']} ({pin()['ref']}). The binding mirrors that "
+            "revision's structures, and a tree git cannot name cannot be offered "
+            "as the corresponding source."
+        )
+    return commit
+
+
+def tree_stamp(commit: str) -> str:
+    """What a build tree is: the commit, and each patch by name and digest."""
+    lines = [commit]
+    for patch in patches():
+        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+        lines.append(f"{patch.name} {digest}")
+    return "\n".join(lines) + "\n"
+
+
+def is_current(tree: Path, commit: str) -> bool:
+    """Whether ``tree`` already holds ``commit`` with today's patches applied."""
+    stamp = tree / STAMP
+    return stamp.exists() and stamp.read_text() == tree_stamp(commit)
+
+
+def reset_clone(tree: Path) -> None:
+    """Put a clone back to its commit: patches reverted, build objects gone."""
+    print(f"> resetting {tree} to its commit")
+    for args in (("reset", "--hard", "-q"), ("clean", "-fdxq")):
+        subprocess.run(["git", *args], cwd=tree, env=_bounded(tree), check=True)
+
+
+def copy_tree(source: Path, into: Path) -> None:
+    """Replace ``into`` with a copy of ``source``, leaving its ``.git`` behind."""
+    if into.exists():
+        shutil.rmtree(into)
+    print(f"> copying  {source} -> {into}")
+    shutil.copytree(source, into, ignore=shutil.ignore_patterns(".git"))
+
+
 def patches() -> list[Path]:
     """The patches applied on top of the pin, in name order.
 
@@ -124,56 +188,89 @@ def patches() -> list[Path]:
     return sorted(PATCH_DIR.glob("*.patch"))
 
 
-def apply_patches(source: Path) -> list[str]:
-    """Apply every patch to ``source``, and say which. Idempotent.
+def apply_patches(tree: Path) -> list[str]:
+    """Apply every patch to the pristine ``tree``, and say which.
 
     ``--ignore-whitespace`` because the patches are stored with LF endings, as
     everything in this repository is, while Mesen's tree checks out CRLF. Only
     the line terminators differ and `git apply` compares bytes, so without it a
     correct patch is refused.
 
-    A patch that is already applied is skipped rather than failing the build,
-    which is what makes rebuilding over an existing checkout work.
+    **A patch that touches nothing fails here.** Run inside a directory that
+    is not a repository's top level, ``git apply`` reads a ``diff --git``
+    patch's paths against the enclosing repository's root, skips every file
+    outside the working directory and exits 0 -- which is what a copy under
+    this checkout's ``smw/tmp/`` is. ``GIT_CEILING_DIRECTORIES`` stops it
+    finding this repository; and every file a patch names must then have
+    changed, so any other way of skipping is caught as well.
     """
     applied = []
     for patch in patches():
-        already = subprocess.run(
-            [
-                *("git", "apply", "-p1", "--ignore-whitespace"),
-                *("--reverse", "--check", str(patch)),
-            ],
-            cwd=source,
-            capture_output=True,
-        )
-        if already.returncode == 0:
-            print(f"> patched  {patch.name} (already applied)")
-            applied.append(patch.name)
-            continue
+        named = re.findall(r"^\+\+\+ b/(\S+)", patch.read_text(), re.MULTILINE)
+        before = {name: _digest(tree / name) for name in named}
         result = subprocess.run(
-            ["git", "apply", "-p1", "--ignore-whitespace", str(patch)],
-            cwd=source,
+            ["git", "apply", "-v", "-p1", "--ignore-whitespace", str(patch)],
+            cwd=tree,
             capture_output=True,
             text=True,
+            env=_bounded(tree),
         )
         if result.returncode != 0:
             raise SystemExit(
-                f"{patch.name} does not apply to {source}:\n{result.stderr}\n"
+                f"{patch.name} does not apply to {tree}:\n{result.stderr}\n"
                 "The pin has moved under the patch, or upstream has fixed it. "
                 "Rebase or delete the patch -- do not build an unpatched core, "
                 "because what these fix is not visible in a smoke test."
+            )
+        untouched = [name for name in named if _digest(tree / name) == before[name]]
+        if not named or untouched:
+            raise SystemExit(
+                f"git apply reported {patch.name} applied to {tree}, but it "
+                f"changed {', '.join(untouched) or 'no file it names'}:\n"
+                f"{result.stdout}{result.stderr}"
             )
         print(f"> patched  {patch.name}")
         applied.append(patch.name)
     return applied
 
 
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else ""
+
+
+def _bounded(tree: Path) -> dict[str, str]:
+    """An environment in which git looks for a repository in ``tree`` and no
+    higher -- so a tree without a ``.git`` is plain files, never this checkout."""
+    return {**os.environ, "GIT_CEILING_DIRECTORIES": str(tree.parent)}
+
+
 def _git(cwd: Path, *args: str) -> str:
     try:
         return subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=_bounded(cwd),
         ).stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         return ""
+
+
+def wants_gcc(compiler: str | None) -> bool:
+    """Whether to tell the makefile to use gcc, for ``--clang``/``--gcc``/neither."""
+    if compiler == "gcc":
+        return True
+    if platform.system() == "Windows" or shutil.which("clang++"):
+        return False
+    if compiler == "clang":
+        raise SystemExit("--clang was given but there is no clang++ on the path")
+    print(
+        "> clang++ not found: building with gcc, which makes a slower core. "
+        "Install clang to build what the release workflow builds."
+    )
+    return True
 
 
 def build(source: Path, jobs: int, use_gcc: bool) -> Path:
@@ -212,9 +309,10 @@ def build(source: Path, jobs: int, use_gcc: bool) -> Path:
     else:
         env = {**os.environ}
         if use_gcc:
-            # clang is the makefile's default and produces faster code, but gcc
-            # is what a stock Ubuntu or WSL has, and this is the one flag that
-            # decides whether the build runs at all.
+            # clang is the makefile's default and produces faster code; gcc is
+            # the fallback for a machine without it (see wants_gcc). The objects
+            # carry no record of their compiler, so switching over an existing
+            # checkout needs a `make clean` first.
             env["USE_GCC"] = "true"
         print(f"> building MesenCore in {source} (make core -j{jobs})")
         result = subprocess.run(["make", "core", f"-j{jobs}"], cwd=source, env=env)
@@ -234,7 +332,7 @@ def build(source: Path, jobs: int, use_gcc: bool) -> Path:
 
     # Both builds leave more than one copy around -- the makefile copies the
     # library to bin/ as pgohelperlib, MSBuild writes per-configuration output
-    # trees -- and picking a stale one would vendor whatever was there before
+    # trees -- and picking a stale one would install whatever was there before
     # this run. Prefer the build output proper, then fall back to whichever copy
     # this build actually just wrote.
     hint = "Release" if platform.system() == "Windows" else "InteropDLL"
@@ -287,20 +385,31 @@ def smoke_test(library: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--source", help="use an existing Mesen src/ tree instead of cloning"
+        "--source",
+        help="build from a local MesenCE checkout at the pinned commit instead "
+        "of cloning; it is copied, never written",
     )
     parser.add_argument("--ref", help="Mesen revision to clone (default: the pin file)")
     parser.add_argument(
-        "--vendor",
-        action="store_true",
-        help="install into the packaged resources instead of mesen-cores/",
+        "--output",
+        help="install into OUTPUT/<os>-<arch>/ instead of mesen-cores/",
     )
-    parser.add_argument("--output", help="install somewhere else entirely")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
-    parser.add_argument(
+    compiler = parser.add_mutually_exclusive_group()
+    compiler.add_argument(
         "--clang",
-        action="store_true",
-        help="build with clang instead of gcc (faster code, not always installed)",
+        action="store_const",
+        const="clang",
+        dest="compiler",
+        help="build with clang, and fail rather than fall back (default: clang "
+        "when clang++ is installed, gcc otherwise)",
+    )
+    compiler.add_argument(
+        "--gcc",
+        action="store_const",
+        const="gcc",
+        dest="compiler",
+        help="build with gcc even when clang is installed (slower code)",
     )
     parser.add_argument("--skip-smoke-test", action="store_true")
     args = parser.parse_args()
@@ -309,25 +418,33 @@ def main() -> int:
         raise SystemExit(f"no Mesen core target defined for {platform.system()}")
 
     if args.source:
+        # The checkout names the commit; the copy is what gets patched and built.
         source = Path(args.source).expanduser().resolve()
-        if not (source / "makefile").exists() and platform.system() != "Windows":
-            raise SystemExit(f"{source} does not look like Mesen's src/ directory")
+        commit = check_source(source)
+        tree = COPY_ROOT
+        if not is_current(tree, commit):
+            copy_tree(source, tree)
     else:
-        source = checkout(args.ref or pin()["ref"], CHECKOUT_ROOT)
+        source = tree = checkout(args.ref or pin()["ref"], CHECKOUT_ROOT)
+        commit = _git(tree, "rev-parse", "HEAD")
+        if not is_current(tree, commit):
+            reset_clone(tree)
 
-    root = (
-        Path(args.output) if args.output else (VENDOR_ROOT if args.vendor else DEV_ROOT)
-    )
-    applied = apply_patches(source)
-    library = build(source, args.jobs, use_gcc=not args.clang)
+    root = Path(args.output) if args.output else DEV_ROOT
+    if is_current(tree, commit):
+        applied = [patch.name for patch in patches()]
+        print(f"> reusing  {tree}, patched with {', '.join(applied) or 'nothing'}")
+    else:
+        applied = apply_patches(tree)
+        (tree / STAMP).write_text(tree_stamp(commit))
+    library = build(tree, args.jobs, use_gcc=wants_gcc(args.compiler))
     target = install(library, source, root / platform_dir(), applied)
 
     if not args.skip_smoke_test:
         smoke_test(target)
 
     print(f"> installed {target} ({target.stat().st_size / 1_048_576:.1f} MB)")
-    if not args.vendor:
-        print("> this is a development core; releases use the 'Mesen core' workflow")
+    print("> a release builds its own cores in the 'Mesen core' workflow")
     return 0
 
 

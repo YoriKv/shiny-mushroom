@@ -30,7 +30,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from shiny_mushroom import project_files
+from shiny_mushroom.asm_import import convert_import
 from shiny_mushroom.project import Project
+from shiny_mushroom.project_files import _write_atomic, files_in, game_path
 from smw_tools import level_code
 from smw_tools.symbols import SymbolTable
 
@@ -101,22 +104,8 @@ KINDS: dict[str, tuple[Path, str, tuple[str, ...]]] = {
 _NAME = re.compile(r"[A-Za-z_]\w*\Z")
 
 
-def _files(project: Project, folder: Path) -> dict[str, Path]:
-    """Every ``.asm`` a project put in one of its folders, by stem."""
-    held = project.overlay / project.base.name / folder
-    if not held.is_dir():
-        return {}
-    return {
-        found.stem: folder / found.name
-        for found in sorted(held.glob("*.asm"))
-        if found.is_file()
-    }
-
-
 def _text(project: Project, relative: Path) -> str:
-    return (project.overlay / project.base.name / relative).read_text(
-        encoding="utf-8", errors="replace"
-    )
+    return game_path(project, relative).read_text(encoding="utf-8", errors="replace")
 
 
 def _number(stem: str, limit: int, what: str) -> int:
@@ -178,7 +167,7 @@ def level_fragments(project: Project) -> tuple[str, str]:
     rows: dict[str, dict[int, str]] = {}
     data: list[str] = []
     numbered: dict[int, str] = {}
-    for stem, relative in _files(project, LEVELS).items():
+    for stem, relative in files_in(project, LEVELS, ".asm").items():
         if relative.name in (LEVEL_ROWS.name, LEVEL_DATA.name):
             continue  # the fragments themselves, which the build writes
         level = _number(stem, 0x1FF, "level")
@@ -204,7 +193,7 @@ def gamemode_fragments(project: Project) -> tuple[str, str]:
     every: dict[str, str] = {}
     data: list[str] = []
     numbered: dict[int, str] = {}
-    for stem, relative in _files(project, GAMEMODES).items():
+    for stem, relative in files_in(project, GAMEMODES, ".asm").items():
         if relative.name in (GAMEMODE_ROWS.name, GAMEMODE_DATA.name):
             continue
         declared = level_code.declared(_text(project, relative))
@@ -235,7 +224,7 @@ def global_fragments(project: Project) -> tuple[str, str]:
     """
     lines: list[str] = []
     data: list[str] = []
-    for stem, relative in _files(project, GLOBAL).items():
+    for stem, relative in files_in(project, GLOBAL, ".asm").items():
         if relative.name in (GLOBAL_ROWS.name, GLOBAL_DATA.name):
             continue
         if stem not in GLOBAL_FILES:
@@ -385,11 +374,12 @@ def create_file(project: Project, kind: str, name: str) -> Path:
     """
     stem = stem_for(kind, name)
     folder = KINDS[kind][0]
-    target = project.overlay / project.base.name / folder / f"{stem}.asm"
+    target = game_path(project, folder) / f"{stem}.asm"
     if target.exists():
         raise CodeError(f"{folder / target.name} already exists.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(template(kind, stem), encoding="utf-8", newline="\n")
+    _write_atomic(target, template(kind, stem))
+    project.mark_modified()
     return target.relative_to(project.overlay)
 
 
@@ -404,7 +394,7 @@ def import_file(
     rewritten to assemble here.
 
     One rewrite, the sprites' own: ROM literals become this build's labels
-    (:func:`shiny_mushroom.patches.convert_import`, which leaves RAM and
+    (:func:`shiny_mushroom.asm_import.convert_import`, which leaves RAM and
     conditional-line addresses alone). What the file declares is checked
     first, the way the build checks it -- a global ``nmi:``, a level ``end:``
     -- so a file the kind cannot run is refused here by name rather than by
@@ -412,8 +402,6 @@ def import_file(
     cannot say it: UberASM Tool's list file carried the level number, and
     ``Wallkick.asm`` says nothing about which level wanted it.
     """
-    from shiny_mushroom.patches import convert_import
-
     stem = stem_for(kind, name)
     folder, _what, allowed = KINDS[kind]
     text = path.read_text(encoding="latin-1")
@@ -421,7 +409,7 @@ def import_file(
         if kind == "global":
             allowed = tuple(GLOBAL_FILES[stem])
         _served(path.stem, level_code.declared(text), allowed, f"{kind} code")
-    target = project.overlay / project.base.name / folder / f"{stem}.asm"
+    target = game_path(project, folder) / f"{stem}.asm"
     if target.exists():
         raise CodeError(f"{folder / target.name} already exists.")
     converted = convert_import(text, symbols)
@@ -429,7 +417,8 @@ def import_file(
         f"; import: {note}\n" for note in converted.notes
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(header + converted.source, encoding="utf-8", newline="\n")
+    _write_atomic(target, header + converted.source)
+    project.mark_modified()
     landed = target.relative_to(project.overlay)
     notes = (f"{path.name} -> {folder / target.name}",) + tuple(
         f"  {note}" for note in converted.notes
@@ -443,38 +432,21 @@ FOLDERS = (LEVELS, GAMEMODES, GLOBAL, LIBRARY, MACROS)
 
 def make_folders(project: Project) -> tuple[Path, ...]:
     """Make every code folder exist, empty if need be -- what switching the
-    feature on does, so the place a file goes is there to find before
-    anybody has written one. Says which were made, relative to the overlay."""
-    made = []
-    for folder in FOLDERS:
-        held = project.overlay / project.base.name / folder
-        if not held.is_dir():
-            held.mkdir(parents=True, exist_ok=True)
-            made.append(held.relative_to(project.overlay))
-    return tuple(made)
+    feature on does. Says which were made, relative to the overlay."""
+    return project_files.make_folders(project, FOLDERS)
 
 
 def carried(project: Project) -> tuple[Path, ...]:
     """Every code file the project holds, across all five folders -- what
     keeps UberASM Support's switch down while there are any."""
-    found: list[Path] = []
-    for folder in FOLDERS:
-        held = project.overlay / project.base.name / folder
-        if not held.is_dir():
-            continue
-        found += sorted(
-            path.relative_to(project.overlay)
-            for path in held.iterdir()
-            if path.is_file() and path.suffix == ".asm"
-        )
-    return tuple(found)
+    return project_files.carried(project, FOLDERS, (".asm",))
 
 
 def library_fragment(project: Project) -> str:
     """The fragment assembling the shared library, one file per line."""
-    return level_code.lib_fragment(_files(project, LIBRARY))
+    return level_code.lib_fragment(files_in(project, LIBRARY, ".asm"))
 
 
 def macros_fragment(project: Project) -> str:
     """The fragment reading the macro library, one file per line."""
-    return level_code.macros_fragment(_files(project, MACROS))
+    return level_code.macros_fragment(files_in(project, MACROS, ".asm"))

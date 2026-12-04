@@ -66,9 +66,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -81,9 +79,18 @@ from shiny_mushroom.build import symbol_file
 from shiny_mushroom.project import Project, ProjectError
 from shiny_mushroom.project_code import CodeError
 from shiny_mushroom.project_music import MUSIC_DIR, MUSIC_SUFFIXES
-from shiny_mushroom.ui.dialogs import open_file, open_folder
+from shiny_mushroom.ui.dialogs import (
+    ask,
+    close_box,
+    inform,
+    ok_cancel,
+    open_file,
+    open_folder,
+    warn,
+)
+from shiny_mushroom.ui.properties import HexSpinBox
 from shiny_mushroom.ui.sprite_properties_dialog import SpritePropertiesDialog
-from shiny_mushroom.ui.tables import PaddedCells, style_note, style_table
+from shiny_mushroom.ui.tables import PaddedCells, plain_table, style_note
 from shiny_mushroom.ui.tips import wrap_tip
 from smw_tools.features import (
     CUSTOM_MUSIC,
@@ -199,17 +206,8 @@ class _Pane(QWidget):
         self.switch.setVisible(False)
         layout.addLayout(notice)
 
-        self.table = QTableWidget(0, len(COLUMNS))
-        self.table.setHorizontalHeaderLabels(COLUMNS)
-        for column, name in enumerate(COLUMNS):
-            note = _COLUMN_NOTES.get(name)
-            if note is not None:
-                self.table.horizontalHeaderItem(column).setToolTip(wrap_tip(note))
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table = plain_table(COLUMNS, _COLUMN_NOTES)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        style_table(self.table)
         self.table.setItemDelegate(PaddedCells(self.table))
         layout.addWidget(self.table)
 
@@ -415,8 +413,7 @@ class SourceFilesDialog(QDialog):
         songs.clicked.connect(self._import_songs)
         self._panes[MUSIC].add_button(songs)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
+        buttons = close_box(self)
         folder = buttons.addButton(
             "Open &Folder", QDialogButtonBox.ButtonRole.ActionRole
         )
@@ -544,7 +541,7 @@ class SourceFilesDialog(QDialog):
         try:
             materialized = self.project.materialize_source(Path(chosen))
         except ProjectError as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return
         self.overlay_changed = True
         self._refill()
@@ -556,23 +553,18 @@ class SourceFilesDialog(QDialog):
         if row is None or not row.editable:
             return
         if not open_file(self._held(row)):
-            QMessageBox.information(
+            inform(
                 self,
-                TITLE,
                 "Nothing on this desktop is registered to open that file. "
                 "Open Folder shows where it is.",
+                title=TITLE,
             )
 
     def _delete(self) -> None:
         row = self._current()
         if row is None:
             return
-        asked = QMessageBox.question(
-            self,
-            "Remove file",
-            f"Remove {row.relative} from the project?\n\n" + _consequence(row),
-        )
-        if asked != QMessageBox.StandardButton.Yes:
+        if not ask(self, f"Remove {row.relative} from the project?", _consequence(row)):
             return
         try:
             if isinstance(row, source_files.MusicRow):
@@ -583,7 +575,7 @@ class SourceFilesDialog(QDialog):
                 return
             self.project.revert_source(row.relative)
         except OSError as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return
         # A stray was never in the build, so removing one changes nothing it
         # would read -- and a rebuild that assembles the same bytes is not
@@ -632,7 +624,7 @@ class SourceFilesDialog(QDialog):
         try:
             landed = project_code.create_file(self.project, kind, name)
         except (CodeError, OSError) as error:
-            QMessageBox.warning(self, "Create code", str(error))
+            warn(self, str(error), title="Create code")
             return None
         self.overlay_changed = True
         self._refill()
@@ -699,7 +691,7 @@ class SourceFilesDialog(QDialog):
             try:
                 project_code.stem_for(kind, name)
             except CodeError as error:
-                QMessageBox.warning(self, "Import code", str(error))
+                warn(self, str(error), title="Import code")
                 continue
             return name
 
@@ -713,7 +705,7 @@ class SourceFilesDialog(QDialog):
                     self.project, kind, path, name, symbols
                 )
             except (CodeError, OSError) as error:
-                QMessageBox.warning(self, "Import code", str(error))
+                warn(self, str(error), title="Import code")
                 break
             notes += imported.notes
             landed = imported.landed[0]
@@ -723,7 +715,7 @@ class SourceFilesDialog(QDialog):
         self._refill()
         self.show_tab(UBERASM)
         self._select(landed)
-        QMessageBox.information(self, "Import code", "\n".join(notes))
+        inform(self, "\n".join(notes), title="Import code")
         self._offer_feature(UBERASM_SUPPORT.id)
 
     # -- PIXI ------------------------------------------------------------------
@@ -741,7 +733,7 @@ class SourceFilesDialog(QDialog):
         try:
             landed = project_sprites.create_sprite(self.project, kind, number)
         except (CodeError, OSError) as error:
-            QMessageBox.warning(self, "Create sprite", str(error))
+            warn(self, str(error), title="Create sprite")
             return ()
         self.overlay_changed = True
         self._refill()
@@ -775,14 +767,14 @@ class SourceFilesDialog(QDialog):
                 self.project, kind, [Path(path) for path in chosen], self._symbols()
             )
         except (CodeError, OSError) as error:
-            QMessageBox.warning(self, "Import sprites", str(error))
+            warn(self, str(error), title="Import sprites")
             return
         self.overlay_changed = True
         self._refill()
         self.show_tab(PIXI)
         if imported.landed:
             self._select(imported.landed[0])
-        QMessageBox.information(self, "Import sprites", "\n".join(imported.notes))
+        inform(self, "\n".join(imported.notes), title="Import sprites")
         self._offer_feature(CUSTOM_SPRITES.id)
 
     def _import_routines(self) -> None:
@@ -796,12 +788,12 @@ class SourceFilesDialog(QDialog):
                 self.project, [Path(path) for path in chosen]
             )
         except (CodeError, OSError) as error:
-            QMessageBox.warning(self, "Import routines", str(error))
+            warn(self, str(error), title="Import routines")
             return
         self.overlay_changed = True
         self._refill()
         self.show_tab(PIXI)
-        QMessageBox.information(self, "Import routines", "\n".join(imported.notes))
+        inform(self, "\n".join(imported.notes), title="Import routines")
         self._offer_feature(CUSTOM_SPRITES.id)
 
     # -- AddmusicK -------------------------------------------------------------
@@ -829,7 +821,7 @@ class SourceFilesDialog(QDialog):
             try:
                 landed += self.project.add_music_package(path)
             except (ProjectError, OSError) as error:
-                QMessageBox.warning(self, "Import songs", str(error))
+                warn(self, str(error), title="Import songs")
                 break
         if not landed:
             return
@@ -861,12 +853,9 @@ class SourceFilesDialog(QDialog):
         does = (
             "carry the song" if feature_id == CUSTOM_MUSIC.id else "assemble the file"
         )
-        asked = QMessageBox.question(
-            self,
-            name,
-            f"{name} is off, so the build will not {does}.\n\nTurn it on now?",
-        )
-        if asked == QMessageBox.StandardButton.Yes:
+        if ask(
+            self, f"{name} is off, so the build will not {does}.", "Turn it on now?"
+        ):
             self._enable(feature_id)
 
     def _switch_on(self) -> None:
@@ -886,20 +875,20 @@ class SourceFilesDialog(QDialog):
                 limit.reason + (f"\n{limit.remedy}" if limit.remedy else "")
                 for limit in blocked.limits
             )
-            QMessageBox.information(
-                self, f"{FEATURES[feature_id].name} cannot be turned on", listed
+            inform(
+                self,
+                listed,
+                title=f"{FEATURES[feature_id].name} cannot be turned on",
             )
             return False
         except (FeatureError, ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         self.project = done.project
         self.overlay_changed = True
         self._refill()
         if done.notes:
-            QMessageBox.information(
-                self, FEATURES[feature_id].name, "\n".join(done.notes)
-            )
+            inform(self, "\n".join(done.notes), title=FEATURES[feature_id].name)
         return True
 
     # -- what moved while somebody was in another window ---------------------
@@ -988,12 +977,7 @@ class CreateCodeDialog(QDialog):
         self._what.setWordWrap(True)
         style_note(self._what)
         form.addRow("", self._what)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        form.addRow(ok_cancel(self, self._accept))
         self._kind_changed()
 
     def _kind_changed(self) -> None:
@@ -1007,7 +991,7 @@ class CreateCodeDialog(QDialog):
         try:
             project_code.stem_for(kind, self._name.text())
         except CodeError as error:
-            QMessageBox.warning(self, "Create code", str(error))
+            warn(self, str(error), title="Create code")
             return
         self.kind = kind
         self.name = self._name.text()
@@ -1031,20 +1015,16 @@ class CreateSpriteDialog(QDialog):
             self._kinds.addItem(kind, kind)
         self._kinds.currentIndexChanged.connect(lambda _i: self._kind_changed())
         form.addRow("Kind:", self._kinds)
-        self._number = QSpinBox()
-        self._number.setDisplayIntegerBase(16)
-        self._number.setPrefix("$")
+        self._number = HexSpinBox(2)
+        # Read on OK rather than on commit, so what is typed has to count as
+        # it is typed.
+        self._number.setKeyboardTracking(True)
         form.addRow("Number:", self._number)
         self._what = QLabel()
         self._what.setWordWrap(True)
         style_note(self._what)
         form.addRow("", self._what)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        form.addRow(ok_cancel(self, self._accept))
         self._kind_changed()
 
     def _kind_changed(self) -> None:

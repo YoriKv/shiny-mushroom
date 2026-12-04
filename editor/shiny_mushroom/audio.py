@@ -33,6 +33,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from shiny_mushroom.addresses import Addresses
+from shiny_mushroom.cart_image import layer1_start
 from shiny_mushroom.header import HEADER_SIZE
 from shiny_mushroom.index import LEVEL_COUNT
 from shiny_mushroom.music_tables import (
@@ -43,7 +44,6 @@ from shiny_mushroom.music_tables import (
     setting_names,
 )
 from shiny_mushroom.project import Project
-from shiny_mushroom.rom_patches import layer1_base
 from smw_tools import audio, spc
 from smw_tools.rom_image import pc_to_snes, snes_to_pc
 from smw_tools.symbols import SymbolTable
@@ -76,10 +76,6 @@ def block_name(blob: str, index: int) -> str:
     blob that uploads a single run."""
     return BLOCK_NAMES.get((blob, index), BLOB_NAMES[blob])
 
-
-#: The fragment ``LevelMusicTable`` lives in, which is what this reads its
-#: eight settings out of -- see :func:`audio_map`.
-LEVEL_MUSIC_TABLE_FILE = LEVEL_MUSIC_TABLE
 
 #: Where ``Misc_Defines_SMW.asm`` is under a base's game folder.
 DEFINES_FILE = "Misc_Defines_SMW.asm"
@@ -366,7 +362,7 @@ def _levels_by_slot(rom: bytes, where: Addresses) -> dict[int, list[int]]:
     found: dict[int, list[int]] = {}
     for level in range(LEVEL_COUNT):
         try:
-            base = layer1_base(rom, level, where=where)
+            base = layer1_start(rom, level, where=where)
         except (ValueError, IndexError):
             continue
         header = rom[base : base + HEADER_SIZE]
@@ -494,7 +490,7 @@ def audio_map(
         names = setting_names(held, tracks)
     except MusicTableError as error:
         raise AudioMapError(
-            f"{LEVEL_MUSIC_TABLE_FILE.name} could not be read: {error}"
+            f"{LEVEL_MUSIC_TABLE.name} could not be read: {error}"
         ) from error
     slots = tuple(
         MusicSlot(

@@ -21,10 +21,11 @@ Two things about the number the game reads with, and both show in a row:
   -- so entrance ``$1xx`` is reachable only from a submap level, and the
   level it loads is in ``$100``-``$1FF`` too. :func:`entrance_rows` offers
   each row the half of the level list its own number can reach.
-- **The upper five bits of byte 4 are read by nothing here.** Lunar Magic
-  keeps a level's high bit and its slippery and water flags there; this
-  cartridge masks them off. No field offers them and every write leaves them
-  as they were, so a table carrying them keeps them.
+- **The upper five bits of byte 4 are read by nothing on a stock
+  cartridge.** Lunar Magic keeps the slippery flag, the tile position's bits
+  and the level's high bit there; the stock loader masks them off. No field
+  offers them over the stock tables and every write leaves them as they were,
+  so a table carrying them keeps them.
 
 Qt-free, like every model module: a document in, a document out, and the
 fields are descriptors the table editor renders.
@@ -32,21 +33,47 @@ fields are descriptors the table editor renders.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
+from typing import TYPE_CHECKING
 
-from shiny_mushroom.fields import Action, Choice, Choices, Field, Number
+from shiny_mushroom import arrival
+from shiny_mushroom.fields import (
+    Action,
+    Choice,
+    Choices,
+    Field,
+    bit_field,
+    bits_of,
+    with_bits_in,
+)
 from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.level_files import numbered_levels
 from shiny_mushroom.secondary_header import (
     BG_POSITIONS,
     ENTRANCE_ACTIONS,
     FG_POSITIONS,
 )
-from smw_tools.levels import LEVEL_COUNT
+from smw_tools import arrivals, lunar_magic_levels
+
+if TYPE_CHECKING:
+    from shiny_mushroom.project import Project
 
 #: The four bytes one entrance is written as, in table order.
 SIZE = 4
+
+#: How many bytes an entrance is on a cartridge that places the player by
+#: the arrival table (the ``lunar-magic-levels`` feature): a row of it, the
+#: stock four and the two Lunar Magic adds (:mod:`smw_tools.arrivals`).
+ROW = arrivals.ROW_BYTES
+
+#: The fourth byte's bit that is the destination level's ninth, in a row of
+#: the arrival table.
+DESTINATION_HIGH = 0x08
+
+#: The asm region that table is saved through, where it is what holds the
+#: entrances.
+ARRIVALS_REGION_ID = lunar_magic_levels.ARRIVALS_REGION_ID
 
 #: How many entrances the tables hold -- the format's own count, as the
 #: secondary header holds one row per level.
@@ -100,21 +127,36 @@ class EntrancesError(ValueError):
 
 @dataclass(frozen=True)
 class Entrances:
-    """The four tables, whole: one tuple of :data:`COUNT` bytes each.
+    """The entrances, whole, a byte of each per table: one tuple of
+    :data:`COUNT` bytes each.
+
+    Four tables on a stock cartridge -- the game's own. Six on one that
+    places the player by the arrival table: an entrance is then a row of
+    that table, and the document is its first :data:`COUNT` rows turned on
+    their side, so a field reads byte ``n`` of an entrance out of table
+    ``n`` either way. :attr:`rest` is every other row of the table, carried
+    so that a save writes the region whole.
 
     Frozen like every document here, and edited by rewrite --
     :meth:`with_entry` is the one write, so a window holding these gets undo
-    from :class:`~shiny_mushroom.edit.History` with nothing to add.
+    from :class:`~shiny_mushroom.history.History` with nothing to add.
     """
 
     tables: tuple[tuple[int, ...], ...]
 
+    #: The arrival table's rows past the secondary entrances' -- every
+    #: level's main and midway row -- where the document is that table's;
+    #: empty on a stock cartridge.
+    rest: tuple[int, ...] = ()
+
     def __post_init__(self) -> None:
-        if len(self.tables) != SIZE:
+        if len(self.tables) not in (SIZE, ROW):
             raise EntrancesError(
-                f"the secondary entrances are {SIZE} tables, not {len(self.tables)}"
+                f"the secondary entrances are {SIZE} tables, or {ROW} bytes a "
+                f"row of the arrival table, not {len(self.tables)}"
             )
-        for role, values in zip(ROLES, self.tables, strict=True):
+        for index, values in enumerate(self.tables):
+            role = ROLES[index] if index < SIZE else f"byte {index + 1}"
             if len(values) != COUNT:
                 raise EntrancesError(
                     f"{role} holds {COUNT} entrances, not {len(values)}"
@@ -122,24 +164,63 @@ class Entrances:
             if any(not 0 <= value <= 0xFF for value in values):
                 raise EntrancesError(f"{role} holds a value that is not a byte")
 
+    @property
+    def placed_by_arrivals(self) -> bool:
+        """Whether these are rows of the arrival table rather than the
+        stock game's four tables."""
+        return len(self.tables) == ROW
+
+    @property
+    def width(self) -> int:
+        """How many bytes an entrance is here."""
+        return len(self.tables)
+
+    @classmethod
+    def from_arrivals(cls, table: Sequence[int]) -> Entrances:
+        """The document over the arrival table ``table``, whole."""
+        held = tuple(table)
+        if len(held) != arrivals.TABLE_BYTES:
+            raise EntrancesError(
+                f"the arrival table is {arrivals.TABLE_BYTES} bytes, not {len(held)}"
+            )
+        own = held[: COUNT * ROW]
+        return cls(tuple(own[byte::ROW] for byte in range(ROW)), held[COUNT * ROW :])
+
+    def arrival_table(self) -> tuple[int, ...]:
+        """The arrival table these rows lead, whole -- what a save writes."""
+        own = tuple(value for row in zip(*self.tables, strict=True) for value in row)
+        return own + self.rest
+
     @classmethod
     def read(cls, rows: dict[str, tuple[int, ...]]) -> Entrances:
         """The document from a region's rows per region id -- what
         :meth:`~shiny_mushroom.project.Project.asm_rows` hands back."""
         return cls(tuple(tuple(rows[region_id]) for region_id in REGION_IDS))
 
+    @classmethod
+    def from_project(cls, project: Project) -> Entrances:
+        """The entrances as ``project``'s build would read them: its own
+        fragment where it has one for a region, the disassembly's where it
+        has not -- the arrival table's rows on a cartridge that places the
+        player by it, the stock four tables otherwise."""
+        if project.has_arrivals:
+            return cls.from_arrivals(project.asm_rows(ARRIVALS_REGION_ID)[0])
+        return cls.read(
+            {region_id: project.asm_rows(region_id)[0] for region_id in REGION_IDS}
+        )
+
     def entry(self, number: int) -> bytes:
-        """Entrance ``number``'s four bytes, in table order."""
+        """Entrance ``number``'s bytes, in table order."""
         return bytes(values[number] for values in self.tables)
 
     def with_entry(self, number: int, data: bytes) -> Entrances:
         """These tables with entrance ``number`` written as ``data``.
 
         ``self`` where nothing changes, which is what
-        :class:`~shiny_mushroom.edit.History` reads as "no step to push".
+        :class:`~shiny_mushroom.history.History` reads as "no step to push".
         """
-        if len(data) != SIZE:
-            raise EntrancesError(f"an entrance is {SIZE} bytes, not {len(data)}")
+        if len(data) != self.width:
+            raise EntrancesError(f"an entrance is {self.width} bytes, not {len(data)}")
         if self.entry(number) == data:
             return self
         tables = []
@@ -152,6 +233,8 @@ class Entrances:
     def models(self) -> dict[str, object]:
         """The tables as region models, by region id -- what a save writes
         (:meth:`~shiny_mushroom.project.Project.save_asm_regions`)."""
+        if self.placed_by_arrivals:
+            return {ARRIVALS_REGION_ID: (self.arrival_table(),)}
         return {
             region_id: (values,)
             for region_id, values in zip(REGION_IDS, self.tables, strict=True)
@@ -165,7 +248,10 @@ class SecondaryEntrance:
     Holds the whole document for :class:`~shiny_mushroom.level_exits.ScreenExit`'s
     reason: an edit is a rewrite of the tables, so a field's write hands back
     another of these over the tables that result, and the window commits
-    :attr:`document`.
+    :attr:`document`. Which is why it is not a
+    :class:`~shiny_mushroom.fields.ByteRecord` but offers that record's
+    :meth:`bits` and :meth:`with_bits` over its own four bytes, so the same
+    :func:`~shiny_mushroom.fields.bit_field` descriptors edit it.
     """
 
     document: Entrances
@@ -176,8 +262,19 @@ class SecondaryEntrance:
 
     @property
     def data(self) -> bytes:
-        """This entrance's four bytes, in table order."""
+        """This entrance's bytes, in table order."""
         return self.document.entry(self.number)
+
+    @property
+    def arrival(self) -> arrivals.Arrival | arrivals.OverworldExit:
+        """This entrance as the cartridge places the player by it: the row
+        whole where the document is the arrival table's, and the stock
+        game's reading of the four bytes otherwise."""
+        if self.document.placed_by_arrivals:
+            return arrivals.from_secondary(self.data)
+        return arrivals.from_secondary(
+            arrivals.stock_secondary_row(self.data, self.number)
+        )
 
     @property
     def in_use(self) -> bool:
@@ -202,7 +299,12 @@ class SecondaryEntrance:
     @property
     def destination(self) -> int:
         """The level this entrance loads: the table's byte under the high bit
-        the entrance number itself carries."""
+        the entrance number itself carries -- or, on a cartridge that places
+        the player by the arrival table, under the row's own ninth bit, which
+        a row with anything written in its first four bytes names for
+        itself."""
+        if self.document.placed_by_arrivals and any(self.data[:4]):
+            return (self.data[3] & DESTINATION_HIGH) << 5 | self.data[0]
         return (self.number & SUBMAP) | self.data[0]
 
     @property
@@ -212,7 +314,7 @@ class SecondaryEntrance:
         The coarse half of one axis, and which axis is the destination
         level's business rather than this row's: it is the X high byte in a
         horizontal level and the Y high byte in a vertical one. See
-        :func:`~shiny_mushroom.rom_patches.entrance_position`, which is where
+        :func:`~shiny_mushroom.cart_image.entrance_position`, which is where
         the three numbers below become a place.
         """
         return self._number(SCREEN_BITS)
@@ -229,35 +331,18 @@ class SecondaryEntrance:
 
     def _number(self, layout: tuple[int, int, int]) -> int:
         index, shift, bits = layout
-        return self._bits(index, shift, (1 << bits) - 1)
+        return self.bits(index, shift, (1 << bits) - 1)
 
-    def _bits(self, index: int, shift: int, mask: int) -> int:
-        return (self.data[index] >> shift) & mask
+    def bits(self, byte: int, shift: int, mask: int) -> int:
+        return bits_of(self.data, byte, shift, mask)
 
-    def _with_bits(
-        self, index: int, shift: int, mask: int, value: int
+    def with_bits(
+        self, byte: int, shift: int, mask: int, value: int
     ) -> SecondaryEntrance:
-        data = bytearray(self.data)
-        data[index] = (data[index] & ~(mask << shift)) | ((value & mask) << shift)
-        return replace(
-            self, document=self.document.with_entry(self.number, bytes(data))
-        )
-
-
-@cache
-def numbered_levels(submap: bool) -> tuple[Choice, ...]:
-    """One half of the levels as bare numbers -- the fallback where no
-    cartridge tree has named them, and what a test offers.
-
-    Built once per half: it is the same 256 rows every time, and
-    :func:`~shiny_mushroom.ui.properties.field_widget` keys its shared list
-    model on the tuple.
-    """
-    return tuple(
-        Choice(level, hexnum(level, 3))
-        for level in range(LEVEL_COUNT)
-        if (level >= SUBMAP) is submap
-    )
+        """This entrance with the run of bits set -- over the tables that
+        result, since the bytes are the document's."""
+        data = with_bits_in(self.data, byte, shift, mask, value)
+        return replace(self, document=self.document.with_entry(self.number, data))
 
 
 def used_entrances(document: Entrances) -> list[int]:
@@ -336,36 +421,45 @@ def entrance_rows(
         or numbered_levels(submap)
         for submap in (False, True)
     }
+    if document.placed_by_arrivals:
+        # A row names its level whole there, so every row offers every level.
+        halves = dict.fromkeys(halves, halves[False] + halves[True])
     return [
         SecondaryEntrance(document, number, halves[number >= SUBMAP])
         for number in (range(COUNT) if numbers is None else numbers)
     ]
 
 
-def _bit_field(
-    key: str,
-    label: str,
-    byte: int,
-    shift: int,
-    bits: int,
-    hint: str,
-    choices: Choices | None = None,
-) -> Field:
-    mask = (1 << bits) - 1
-    return Field(
-        key=key,
-        label=label,
-        kind=choices if choices is not None else Number(0, mask, hexadecimal=True),
-        read=lambda record: record._bits(byte, shift, mask),
-        write=lambda record, value: record._with_bits(byte, shift, mask, value),
-        hint=hint,
-    )
-
-
 def _destination_field(record: SecondaryEntrance) -> Field:
     """Where this entrance lands, as the level picker the exits window and the
     level bar both offer -- half of it, since the other half is a level this
     entrance's number cannot name."""
+    if record.document.placed_by_arrivals:
+        return Field(
+            key=DESTINATION,
+            label="Destination",
+            kind=Choices(
+                record.levels or numbered_levels(False) + numbered_levels(True),
+                searchable=True,
+            ),
+            read=lambda record: record.destination,
+            write=lambda record, value: replace(
+                record,
+                document=record.document.with_entry(
+                    record.number,
+                    bytes(
+                        (
+                            value & 0xFF,
+                            *record.data[1:3],
+                            (record.data[3] & ~DESTINATION_HIGH & 0xFF)
+                            | (value >> 8) << 3,
+                            *record.data[4:],
+                        )
+                    ),
+                ),
+            ),
+            hint="The level this entrance loads.",
+        )
     half = "$100-$1FF" if record.submap else "$000-$0FF"
     return Field(
         key=DESTINATION,
@@ -386,29 +480,37 @@ def _destination_field(record: SecondaryEntrance) -> Field:
 
 def entrance_columns(record: SecondaryEntrance) -> list[Field]:
     """One entrance as the window's columns: where it lands, where in the
-    level the player arrives, how, and where the camera starts."""
+    level the player arrives, how, and where the camera starts -- the stock
+    game's seven, or on a cartridge that places the player by the arrival
+    table everything a row of it says (:func:`shiny_mushroom.arrival.row_fields`)."""
+    if record.document.placed_by_arrivals:
+        return [
+            _destination_field(record),
+            *arrival.row_fields(0, "entrance", "this"),
+            _follow_field(),
+        ]
     return [
         _destination_field(record),
-        _bit_field(
+        bit_field(
             ENTRANCE_SCREEN,
             "Screen",
             *SCREEN_BITS,
             "The screen the player arrives on.",
         ),
-        _bit_field(
+        bit_field(
             ENTRANCE_X,
             "X",
             *X_BITS,
             "The arrival's column: one of eight shared positions, roughly one "
             "per screen.",
         ),
-        _bit_field(
+        bit_field(
             ENTRANCE_Y,
             "Y",
             *Y_BITS,
             "The arrival's height: one of sixteen shared positions.",
         ),
-        _bit_field(
+        bit_field(
             ENTRANCE_ACTION,
             "Action",
             3,
@@ -417,7 +519,7 @@ def entrance_columns(record: SecondaryEntrance) -> list[Field]:
             "How the player arrives -- walking, sliding, out of a pipe.",
             choices=ENTRANCE_ACTIONS,
         ),
-        _bit_field(
+        bit_field(
             FG_INITIAL,
             "FG initial Y",
             1,
@@ -427,7 +529,7 @@ def entrance_columns(record: SecondaryEntrance) -> list[Field]:
             "vertical scrolling by itself.",
             choices=FG_POSITIONS,
         ),
-        _bit_field(
+        bit_field(
             BG_INITIAL,
             "BG initial Y",
             1,
@@ -436,12 +538,16 @@ def entrance_columns(record: SecondaryEntrance) -> list[Field]:
             "Layer 2's starting height.",
             choices=BG_POSITIONS,
         ),
-        Field(
-            key=FOLLOW,
-            # Not "Destination", which is the picker beside it: two columns
-            # under one header is a table that has to be read twice.
-            label="Go to",
-            kind=Action("Open level"),
-            hint="Open the level this entrance loads.",
-        ),
+        _follow_field(),
     ]
+
+
+def _follow_field() -> Field:
+    return Field(
+        key=FOLLOW,
+        # Not "Destination", which is the picker beside it: two columns
+        # under one header is a table that has to be read twice.
+        label="Go to",
+        kind=Action("Open level"),
+        hint="Open the level this entrance loads.",
+    )

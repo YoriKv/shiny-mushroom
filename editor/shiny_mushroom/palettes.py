@@ -80,7 +80,7 @@ screen.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -230,6 +230,27 @@ def pack(out: bytearray, at: int, value: int) -> None:
     """
     out[at] = value & 0xFF
     out[at + 1] = (value >> 8) & (COLOR_MASK >> 8)
+
+
+def snes_color(value: int) -> bytes:
+    """One 15-bit SNES colour (``0BBBBBGG GGGRRRRR``) as three RGB bytes.
+
+    The top three bits are replicated into the bottom three rather than shifted
+    up and left zero: ``$1F`` has to come back as ``$FF``, or the brightest
+    colour the console can show renders as a light grey. Every place the editor
+    turns a colour into a pixel reads through this, and :func:`snes_value` is
+    its inverse.
+    """
+    channels = (value & 0x1F, (value >> 5) & 0x1F, (value >> 10) & 0x1F)
+    return bytes((channel << 3) | (channel >> 2) for channel in channels)
+
+
+def snes_value(colour: Sequence[int]) -> int:
+    """One RGB colour as the 15-bit word CGRAM holds, ``0BBBBBGG GGGRRRRR``:
+    :func:`snes_color`'s inverse for a colour that came from one, and for any
+    other the console's nearest, its bottom three bits per channel gone."""
+    r, g, b = (channel >> 3 for channel in colour[:3])
+    return r | (g << 5) | (b << 10)
 
 
 def color(blob: bytes, offset: int) -> int:

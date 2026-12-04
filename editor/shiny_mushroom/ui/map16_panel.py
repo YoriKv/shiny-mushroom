@@ -16,7 +16,7 @@ drag over the sheet or over this picker.
 
 **The controls act on the hand.** Moving the palette row or the priority
 sets it on every word held; ticking a flip mirrors what is held as a
-picture (:mod:`shiny_mushroom.ui.map16_words`), so a block in hand paints
+picture (:mod:`shiny_mushroom.map16_words`), so a block in hand paints
 mirrored rather than as four tiles each flipped in its own corner. Picking
 something up sets the controls to its attributes first, so the boxes
 always read as a description of the hand.
@@ -36,20 +36,22 @@ from PySide6.QtWidgets import (
 )
 
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.level import TILE
-from shiny_mushroom.tile_clipboard import GridStamp
-from shiny_mushroom.ui.cell_grid import CellGrid
-from shiny_mushroom.ui.layer2_attributes import Layer2Attributes
-from shiny_mushroom.ui.map16_render import PICKER_COLUMNS, VRAM_TILES
-from shiny_mushroom.ui.map16_words import (
+from shiny_mushroom.level_geometry import TILE
+from shiny_mushroom.map16_words import (
     Payload,
     attributes_of,
     mirrored,
     with_palette,
     with_priority,
 )
+from shiny_mushroom.tile_clipboard import GridStamp
+from shiny_mushroom.tilemap_word import Layer2Word
+from shiny_mushroom.ui.cell_grid import CellGrid
+from shiny_mushroom.ui.layer2_attributes import Layer2Attributes
+from shiny_mushroom.ui.map16_render import PICKER_COLUMNS, VRAM_TILES
+from shiny_mushroom.ui.offer_page import OfferPage
 from shiny_mushroom.ui.palette_grid import Swatch
-from shiny_mushroom.ui.tile_palette import Layer2Word
+from shiny_mushroom.ui.tips import wrap_tip
 from shiny_mushroom.ui.zooming import ZoomedArea, ZoomPicker
 
 #: What the colour strip is for: the arming row as the sheet's own picture
@@ -73,12 +75,12 @@ ARMED_REGION = (
 )
 
 
-class Map16Panel(QWidget):
-    """Offers the VRAM's chars, and holds what is in hand. Owns no model."""
+class Map16Panel(OfferPage):
+    """Offers the VRAM's chars, and holds what is in hand. Owns no model.
 
-    #: Something was picked, or the hand's attributes moved: put this in
-    #: hand. Carries a :class:`Layer2Word` or a :class:`GridStamp` of them.
-    armed = Signal(object)
+    What is in hand, and what :attr:`armed` carries, is a :class:`Layer2Word`
+    or a :class:`GridStamp` of them.
+    """
 
     #: The controls moved what is in hand: the same thing, in new
     #: attributes. Carries the payload. Not :attr:`armed`, which is a fresh
@@ -96,14 +98,14 @@ class Map16Panel(QWidget):
         # The offer dock takes its title from the page it turns to.
         self.setWindowTitle("VRAM")
 
-        self._held: Payload | None = None
-
         self._zoom = ZoomPicker(zoom=2)
         self._picker = CellGrid(PICKER_COLUMNS, TILE)
         self._picker.setToolTip(
-            "The sheet's VRAM as 8x8 chars. Hatched chars are the level's "
-            "animated tiles: the game redraws them every frame, so a cell "
-            "drawn from one animates."
+            wrap_tip(
+                "The sheet's VRAM as 8x8 chars. Hatched chars are the level's "
+                "animated tiles: the game redraws them every frame, so a cell "
+                "drawn from one animates."
+            )
         )
         self._picker.picked.connect(self._picked)
         self._picker.right_picked.connect(self._picked)
@@ -119,9 +121,6 @@ class Map16Panel(QWidget):
         #: mirrors the hand.
         self._settings = self._read_settings()
 
-        self._hint = QLabel(NO_TABLES)
-        self._hint.setWordWrap(True)
-
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addStretch(1)
@@ -131,14 +130,15 @@ class Map16Panel(QWidget):
         layout.addWidget(self._area, 1)
         layout.addWidget(self._attributes)
         layout.addWidget(self._hint)
+        self._show_state()
 
     # -- what is on offer ----------------------------------------------------
 
     def set_picker(self, image: QImage, spoken_for: Collection[int] = ()) -> None:
         """Show ``image`` -- the VRAM under the arming attributes -- keeping
         the picked char picked. Empty clears the offer. ``spoken_for`` are
-        the chars no file gives -- a level's animated tiles -- hatched so a
-        reader knows a char drawn from one will animate."""
+        the chars no file gives -- a level's animated tiles, which animate,
+        and its layer tilemaps, which are not tiles at all -- hatched."""
         count = 0 if image.isNull() else VRAM_TILES
         # The grid keeps a selection that still fits, a grabbed region
         # included, so nothing here has to put it back.
@@ -157,34 +157,13 @@ class Map16Panel(QWidget):
     # -- what is in hand -----------------------------------------------------
 
     @property
-    def held(self) -> Payload | None:
-        return self._held
-
-    @property
-    def palette_row(self) -> int:
-        return self._attributes.palette_row
-
-    @property
     def attributes(self) -> int:
         """What the controls are arming, as a Layer 2 word with char zero:
         the palette row, the flips and the priority."""
         return self._composed(0)
 
-    def arm(self, payload: Payload | None) -> None:
-        """Put ``payload`` in hand, announcing it. Idempotent."""
-        if payload == self._held:
-            return
-        self._held = payload
-        self._show_state()
-        if payload is not None:
-            self.armed.emit(payload)
-
-    def disarm(self) -> None:
-        """Put down what is in hand **without saying so** -- the mode calls
-        this once a placement is cancelled, and already knows."""
-        self._held = None
+    def _clear_selection(self) -> None:
         self._picker.select(-1)
-        self._show_state()
 
     def pickup(self, payload: Payload) -> None:
         """The eyedropper's entry: set the controls to the payload's
@@ -210,15 +189,8 @@ class Map16Panel(QWidget):
         """A right drag swept a rectangle of the chars: arm it whole, each
         char under the controls' attributes. A one-cell drag never reaches
         here -- the grid degrades it to a pick."""
-        self.arm(
-            GridStamp(
-                tuple(
-                    (dx, dy, Layer2Word(self._composed(char)))
-                    for dx, dy, char in entries
-                ),
-                width,
-                height,
-            )
+        self._arm_region(
+            entries, width, height, lambda char: Layer2Word(self._composed(char))
         )
 
     def _read_settings(self) -> tuple[int, bool, bool, bool]:
@@ -252,17 +224,14 @@ class Map16Panel(QWidget):
         # has to follow them.
         self.attributes_moved.emit(self.attributes)
 
-    def _show_state(self) -> None:
+    def _hint_text(self) -> str:
         if not self.offering:
-            self._hint.setText(NO_TABLES)
-        elif self._held is None:
-            self._hint.setText(NOTHING_ARMED)
-        elif isinstance(self._held, GridStamp):
-            self._hint.setText(
-                ARMED_REGION.format(w=self._held.width, h=self._held.height)
-            )
-        else:
-            self._hint.setText(ARMED.format(what=hexnum(self._held.char, 3)))
+            return NO_TABLES
+        if self._held is None:
+            return NOTHING_ARMED
+        if isinstance(self._held, GridStamp):
+            return ARMED_REGION.format(w=self._held.width, h=self._held.height)
+        return ARMED.format(what=hexnum(self._held.char, 3))
 
 
 __all__ = ["Map16Panel"]

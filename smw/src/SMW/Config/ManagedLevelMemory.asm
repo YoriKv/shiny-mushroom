@@ -16,16 +16,19 @@ includeonce
 ;# up to the sprite routines at $07F000, bank $07's tail past them, and the
 ;# level bank (Config/LevelBank.asm): the expansion bank the custom level
 ;# palettes share, from wherever their blobs ended to the bank's end -- and
-;# the padding between the stock placements is emitted nowhere, so the runs
+;# on into one run a bank of the level streams' banks the build reserves
+;# past the growable runs (Config/LevelStreamsBank.asm), none by default.
+;# The padding between the stock placements is emitted nowhere, so the runs
 ;# are exactly the level data plus that padding. A stream that grows pushes
 ;# every stream after it along, asar recomputes every pointer-table row from
 ;# the labels, and a stream that reaches the end of a run is placed at the
 ;# start of the next: the same thing the relocated overworld tables do, one
 ;# level up, with the bank boundary as the only line that needs saying.
-;# Nothing reaches the level bank until banks $06 and $07 are full. Whatever
-;# a run has left when the packing moves past it is filled with $FF, which is
-;# what the shipped padding is on the releases that have any and what a
-;# reader looking for free space recognises.
+;# Nothing reaches the level bank until banks $06 and $07 are full, and
+;# nothing reaches the level streams' banks until the level bank is.
+;# Whatever a run has left when the packing moves past it is filled with
+;# $FF, which is what the shipped padding is on the releases that have any
+;# and what a reader looking for free space recognises.
 ;#
 ;# Two facts about the loader decide what may land where, and the feature
 ;# hooks both, each with a JSL of exactly the size of the instructions it
@@ -92,7 +95,8 @@ includeonce
 ;#
 ;# The define needs a cartridge the level bank exists in, 1 MB or larger,
 ;# which the bank's reservation says rather than letting the image quietly
-;# double (Config/LevelBank.asm).
+;# double (Config/LevelBank.asm), and one every level streams' bank the
+;# build asks for exists in, which their reservations say the same way.
 ;#############################################################################################################
 
 ; Off unless a build asks for it, guarded so --define wins:
@@ -117,7 +121,10 @@ incsrc "levels/deleted-levels.asm"
 ;# the end of the bank. Every ROM map places the same three boundaries.
 ;# Run 3 is the level bank's, from where the bank's own sequence ended --
 ;# behind the palettes' blobs and the project's code -- to the bank's end
-;# label: Config/LevelBank.asm states both.
+;# label: Config/LevelBank.asm states both. Runs 4 and on are the level
+;# streams' banks, each from behind its RATS tag to its last byte:
+;# Config/LevelStreamsBank.asm states those, and !SMW_ManagedLevelRuns how
+;# many runs there are in all.
 ;#
 ;# What the packing fills of run 2 stops at the tail this file fixes at the
 ;# top of bank $07 -- !Loc_SMW_ManagedLevelRun2_PackedEnd, the run's end for
@@ -179,11 +186,19 @@ endif
 endmacro
 
 ; Move the packing to the next run, giving the rest of this one to the
-; cartridge as $FF. Four runs, so a stream is offered at most three moves
-; before the banks are full, and the error says so by name rather than
-; leaving asar to report a position. The fourth opens where the level bank's
-; own sequence ended -- behind the palettes' blobs and the project's code, or
-; at the run's head when none of them is on -- and ends at the bank's end.
+; cartridge as $FF. !SMW_ManagedLevelRuns runs, so a stream is offered one
+; move fewer than that before the banks are full, and the error says so by
+; name rather than leaving asar to report a position: past the last run the
+; packing stays where it is and the insertions emit nothing
+; (!SMW_ManagedLevelRun at !SMW_ManagedLevelRuns), so no stream runs over a
+; bank's end before the error is reported. The fourth opens where the level
+; bank's own sequence ended -- behind the palettes' blobs and the project's
+; code, or at the run's head when none of them is on -- and ends at the
+; bank's end; each after it is one of the level streams' banks, from behind
+; its RATS tag to its last byte. Both refusals for streams past the last
+; run open with the token LEVEL_STREAMS_BANKS_SHORT, which says to a build
+; that one more level streams' bank is what it lacks, whatever the prose
+; after it says.
 macro SMW_ManagedLevelAdvance()
 	if pc() < !SMW_ManagedLevelEnd
 		fillbyte $FF : fill !SMW_ManagedLevelEnd-pc()
@@ -198,10 +213,15 @@ macro SMW_ManagedLevelAdvance()
 	elseif !SMW_ManagedLevelRun == 3
 		!SMW_ManagedLevelNext #= !SMW_LevelBank_StreamsAt
 		!SMW_ManagedLevelEnd #= !Loc_SMW_LevelBank_RunEnd
+	elseif !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns
+		!SMW_ManagedLevelNext #= ((!Define_SMW_LevelStreamsBank+!SMW_ManagedLevelRun-4)<<$10)|$8008
+		!SMW_ManagedLevelEnd #= ((!Define_SMW_LevelStreamsBank+!SMW_ManagedLevelRun-4)<<$10)|$FFFF
 	else
-		error "The level banks are full: the level streams no longer fit banks $06 and $07 and the level bank end to end. Take bytes out of a level."
+		error "LEVEL_STREAMS_BANKS_SHORT: The level banks are full: the level streams no longer fit banks $06 and $07, the level bank and the level streams' banks end to end. Raise Define_SMW_LevelStreamsBankCount, or take bytes out of a level."
 	endif
-	org !SMW_ManagedLevelNext
+	if !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns
+		org !SMW_ManagedLevelNext
+	endif
 endmacro
 
 ; Whether the stream about to be inserted has to move: it would run past
@@ -220,19 +240,17 @@ endmacro
 ; to like any other stream.
 macro SMW_ManagedLevelFit(Size)
 	%SMW_ManagedLevelNeedsMove(<Size>)
-	if !SMW_ManagedLevelMove == !TRUE
+	while !SMW_ManagedLevelMove == !TRUE && !SMW_ManagedLevelRun < !SMW_ManagedLevelRuns-1
 		%SMW_ManagedLevelAdvance()
 		%SMW_ManagedLevelNeedsMove(<Size>)
-	endif
+	endwhile
+	; Past the last run the packing stops: this stream and every one after
+	; it emit nothing, so none of them crosses a bank's end and buries the
+	; refusal under the assembler's own.
 	if !SMW_ManagedLevelMove == !TRUE
-		%SMW_ManagedLevelAdvance()
-		%SMW_ManagedLevelNeedsMove(<Size>)
+		!SMW_ManagedLevelRun #= !SMW_ManagedLevelRuns
+		error "LEVEL_STREAMS_BANKS_SHORT: The level banks are full: a level stream fits no run of banks $06 and $07, the level bank or the level streams' banks. Raise Define_SMW_LevelStreamsBankCount, or take bytes out of a level."
 	endif
-	if !SMW_ManagedLevelMove == !TRUE
-		%SMW_ManagedLevelAdvance()
-		%SMW_ManagedLevelNeedsMove(<Size>)
-	endif
-	assert !SMW_ManagedLevelMove == !FALSE, "The level banks are full: a level stream fits no run of banks $06 and $07 or the level bank. Take bytes out of a level."
 endmacro
 
 ; The first run's head: the Chocolate Island 2 hook and its bank table.
@@ -281,13 +299,14 @@ endmacro
 ; project adds, a label where the streams end, and the fills: what the run
 ; they ended in has left, then every run of the stock banks the packing
 ; never reached -- the stock fills those runs held emit nothing under the
-; define, and a run the assembler never wrote is zeroes otherwise. The
-; level bank's rest is the reservation's, and stays as the reservation
-; left it. Then bank $07's tail, the sprite-bank stub and its table, at its
-; fixed address.
+; define, and a run the assembler never wrote is zeroes otherwise. The rest
+; of the level bank and of the level streams' banks is the reservations',
+; and stays as they left it. Then bank $07's tail, the sprite-bank stub and
+; its table, at its fixed address.
 ;
-; Called once from each ROM map after every bank has emitted and after the
-; level bank's own sequence, whose end is where the fourth run opens. The
+; Called once from each ROM map after every bank has emitted, after the
+; level bank's own sequence, whose end is where the fourth run opens, and
+; after the level streams' banks are reserved. The
 ; added fragment's labels are spelled bare because the map calls this
 ; outside any namespace. Nothing after the ROM map reads the position this
 ; leaves.

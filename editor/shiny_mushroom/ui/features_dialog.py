@@ -28,11 +28,9 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QSizePolicy,
     QSplitter,
     QVBoxLayout,
@@ -41,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from shiny_mushroom import features
 from shiny_mushroom.project import Project, ProjectError
+from shiny_mushroom.ui.dialogs import close_box, inform, warn
 from smw_tools.features import FeatureError
 
 #: The item data slot holding the feature's id.
@@ -127,9 +126,7 @@ class FeaturesDialog(QDialog):
         self._split.setSizes([_LIST_FLOOR * 3, _DETAIL_SHARE])
         layout.addWidget(self._split)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(close_box(self))
 
         self._refill()
 
@@ -218,7 +215,7 @@ class FeaturesDialog(QDialog):
             self._refill()
             return
         except (FeatureError, ProjectError, OSError) as error:
-            QMessageBox.warning(self, "Features", str(error))
+            warn(self, str(error), title="Features")
             self._refill()
             return
         self.project = done.project
@@ -239,7 +236,7 @@ class FeaturesDialog(QDialog):
             limit.reason + (f"\n{limit.remedy}" if limit.remedy else "")
             for limit in blocked.limits
         )
-        QMessageBox.information(self, f"{feature_id} cannot be switched", listed)
+        inform(self, listed, title=f"{feature_id} cannot be switched")
 
 
 def _title(row: features.FeatureRow) -> str:

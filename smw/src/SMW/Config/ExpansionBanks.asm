@@ -42,3 +42,17 @@ macro SMW_ReserveExpansionBank(Name, BankDefine, Bank, StartLabel, EndLabel)
 	%RATSTagEnd(<EndLabel>)
 	assert (<StartLabel>>>$10) == (<Bank>), "<Name>'s run is not in the bank the slot map says it is."
 endmacro
+
+; The two things checked behind every run of a project's own code files.
+;
+; A code file may org into the game, and one that does so with no
+; pushpc/pullpc bracket leaves the rest of the placement assembling wherever
+; it went: so the position is checked against <Bank>, the bank's number,
+; once the files are read. And what they emitted is checked against <End>,
+; the last address the run may reach. <Name> is the bank as an error calls
+; it, <File> one of the files and <Code> all of them as an error's subject,
+; and <Folder> where the project keeps them.
+macro SMW_AssertCodeInBank(Bank, End, Name, File, Code, Folder)
+	assert (pc()>>$10) == <Bank>, "<File> left the <Name> bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check <Folder>."
+	assert pc() <= <End>, "<Code> has outgrown the <Name> bank: less fits in it than the editor was told. Check <Folder>."
+endmacro

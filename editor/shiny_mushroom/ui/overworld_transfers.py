@@ -40,7 +40,9 @@ passing beneath every record there is.
 :class:`TransferTable` is what makes one piece of code serve both: the tables
 differ in how their bytes are packed and in nothing else the map does with
 them, so the mark, the hit test, the drag, the arrow key and the clipboard are
-written once and handed the table's own readers.
+written once and handed the table's own readers -- the model's
+:class:`~shiny_mushroom.overworld_regions.Transfer` descriptor, with the two
+hues the map draws it in beside it.
 
 The marks are canvas overlays rather than pixels in the map's buffer, as the
 sprite markers are: they sit in front of the picture and a drag moves them
@@ -58,28 +60,21 @@ Qt here, no model: handed a document, it answers rectangles and pictures.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
-from shiny_mushroom.level import BLOCK
-from shiny_mushroom.overworld import (
-    COLUMNS,
-    EXIT_REGION,
-    ROWS,
-    WARP_REGION,
-    WorldMap,
-    exit_landing,
-    exit_landing_place,
-    exit_trigger,
-    warp_landing,
-    warp_landing_place,
-    warp_trigger,
-)
+from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.level_geometry import BLOCK
+from shiny_mushroom.overworld import WorldMap
+from shiny_mushroom.overworld_geometry import cell_place
+from shiny_mushroom.overworld_regions import EXITS as PATH_EXITS
+from shiny_mushroom.overworld_regions import WARPS as STAR_PIPE_WARPS
+from shiny_mushroom.overworld_regions import Transfer
 from shiny_mushroom.ui.canvas import MARK_OUTLINE, draw_label
-from shiny_mushroom.ui.overworld_events import RECORD_OUTLINE_INSET
+from shiny_mushroom.ui.overworld_events import RECORD_OUTLINE_INSET, CellDrag
 from shiny_mushroom.ui.world_marks import EXIT_MARK_COLOR, WARP_MARK_COLOR
 
 #: What a warp's number box is filled with: the map key's warp magenta
@@ -98,79 +93,98 @@ EXIT_LABEL_COLOR = QColor(0x00, 0xD0, 0x90, 0xD6)
 
 @dataclass(frozen=True)
 class TransferTable:
-    """One transfer table's answers: what its marks read, what a drag, a
-    delete or a paste of one commits, and the two hues it is drawn in.
+    """One transfer table as the map draws, drags and copies it: the model's
+    descriptor of the table, and the two hues it is drawn in.
 
-    A descriptor rather than a second copy of this module. The two tables are
-    packed differently -- four parallel word tables against three byte-record
-    ones -- and :mod:`shiny_mushroom.overworld` is where that difference is
-    kept; everything the *map* does with an entry is the same work on either,
-    so it is written once here and handed the readers it needs.
+    The Qt half of :class:`~shiny_mushroom.overworld_regions.Transfer`, which
+    is where the two tables' packing differs and every reader and edit of an
+    entry lives. Everything the *map* does with an entry is the same work on
+    either, so it is written once here and handed the readers it needs --
+    over the document rather than the bare part, which is the shape the
+    mode, the clipboard and the table dialogs speak.
 
-    ``moved`` is the document method a drag or an arrow key commits through,
-    which is the one place the tables' own rules still show: a warp's trigger
-    is a cell and nothing else, and a path exit's keeps the sub-cell offsets
-    the walking player is matched against.
+    ``moved`` is what a drag or an arrow key commits through, which is the
+    one place the tables' own rules still show: a warp's trigger is a cell
+    and nothing else, and a path exit's keeps the sub-cell offsets the
+    walking player is matched against. ``retargeted`` is what a destination
+    pick commits through.
 
     ``row``, ``appended`` and ``deleted`` are what the clipboard works in.
     A transfer is a **record**, not a value on a grid -- its bytes are spread
     across its table's parallel sections and an entry number is an identity
     rather than a position -- so a copy carries the whole row and a paste
-    appends one, on the terms :meth:`~shiny_mushroom.overworld.WorldMap.
-    warp_row_appended` sets.
+    appends one, on the terms
+    :meth:`~shiny_mushroom.overworld.WorldMap.transfer_row_appended` sets.
+    ``duplicated`` is the table dialog's add -- a copy of one entry appended
+    -- and ``stock`` how many entries the shipped cartridge's table holds,
+    which is what an add is held to where nothing can price the real run.
     """
 
-    #: What one row is called in a status line or a heading: ``warp $05``.
-    noun: str
+    #: The model's descriptor: the table's readers and edits over its bytes.
+    transfer: Transfer
     #: The outline's line, the connector's, and the landing dot's -- the map
     #: key's own hue for this transfer.
     mark: QColor
     #: The entry-number box's fill: the same hue in the labels' wash.
     label: QColor
-    #: The :mod:`smw_tools.asm_regions` region the table's bytes are the ROM
-    #: image of -- what an added row is priced against.
-    region: str
-    entries: Callable[[WorldMap], int]
-    trigger: Callable[[WorldMap, int], tuple[int, int]]
-    landing: Callable[[WorldMap, int], tuple[int, int]]
-    landing_place: Callable[[WorldMap, int], str]
-    moved: Callable[[WorldMap, int, int, int], WorldMap]
-    row: Callable[[WorldMap, int], tuple[bytes, ...]]
-    appended: Callable[[WorldMap, tuple[bytes, ...]], WorldMap]
-    deleted: Callable[[WorldMap, int], WorldMap]
+
+    @property
+    def noun(self) -> str:
+        """What one row is called in a status line or a heading: ``warp $05``."""
+        return self.transfer.noun
+
+    @property
+    def region(self) -> str:
+        """The :mod:`smw_tools.asm_regions` region the table's bytes are the
+        ROM image of -- what an added row is priced against."""
+        return self.transfer.region
+
+    @property
+    def stock(self) -> int:
+        return self.transfer.stock
+
+    def _part(self, document: WorldMap) -> bytes:
+        return getattr(document, self.transfer.part)
+
+    def entries(self, document: WorldMap) -> int:
+        return self.transfer.entries(self._part(document))
+
+    def trigger(self, document: WorldMap, entry: int) -> tuple[int, int]:
+        return self.transfer.trigger(self._part(document), entry)
+
+    def landing(self, document: WorldMap, entry: int) -> tuple[int, int]:
+        return self.transfer.landing(self._part(document), entry)
+
+    def landing_place(self, document: WorldMap, entry: int) -> str:
+        return self.transfer.landing_place(self._part(document), entry)
+
+    def entry_at(self, document: WorldMap, index: int) -> int | None:
+        return self.transfer.entry_at(self._part(document), index)
+
+    def moved(self, document: WorldMap, entry: int, x: int, y: int) -> WorldMap:
+        return document.transfer_trigger_moved(self.transfer, entry, x, y)
+
+    def retargeted(self, document: WorldMap, entry: int, x: int, y: int) -> WorldMap:
+        return document.transfer_retargeted(self.transfer, entry, x, y)
+
+    def row(self, document: WorldMap, entry: int) -> tuple[bytes, ...]:
+        return document.transfer_row(self.transfer, entry)
+
+    def appended(self, document: WorldMap, row: tuple[bytes, ...]) -> WorldMap:
+        return document.transfer_row_appended(self.transfer, row)
+
+    def deleted(self, document: WorldMap, entry: int) -> WorldMap:
+        return document.transfer_deleted(self.transfer, entry)
+
+    def duplicated(self, document: WorldMap, entry: int) -> WorldMap:
+        return document.transfer_duplicated(self.transfer, entry)
 
 
 #: The star and pipe warps, as the map draws, drags and copies them.
-WARPS = TransferTable(
-    noun="warp",
-    mark=WARP_MARK_COLOR,
-    label=WARP_LABEL_COLOR,
-    region=WARP_REGION,
-    entries=lambda document: document.shape.warps,
-    trigger=lambda document, entry: warp_trigger(document.warps, entry),
-    landing=lambda document, entry: warp_landing(document.warps, entry),
-    landing_place=lambda document, entry: warp_landing_place(document.warps, entry),
-    moved=lambda document, entry, x, y: document.warp_trigger_moved(entry, x, y),
-    row=lambda document, entry: document.warp_row(entry),
-    appended=lambda document, row: document.warp_row_appended(row),
-    deleted=lambda document, entry: document.warp_deleted(entry),
-)
+WARPS = TransferTable(STAR_PIPE_WARPS, WARP_MARK_COLOR, WARP_LABEL_COLOR)
 
 #: The path exits, on the same terms.
-EXITS = TransferTable(
-    noun="path exit",
-    mark=EXIT_MARK_COLOR,
-    label=EXIT_LABEL_COLOR,
-    region=EXIT_REGION,
-    entries=lambda document: document.shape.exits,
-    trigger=lambda document, entry: exit_trigger(document.exits, entry),
-    landing=lambda document, entry: exit_landing(document.exits, entry),
-    landing_place=lambda document, entry: exit_landing_place(document.exits, entry),
-    moved=lambda document, entry, x, y: document.exit_trigger_moved(entry, x, y),
-    row=lambda document, entry: document.exit_row(entry),
-    appended=lambda document, row: document.exit_row_appended(row),
-    deleted=lambda document, entry: document.exit_deleted(entry),
-)
+EXITS = TransferTable(PATH_EXITS, EXIT_MARK_COLOR, EXIT_LABEL_COLOR)
 
 _images: dict[tuple[str, int, int], QImage] = {}
 
@@ -281,21 +295,14 @@ def marker_at(shown: Iterable[TransferMarker], point: QPoint) -> TransferMarker 
 
 
 @dataclass(frozen=True)
-class TransferDrag:
-    """A trigger mid-drag: which table's entry, and the cell it sits on right
-    now.
-
-    ``anchor`` is where inside the grabbed block the pointer took hold, in
-    image pixels. Subtracting it before dividing by the block is what makes
-    the mark move a cell when the pointer moves a cell, wherever on it the
-    grip was taken -- rather than jumping so the pointer lands at a corner.
-    """
+class TransferDrag(CellDrag):
+    """A trigger mid-drag: which table's entry, on the cell
+    :class:`~shiny_mushroom.ui.overworld_events.CellDrag` holds it at. The
+    move goes through the table's own ``moved``, which is where a path exit
+    keeps its sub-cell offsets."""
 
     table: TransferTable
     entry: int
-    anchor: QPoint
-    x: int
-    y: int
 
     @classmethod
     def begun(
@@ -306,15 +313,10 @@ class TransferDrag:
         point: QPoint,
     ) -> TransferDrag:
         x, y = table.trigger(document, entry)
-        return cls(table, entry, point - QPoint(x * BLOCK, y * BLOCK), x, y)
+        return cls(cls.grip(point, x, y), x, y, table, entry)
 
-    def moved(self, point: QPoint) -> TransferDrag:
-        """This drag with the trigger on the cell under ``point``, held
-        inside the picture: a table row has to name a cell that exists."""
-        left = point.x() - self.anchor.x()
-        top = point.y() - self.anchor.y()
-        return replace(
-            self,
-            x=max(0, min(COLUMNS - 1, left // BLOCK)),
-            y=max(0, min(ROWS - 1, top // BLOCK)),
-        )
+    def said(self, document: WorldMap) -> str:
+        return f"{self.table.noun} {hexnum(self.entry)} -> {cell_place(self.x, self.y)}"
+
+    def applied(self, document: WorldMap) -> WorldMap:
+        return self.table.moved(document, self.entry, self.x, self.y)

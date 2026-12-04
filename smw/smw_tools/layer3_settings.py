@@ -2,11 +2,14 @@
 
 The stock game gives a level no say in any of it -- the image its tileset
 loads brings its behaviour with it, and two levels sharing a tileset share
-that. Under the ``layer3-settings`` feature (``Config/Layer3Settings.asm``)
+that. Under the ``extended-level-header`` feature
+(``Config/Layer3Settings.asm``, placed by ``Config/ExtendedLevelHeader.asm``)
 the cartridge holds four ``$200``-byte tables in the level bank, one fragment
 per byte under ``levels/properties/`` (the editor's asm regions
 :data:`REGION_IDS`), and places Layer 3 by them at the load and once a frame
-after it.
+after it. They are four of the header's seven tables; the other three are
+the level's own music and time limit
+(:mod:`smw_tools.extended_header`).
 
 This module carries the tables' shape and defaults, the bits each byte
 spells, and where a Lunar Magic container keeps the same settings, so the
@@ -24,18 +27,14 @@ with interaction underneath, driven by their own frame code and their own
 state; the cartridge reads these tables for every other level and ignores
 them for those, whatever they say.
 
-**What a container carries is Lunar Magic's, and part of it is a guess.**
-Lunar Magic keeps its own Layer 3 settings in the high bytes of the sixteen
-bypass words a level container's ExGFX slot holds
+**What a container carries is Lunar Magic's, in Lunar Magic's own
+encoding.** Lunar Magic keeps its Layer 3 settings in the high bytes of the
+sixteen bypass words a level container's ExGFX slot holds
 (:data:`smw_tools.level_graphics.BYPASS_WORDS`), and :func:`from_bypass`
-reads them: the bit positions are the format's, and the flags and the
-offsets mean what they say. The two *scroll settings* are the exception --
-Lunar Magic's own memory map records that the order it encodes them in is
-not the order it lists them in, and that order is not established here -- so
-a value imported from a container names the ratio this cartridge gives it,
-which may not be the ratio Lunar Magic gave the same number. Everything the
-editor writes is read back the way it was written; only an import can
-disagree.
+reads them and translates them into this cartridge's settings: its scroll
+values number Layer 3's behaviours in an order of their own
+(:data:`LUNAR_MAGIC_SCROLL`, read off its scroll routines), and its X
+offset is one of four steps (:data:`LUNAR_MAGIC_OFFSET_X`).
 """
 
 from __future__ import annotations
@@ -45,13 +44,11 @@ from pathlib import Path
 
 from . import level_graphics
 from .asm_defines import block
-from .bases import RomBase
+from .extended_header import DEFINE, FEATURE, is_enabled
+from .levels import LEVEL_COUNT
 from .lunar_magic_levels import SCROLL_SETTINGS, ScrollSetting
 
-#: The feature under which the tables exist, by id, and the asar define the
-#: config guards.
-FEATURE = "layer3-settings"
-DEFINE = "Define_SMW_Layer3Settings"
+__all__ = ["DEFINE", "FEATURE", "is_enabled"]
 
 #: The four bytes, in the order the block emits them.
 SIZE = 4
@@ -88,17 +85,16 @@ NAMESPACE = "SMW_Layer3Settings"
 STUBS_LABEL = f"{NAMESPACE}_Init"
 
 #: How many levels each table holds a byte for, and what the tables come to.
-LEVELS = 0x200
+LEVELS = LEVEL_COUNT
 TABLE_BYTES = LEVELS
 TABLES_BYTES = SIZE * TABLE_BYTES
 
-#: The tables' offset from the level bank's base -- the packed head, past the
-#: RATS tag and the level number stash -- and the block's whole size, the four
-#: tables and the stubs, from ``Config/PackedRuns.asm`` where the placement
-#: asserts it. One size on every cartridge.
-TABLES_OFFSET = 0x8011
-BLOCK_BYTES = block("Layer3Settings")
-STUB_BYTES = BLOCK_BYTES - TABLES_BYTES
+#: What the whole extended level header's block comes to, its seven tables
+#: and their stubs, from ``Config/PackedRuns.asm`` where the placement asserts
+#: it. One size on every cartridge. The tables are declared at the level
+#: bank's packed head (:data:`smw_tools.levels.PACKED_HEAD`), as though the
+#: feature led the bank; ``applied()`` moves them.
+BLOCK_BYTES = block("ExtendedLevelHeader")
 
 #: What every shipped row holds: a level that says nothing, and so a level
 #: the cartridge places exactly as the stock one does.
@@ -117,8 +113,8 @@ SUBSCREEN = 0x80
 SETTING_MASK = 0x1F
 
 #: What the two offsets count in, and how far they reach: a signed byte of
-#: 16x16 tiles either way.
-TILE = 16
+#: 16-pixel steps either way.
+OFFSET_UNIT = 16
 OFFSET_MIN = -0x80
 OFFSET_MAX = 0x7F
 
@@ -145,8 +141,8 @@ class Settings:
             subscreen=bool(row[VERTICAL] & SUBSCREEN),
             horizontal=row[HORIZONTAL] & SETTING_MASK,
             vertical=row[VERTICAL] & SETTING_MASK,
-            offset_x=_signed(row[OFFSET_X]),
-            offset_y=_signed(row[OFFSET_Y]),
+            offset_x=signed(row[OFFSET_X]),
+            offset_y=signed(row[OFFSET_Y]),
         )
 
     @property
@@ -170,27 +166,24 @@ class Settings:
 
     def placed(self, axis: int, layer1: int) -> int:
         """Where Layer 3 sits on one axis for Layer 1 at ``layer1``, for a
-        setting that does not scroll by itself.
+        setting that does not drift.
 
         The cartridge's arithmetic: a setting that follows the camera places
         the layer at the camera scaled plus the offset, and one that does not
         places it at the offset outright. A self-scrolling setting has no
-        answer here -- where it sits is however far it has got.
+        answer here -- it sits at Layer 1 plus the offset plus however far it
+        has drifted.
         """
-        offset = (self.offset_x if axis == HORIZONTAL else self.offset_y) * TILE
+        offset = (self.offset_x if axis == HORIZONTAL else self.offset_y) * OFFSET_UNIT
         found = self.setting(axis)
         if found.self_scrolling or not found.scrolls:
             return offset
         return found.scaled(layer1) + offset
 
 
-def _signed(value: int) -> int:
+def signed(value: int) -> int:
+    """An offset byte as the tables hold it, read as the signed count it is."""
     return value - 0x100 if value & 0x80 else value
-
-
-def is_enabled(base: RomBase) -> bool:
-    """Whether ``base`` carries the tables -- see :data:`FEATURE`."""
-    return FEATURE in base.features
 
 
 def rows(tables: bytes) -> tuple[Settings, ...]:
@@ -241,6 +234,28 @@ BYPASS_OFFSET_Y: tuple[tuple[str, int, int], ...] = (
 )
 
 
+#: Lunar Magic's Layer 3 scroll value -> this cartridge's setting with the
+#: same behaviour, read off the jump tables Lunar Magic's scroll stub indexes
+#: (``docs/smw/layer3-settings.md``, *What a container carries*). Its
+#: auto-scrolling values (``$06``-``$11``) follow Layer 1 and drift from it
+#: at their speed, which is what this cartridge's self-scrolling settings
+#: do, so each imports as the self-scrolling setting of the same speed and
+#: direction. ``$12``-``$17`` and ``$1B``-``$1F`` are its table's default, a
+#: constant scroll.
+LUNAR_MAGIC_SCROLL: dict[int, int] = {
+    0x00: 0x00, 0x01: 0x01, 0x02: 0x02, 0x03: 0x04, 0x04: 0x03, 0x05: 0x08,
+    0x06: 0x10, 0x07: 0x11, 0x08: 0x12, 0x09: 0x13,
+    0x0A: 0x16, 0x0B: 0x17, 0x0C: 0x18, 0x0D: 0x19, 0x0E: 0x1A, 0x0F: 0x1B,
+    0x10: 0x14, 0x11: 0x15,
+    **dict.fromkeys((*range(0x12, 0x18), *range(0x1B, 0x20)), 0x01),
+    0x18: 0x05, 0x19: 0x06, 0x1A: 0x07,
+}  # fmt: skip
+
+#: Lunar Magic's two-bit X offset, in 16-pixel tiles: ``$00``, ``$40``,
+#: ``$80`` and ``$100`` pixels.
+LUNAR_MAGIC_OFFSET_X = (0, 4, 8, 16)
+
+
 def _high(words: bytes, slot: str) -> int:
     """The high byte of one bypass word."""
     at = level_graphics.BYPASS_WORDS.index(slot) * 2 + 1
@@ -257,12 +272,12 @@ def _field(words: bytes, field: tuple[str, int]) -> int:
 
 
 def from_bypass(words: bytes) -> Settings:
-    """The settings a container's bypass words carry.
+    """The settings a container's bypass words carry, as this cartridge's.
 
     Read for an imported container, whose Layer 3 settings are otherwise
-    lost. The two scroll settings are the caveat this module's docstring
-    states: their bits are the format's and their *values* are read as this
-    cartridge numbers them.
+    lost. The scroll values go through :data:`LUNAR_MAGIC_SCROLL` and the X
+    offset through :data:`LUNAR_MAGIC_OFFSET_X`; the Y offset is already
+    16-pixel steps, and is clamped to the signed byte the tables hold.
     """
     if len(words) != level_graphics.BYPASS_BYTES:
         return Settings()
@@ -280,11 +295,14 @@ def from_bypass(words: bytes) -> Settings:
         enabled=bool(_field(words, BYPASS_ENABLED)),
         color_math=bool(_field(words, BYPASS_COLOR_MATH)),
         subscreen=bool(_field(words, BYPASS_SUBSCREEN)),
-        horizontal=_field(words, BYPASS_HORIZONTAL)
-        | _field(words, BYPASS_HORIZONTAL_HIGH) << 4,
-        vertical=_field(words, BYPASS_VERTICAL)
-        | _field(words, BYPASS_VERTICAL_HIGH) << 4,
-        offset_x=_field(words, BYPASS_OFFSET_X),
+        horizontal=LUNAR_MAGIC_SCROLL[
+            _field(words, BYPASS_HORIZONTAL)
+            | _field(words, BYPASS_HORIZONTAL_HIGH) << 4
+        ],
+        vertical=LUNAR_MAGIC_SCROLL[
+            _field(words, BYPASS_VERTICAL) | _field(words, BYPASS_VERTICAL_HIGH) << 4
+        ],
+        offset_x=LUNAR_MAGIC_OFFSET_X[_field(words, BYPASS_OFFSET_X)],
         offset_y=_clamp(_signed_eleven(offset_y)),
     )
 

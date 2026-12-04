@@ -9,8 +9,9 @@ Palette-only, like :mod:`shiny_mushroom.ui.theme`, and for the same reason: a
 stylesheet on an item view takes over the drawing the platform style was doing
 and has to re-describe it, per theme, forever. Everything below is either a
 widget property Qt already honours or a colour **derived from the application
-palette** -- so a theme switch re-derives it (:class:`_Restyled` watches for
-one) and no colour is written down twice.
+palette** -- so a theme switch re-derives it
+(:func:`~shiny_mushroom.ui.theme.follow_theme` watches for one) and no colour
+is written down twice.
 
 Two decisions carry the look.
 
@@ -32,9 +33,10 @@ out, and nothing in it changes colour to say so.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -45,10 +47,12 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTableView,
+    QTableWidget,
     QWidget,
 )
 
-from shiny_mushroom.ui.theme import blended
+from shiny_mushroom.ui.theme import blended, follow_theme
+from shiny_mushroom.ui.tips import wrap_tip
 
 #: How far a cell's contents sit from the column boundary, which is what keeps
 #: a value off its neighbour and two neighbouring controls off each other's
@@ -108,43 +112,6 @@ def table_palette(palette: QPalette | None = None) -> QPalette:
             palette.color(group, QPalette.ColorRole.Text),
         )
     return out
-
-
-#: The events a widget hears a theme switch through. All three, because which
-#: of them arrives is not something to depend on: a switch changes the style as
-#: well as the palette (see :func:`~shiny_mushroom.ui.theme.apply_theme`), and
-#: which roles a widget resolves for itself decides what Qt bothers to tell it.
-_PALETTE_CHANGED = (
-    QEvent.Type.ApplicationPaletteChange,
-    QEvent.Type.PaletteChange,
-    QEvent.Type.StyleChange,
-)
-
-
-class _Restyled(QObject):
-    """Re-derives a widget's colours when the application palette changes.
-
-    Guarded against itself: setting a widget's palette sends it a
-    ``PaletteChange`` synchronously, which is one of the events this watches
-    for, so an unguarded handler would re-enter until the stack ran out.
-    """
-
-    def __init__(self, widget: QWidget, restyle) -> None:  # noqa: ANN001 - a callable
-        super().__init__(widget)
-        self._restyle = restyle
-        self._restyling = False
-        widget.installEventFilter(self)
-
-    def eventFilter(  # noqa: N802 - Qt override
-        self, watched: QObject, event: QEvent
-    ) -> bool:
-        if event.type() in _PALETTE_CHANGED and not self._restyling:
-            self._restyling = True
-            try:
-                self._restyle(watched)
-            finally:
-                self._restyling = False
-        return False
 
 
 class PaddedCells(QStyledItemDelegate):
@@ -276,11 +243,43 @@ def style_table(view: QTableView) -> None:
     view.horizontalHeader().setStretchLastSection(False)
     view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
     _restyle_table(view)
-    _Restyled(view, _restyle_table)
+    follow_theme(view, partial(_restyle_table, view))
 
 
 def _restyle_table(view: QTableView) -> None:
     view.setPalette(table_palette())
+
+
+def plain_table(
+    columns: Sequence[str],
+    notes: Mapping[str, str] | None = None,
+    *,
+    select_rows: bool = True,
+    parent: QWidget | None = None,
+) -> QTableWidget:
+    """A read-only table of ``columns`` in the editor's look, empty.
+
+    What every window that lists records as rows builds before filling it:
+    a title per column, a tooltip on each one ``notes`` has a line for, no
+    row numbers down the side, no editing by click or key, and the look.
+    Rows are selected whole, or -- ``select_rows`` off -- not at all, for a
+    table whose cells are controls and whose rows are nothing to pick. A
+    caller that edits some cells arms its own triggers and delegate after.
+    """
+    table = QTableWidget(0, len(columns), parent)
+    table.setHorizontalHeaderLabels(list(columns))
+    for column, name in enumerate(columns):
+        held = (notes or {}).get(name)
+        if held is not None:
+            table.horizontalHeaderItem(column).setToolTip(wrap_tip(held))
+    table.verticalHeader().setVisible(False)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    if select_rows:
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    else:
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+    style_table(table)
+    return table
 
 
 def widen_widget_column(view: QTableView, column: int) -> None:
@@ -299,7 +298,7 @@ def style_note(label: QLabel) -> None:
     label.setWordWrap(True)
     label.setTextFormat(Qt.TextFormat.PlainText)
     _restyle_note(label)
-    _Restyled(label, _restyle_note)
+    follow_theme(label, partial(_restyle_note, label))
 
 
 def _restyle_note(label: QLabel) -> None:

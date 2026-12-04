@@ -1,8 +1,8 @@
 """The canvas's viewport: where you are looking at the image from.
 
 The canvas is exactly as big as its image and knows nothing about being
-scrolled; everything about *navigating* it - the scrollbars, hold-space-to-pan
-and wheel zoom - lives here, in the scroll area that holds it. That split is the
+scrolled; everything about *navigating* it - the scrollbars, the pan and wheel
+zoom - lives here, in the scroll area that holds it. That split is the
 same one the canvas already makes for the document: it paints, and something
 else decides what a gesture means.
 
@@ -15,20 +15,12 @@ still begins.
 
 Two gestures, chosen so that neither collides with editing the picture:
 
-- **Hold space, drag** to pan. Space rather than the middle button because a
-  drag is how every edit will be expressed too, and the held key is what
-  distinguishes moving the paper from drawing on it - the same reason image
-  editors settled on it. While it is held the events never reach the canvas, so
-  a pan can never be mistaken for a click.
-
-  **The pointer arms it, not the focus.** Reaching for space is not a claim on
-  the keyboard, and a press that lands on the zoom box or the level picker
-  instead would leave the gesture silently dead: the drag that follows takes
-  focus, but the key that would have armed it has already been spent elsewhere,
-  and no second press arrives while it is still held. So the key is watched for
-  the whole application and claimed whenever the pointer is over this view --
-  which is the rule every image editor already behaves by, and the one a hand
-  cursor appearing under the pointer describes.
+- **Middle-drag, or hold space and drag,** to pan -- the shared gesture of
+  :class:`~shiny_mushroom.ui.panning.PanningArea`, which is where the
+  button, the key, the drag and the hand on the pointer are written. What
+  this view adds is the cursor the picture offers where the hand is not over
+  it: an object's edge under the pointer, set by the window (:meth:`CanvasView
+  .set_hover_cursor`).
 - **Ctrl and the wheel** to zoom, anchored on the cursor: the image pixel under
   the pointer stays under the pointer, so zooming in on something does not also
   require finding it again afterwards. A bare wheel keeps its usual meaning and
@@ -49,34 +41,24 @@ scroll and nothing worth holding - all of it is visible either way.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
-from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QCursor, QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QApplication, QWidget
 
 from shiny_mushroom.ui.canvas import CANVAS_BACKGROUND, Canvas, zoom_level_after
+from shiny_mushroom.ui.panning import PanningArea
 from shiny_mushroom.ui.zooming import WheelSteps
 
 
-class CanvasView(QScrollArea):
+class CanvasView(PanningArea):
     """A scroll area around a :class:`~shiny_mushroom.ui.canvas.Canvas`, with
-    space-drag panning and Ctrl+wheel zoom."""
+    middle-drag and space-drag panning and Ctrl+wheel zoom."""
 
     def __init__(self, canvas: Canvas, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.canvas = canvas
         self.setWidget(canvas)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Click and tab both have to be able to land here, or space arrives at
-        # whatever else took focus - the level bar's spin box, most likely - and
-        # panning silently does nothing.
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        # ...and when it did not land here, space is taken back off whatever it
-        # did land on. Watched application-wide because a key event goes to the
-        # focused widget and nowhere near this one; the gate is in
-        # _claim_space_elsewhere, which is what keeps it from being a global
-        # keyboard grab. Installed only while it could fire -- see
-        # :meth:`_watch_the_keyboard`.
-        self._watching = False
 
         # The canvas is exactly as big as its image, so what surrounds it is this
         # viewport. Painting it the canvas's own backing gray makes the two meet
@@ -88,14 +70,11 @@ class CanvasView(QScrollArea):
         palette.setColor(viewport.backgroundRole(), CANVAS_BACKGROUND)
         viewport.setPalette(palette)
 
-        self._pan_held = False
-        self._pan_origin: QPoint | None = None
-        self._pan_scroll = (0, 0)
         self._wheel = WheelSteps()
         # What the pointer says the picture is offering where it is standing --
         # an object's edge under it, and nothing otherwise. Set from outside;
-        # arbitrated here, because panning is the other thing that claims the
-        # cursor and only this widget knows about both.
+        # arbitrated by the pan, because panning is the other thing that claims
+        # the cursor and only this widget knows about both.
         self._hover: Qt.CursorShape | None = None
 
     # -- going somewhere ----------------------------------------------------
@@ -122,10 +101,12 @@ class CanvasView(QScrollArea):
 
         Fractional on purpose: it is the thing an anchored zoom has to hold
         still, and rounding it to whole pixels first would let the anchor creep
-        by up to a pixel per step.
+        by up to a pixel per step. Measured by the zoom the picture is actually
+        drawn at (:attr:`Canvas.logical_zoom`), which on a scaled screen is the
+        step it was asked for made whole in physical pixels.
         """
         origin = self.canvas.pos()
-        zoom = self.canvas.zoom
+        zoom = self.canvas.logical_zoom
         return ((at.x() - origin.x()) / zoom, (at.y() - origin.y()) / zoom)
 
     def _put(self, pixel: tuple[float, float], at: QPoint) -> None:
@@ -143,7 +124,7 @@ class CanvasView(QScrollArea):
         small enough to fit ignores the request entirely: it is already all
         visible, and where it sits is the scroll area's business.
         """
-        zoom = self.canvas.zoom
+        zoom = self.canvas.logical_zoom
         for bar, want, offset, corner in (
             (self.horizontalScrollBar(), pixel[0], at.x(), lambda: self.canvas.x()),
             (self.verticalScrollBar(), pixel[1], at.y(), lambda: self.canvas.y()),
@@ -184,77 +165,22 @@ class CanvasView(QScrollArea):
         x, y = self._pixel_under(self._middle())
         return QPoint(round(x), round(y))
 
-    # -- panning ------------------------------------------------------------
+    def pointer_pixel(self) -> QPoint | None:
+        """The image pixel under the mouse pointer, for a key that acts
+        where the pointer is; ``None`` off the picture.
 
-    @property
-    def panning(self) -> bool:
-        """Whether a pan drag is in progress."""
-        return self._pan_origin is not None
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        # Auto-repeat ignored on both edges: holding space is one gesture, and
-        # the repeats would otherwise re-arm it between a press and its release.
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._set_pan_held(True)
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._set_pan_held(False)
-            event.accept()
-            return
-        super().keyReleaseEvent(event)
-
-    def focusOutEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        # The release of a key held while the window changes goes to whatever
-        # took focus, so a space held across an alt-tab would still read as held
-        # on the way back - with the hand cursor to match.
-        self._set_pan_held(False)
-        super().focusOutEvent(event)
-
-    def _set_pan_held(self, held: bool) -> None:
-        self._pan_held = held
-        if not held:
-            self._pan_origin = None
-        self._watch_the_keyboard()
-        self._apply_cursor()
-
-    def enterEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        super().enterEvent(event)
-        self._watch_the_keyboard()
-
-    def leaveEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        super().leaveEvent(event)
-        self._watch_the_keyboard()
-
-    def _watch_the_keyboard(self) -> None:
-        """Listen to the whole application's keys, or stop listening.
-
-        A filter on the application is asked about **every event of every
-        object** in the program -- building one table editor's worth of
-        cells is tens of thousands of them -- and each question costs a
-        call out of Qt and into Python whatever the answer. So the filter
-        is only installed while it could say yes.
-
-        Which is: while the pointer is on this view, the condition
-        :meth:`_claim_space_elsewhere` already puts on the press; or while
-        a hold claimed that way is still down, since the release is owned
-        wherever the pointer has gone since, and so is the window
-        deactivating out from under it.
+        Asked of the pointer now rather than of the last move reported,
+        which goes stale when the view scrolls under a pointer standing
+        still. Off the viewport is off the picture too, even where the
+        part of the canvas scrolled out of sight lies under it.
         """
-        wanted = self._pan_held or self.underMouse()
-        if wanted == self._watching:
-            return
-        application = QApplication.instance()
-        if application is None:
-            return
-        self._watching = wanted
-        if wanted:
-            application.installEventFilter(self)
-        else:
-            application.removeEventFilter(self)
+        viewport = self.viewport()
+        at = viewport.mapFromGlobal(QCursor.pos())
+        if not viewport.rect().contains(at):
+            return None
+        return self.canvas.image_pos(self.canvas.mapFrom(viewport, at))
+
+    # -- the cursor ---------------------------------------------------------
 
     def set_hover_cursor(self, shape: Qt.CursorShape | None) -> None:
         """What the pointer looks like over the picture, where panning leaves it
@@ -273,91 +199,10 @@ class CanvasView(QScrollArea):
         self._hover = shape
         self._apply_cursor()
 
-    def _apply_cursor(self) -> None:
-        """Show the pan state on the pointer, over both the image and the
-        surround -- and what the picture offers where it does not."""
-        if self.panning:
-            shape = Qt.CursorShape.ClosedHandCursor
-        elif self._pan_held:
-            shape = Qt.CursorShape.OpenHandCursor
-        elif self._hover is not None:
-            # The picture's own, so only the picture: there is no edge to take
-            # hold of out on the gray, and a resize cursor over it would be
-            # offering a gesture that is not there.
-            self.viewport().unsetCursor()
-            self.canvas.setCursor(self._hover)
-            return
-        else:
-            self.viewport().unsetCursor()
-            self.canvas.unsetCursor()
-            return
-        self.viewport().setCursor(shape)
-        self.canvas.setCursor(shape)
+    def _picture_cursor(self) -> Qt.CursorShape | None:
+        return self._hover
 
     # -- input --------------------------------------------------------------
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        """Intercept the canvas's own input, and space aimed anywhere else.
-
-        A widget inside a scroll area gets the mouse itself, so without this the
-        view would only ever see gestures made on the gray surround.
-        ``setWidget`` already installs this filter for the scroll area's own
-        bookkeeping (resizes, layout requests); the base call keeps that working.
-
-        This is also installed on the application, so ``watched`` is usually
-        some widget with no connection to the canvas at all. Everything below
-        says no to those quickly and hands them back untouched.
-        """
-        kind = event.type()
-        if kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            if self._claim_space_elsewhere(watched, event):
-                return True
-        elif kind == QEvent.Type.WindowDeactivate and watched is self.window():
-            # The release of a key held across an alt-tab is delivered to
-            # whatever the next window is, so it never comes back here. Focus
-            # covers only the case where the view had it; this covers the rest.
-            self._set_pan_held(False)
-        elif watched is self.canvas and self._navigate(event):
-            return True
-        return super().eventFilter(watched, event)
-
-    def _claim_space_elsewhere(self, watched: QObject, event: QKeyEvent) -> bool:
-        """Take a space press aimed at another widget, when this view is what
-        the pointer is on.
-
-        Declined unless every one of these holds, which is what stops it being a
-        keyboard grab over the whole application:
-
-        - it is space, and not the auto-repeat of a press already claimed;
-        - the key was going to *this window* -- so a dialog, a menu and an open
-          dropdown all keep their own space;
-        - this view does not already have the key, in which case Qt's own
-          delivery is the right path and :meth:`keyPressEvent` handles it;
-        - the pointer is over this view.
-
-        The last is asked of the **press only**. A hold claimed here is owned
-        until it is let go, or moving the pointer off the picture mid-gesture
-        would eat the release and leave the hand stuck open.
-        """
-        if event.key() != Qt.Key.Key_Space or event.isAutoRepeat():
-            return False
-        if self.hasFocus() or not self._in_this_window(watched):
-            return False
-        if event.type() == QEvent.Type.KeyRelease:
-            if not self._pan_held:
-                return False
-            self._set_pan_held(False)
-            return True
-        if not self.underMouse():
-            return False
-        self._set_pan_held(True)
-        return True
-
-    def _in_this_window(self, watched: QObject) -> bool:
-        window = self.window()
-        return isinstance(watched, QWidget) and (
-            watched is window or window.isAncestorOf(watched)
-        )
 
     # Events over the surround arrive here instead, through viewportEvent.
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
@@ -369,7 +214,7 @@ class CanvasView(QScrollArea):
         # coordinates, which for the surround are outside its widget - negative
         # above and to the left of the image, past its size below and right.
         self.canvas.press_at(self._on_canvas(event), event.button(), event.modifiers())
-        super().mousePressEvent(event)
+        super(PanningArea, self).mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         # A gesture begun on the surround is grabbed by the *viewport*, so the
@@ -379,65 +224,29 @@ class CanvasView(QScrollArea):
         # there is no double reporting.
         if not self._navigate(event):
             self.canvas.move_to(self._on_canvas(event))
-            super().mouseMoveEvent(event)
+            super(PanningArea, self).mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if not self._navigate(event):
             self.canvas.release_at(self._on_canvas(event), event.button())
-            super().mouseReleaseEvent(event)
+            super(PanningArea, self).mouseReleaseEvent(event)
 
-    def _on_canvas(self, event: QMouseEvent) -> QPoint:
+    def _on_canvas(self, event: QMouseEvent) -> QPointF:
         """An event on the surround, in the canvas's own coordinates -- which out
         there are outside its widget: negative above and to the left of the
-        image, past its size below and right."""
-        return self.canvas.mapFrom(self.viewport(), event.position().toPoint())
+        image, past its size below and right. Fractional, as the canvas's own
+        events are, for the reason :meth:`Canvas.image_pos` gives."""
+        return self.canvas.mapFrom(self.viewport(), event.position())
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 - Qt override
         if not self._navigate(event):
             super().wheelEvent(event)
 
     def _navigate(self, event: QEvent) -> bool:
-        """Handle ``event`` as navigation, reporting whether it was consumed."""
-        kind = event.type()
-        if kind == QEvent.Type.MouseButtonPress:
-            return self._begin_pan(event)
-        if kind == QEvent.Type.MouseMove and self.panning:
-            self._pan_to(event)
-            return True
-        if kind == QEvent.Type.MouseButtonRelease and self.panning:
-            # The drag ends; the key does not. Letting go of the button with
-            # space still down leaves the hand open, ready for the next one.
-            self._pan_origin = None
-            self._apply_cursor()
-            return True
-        if kind == QEvent.Type.Wheel:
+        """The pan, and the wheel zoom on top of it."""
+        if event.type() == QEvent.Type.Wheel:
             return self._wheel_zoom(event)
-        return False
-
-    def _begin_pan(self, event: QMouseEvent) -> bool:
-        # Any click in the view is also a claim on the keyboard: the picture is
-        # what the user is working in, so space has to reach here afterwards.
-        self.setFocus(Qt.FocusReason.MouseFocusReason)
-        if not self._pan_held or event.button() != Qt.MouseButton.LeftButton:
-            return False
-        # Screen coordinates, and the scroll offsets they started from, so the
-        # drag stays continuous where it crosses between the image and the
-        # surround - and so it cannot chase itself as the content moves under
-        # the pointer.
-        self._pan_origin = event.globalPosition().toPoint()
-        self._pan_scroll = (
-            self.horizontalScrollBar().value(),
-            self.verticalScrollBar().value(),
-        )
-        self._apply_cursor()
-        return True
-
-    def _pan_to(self, event: QMouseEvent) -> None:
-        delta = event.globalPosition().toPoint() - self._pan_origin
-        # Subtracted: the content follows the pointer, which means the window
-        # onto it moves the other way.
-        self.horizontalScrollBar().setValue(self._pan_scroll[0] - delta.x())
-        self.verticalScrollBar().setValue(self._pan_scroll[1] - delta.y())
+        return super()._navigate(event)
 
     def _wheel_zoom(self, event: QWheelEvent) -> bool:
         # Without the modifier the wheel is left to the scroll area, so the

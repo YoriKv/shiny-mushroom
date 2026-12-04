@@ -8,8 +8,10 @@ cannot promise.
 
 The dialog holds an edited copy and hands it back on accept; it never touches
 the cartridge, and neither does the window it belongs to. What each field *is*
-lives in :mod:`shiny_mushroom.header`, so a field added there appears here
-without this file changing.
+lives in :mod:`shiny_mushroom.header`, and its rows are drawn by the same
+widget factory every other record's are
+(:func:`~shiny_mushroom.ui.properties.field_widget`), so a field added there
+appears here without this file changing.
 
 **The Layer 2 subsection is a passenger, and says so.** What a level's Layer 2
 shows is not in the header at all -- it is the level's slot in the game's
@@ -30,17 +32,19 @@ check weighs the *edited* header against the *chosen* entry and holds OK shut
 on the pair, which lets a mode edited out of the way in the same accept be
 the fix rather than a second refusal.
 
-**The entrance, the Lunar Magic settings and Layer 3 are sections of the
-same dialog**, under their own rules and captions like the Layer 2 one. The four
-secondary-header bytes and the four Lunar Magic adds are the level's, in the
-document beside the five (:mod:`shiny_mushroom.secondary_header`,
-:mod:`shiny_mushroom.lunar_magic`), edited through the records' own fields
-with the properties panel's widgets, and handed back on accept for one
-commit with the header -- so cancel keeps its meaning for all of them. The
-Lunar Magic section appears only where the document carries the bytes,
-which is a cartridge built with the ``lunar-magic-levels`` feature, and the
-Layer 3 one the same way for ``layer3-settings``
-(:mod:`shiny_mushroom.layer3`).
+**The level's other per-level records are sections of the same dialog** --
+the dimensions, the sprite header, the entrance, the Lunar Magic settings,
+Layer 3, the music and time limit -- under their own rules and captions like
+the Layer 2 one. Each is the level's, in the document beside the five bytes
+(:mod:`shiny_mushroom.secondary_header`, :mod:`shiny_mushroom.lunar_magic`
+and the rest), edited through the record's own fields with the properties
+panel's widgets, and handed back on accept for one commit with the header --
+so cancel keeps its meaning for all of them. A section appears only where the
+document carries the record: the Lunar Magic one on a cartridge built with
+the ``lunar-magic-levels`` feature, the Layer 3 one, the dimensions and the
+music and time one with ``extended-level-header``
+(:mod:`shiny_mushroom.layer3`, :mod:`shiny_mushroom.level_dimensions`,
+:mod:`shiny_mushroom.extended_header`).
 
 **The level's own graphics row is not here**, though the header decides what
 it is laid over: it is eight bytes the cartridge only has room for under a
@@ -65,7 +69,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QScrollArea,
@@ -74,23 +77,33 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shiny_mushroom.fields import Field
-from shiny_mushroom.header import (
-    FIELDS,
-    FIELDS_BY_KEY,
-    MUSIC_FIELD,
-    HeaderField,
-    field_value,
-    format_bytes,
-)
+from shiny_mushroom.arrival import LevelArrivals, main_fields, midway_fields
+from shiny_mushroom.extended_header import ExtendedHeader
+from shiny_mushroom.extended_header import fields as extended_header_fields
+from shiny_mushroom.fields import BitField, Field
+from shiny_mushroom.header import Header, field_value
+from shiny_mushroom.header import fields as header_fields
+from shiny_mushroom.hexnum import hexbytes
 from shiny_mushroom.layer2_table import Layer2Entry
 from shiny_mushroom.layer3 import Layer3Settings
 from shiny_mushroom.layer3 import fields as layer3_fields
+from shiny_mushroom.level_dimensions import Dimensions, layer2_screens
+from shiny_mushroom.level_dimensions import applies as dimensions_apply
+from shiny_mushroom.level_dimensions import fields as dimensions_fields
+from shiny_mushroom.level_geometry import horizontal_screens
 from shiny_mushroom.lunar_magic import LunarMagicSettings
 from shiny_mushroom.lunar_magic import fields as lunar_magic_fields
 from shiny_mushroom.secondary_header import SecondaryHeader
 from shiny_mushroom.secondary_header import fields as secondary_fields
-from shiny_mushroom.ui.dialogs import ChoiceBox, NumberBox, selectable_label
+from shiny_mushroom.sprite_header import SpriteHeader
+from shiny_mushroom.sprite_header import fields as sprite_header_fields
+from shiny_mushroom.ui.dialogs import (
+    ChoiceBox,
+    ok_cancel,
+    section_heading,
+    selectable_label,
+    warn,
+)
 from shiny_mushroom.ui.palette_grid import Swatch, SwatchGrid
 from shiny_mushroom.ui.properties import field_widget, refill_field
 from shiny_mushroom.ui.tips import wrap_tip
@@ -159,8 +172,21 @@ ENTRANCE_NOTE = (
 LUNAR_MAGIC_KEY = "lunar-magic"
 LUNAR_MAGIC_TITLE = "Lunar Magic settings"
 LUNAR_MAGIC_NOTE = (
-    "The four bytes Lunar Magic adds to the secondary header, kept in the "
-    "level bank's tables. Saved with the level."
+    "The level's own Lunar Magic settings, kept in the level bank's tables. "
+    "Saved with the level."
+)
+ARRIVALS_KEY = "arrivals"
+MAIN_ENTRANCE_TITLE = "Main entrance"
+MAIN_ENTRANCE_NOTE = (
+    "Where the level is entered from the map, and through a screen exit that "
+    "names no secondary entrance: its row of the cartridge's arrival table. "
+    "Saved with the level."
+)
+MIDWAY_ENTRANCE_TITLE = "Midway entrance"
+MIDWAY_ENTRANCE_NOTE = (
+    "Where the level is entered once its midway point has been passed. A "
+    "screen of zero, and the midway point records nothing. Saved with the "
+    "level."
 )
 
 LAYER3_KEY = "layer3"
@@ -171,19 +197,48 @@ LAYER3_NOTE = (
     "a tide keeps the tide. Saved with the level."
 )
 
+SPRITE_HEADER_KEY = "sprite-header"
+SPRITE_HEADER_TITLE = "Sprite header"
+SPRITE_HEADER_NOTE = (
+    "The byte the level's sprite list opens with: which sprite memory row its "
+    "sprites use and whether they float. Saved with the level's sprites."
+)
+
+DIMENSIONS_KEY = "dimensions"
+DIMENSIONS_TITLE = "Level dimensions"
+DIMENSIONS_NOTE = (
+    "How tall this horizontal level is and whether its bottom row is shown, "
+    "kept in the level bank's table. The screen count above is held to what "
+    "the tile buffer has room for at the height. Saved with the level, and "
+    "the level is re-read at the new height on OK."
+)
+
+EXTENDED_KEY = "extended_header"
+EXTENDED_TITLE = "Music and time limit"
+EXTENDED_NOTE = (
+    "The track this level plays and what its clock starts at, past the eight "
+    "tracks and four times the five bytes above can name. Kept in the level "
+    "bank's tables and written at the end of the level load, so these win "
+    "over the header's own. Saved with the level."
+)
+
 
 @dataclass(frozen=True)
 class HeaderEdit:
-    """What an accepted dialog decided: the header as edited, and each of
-    the other three where it was offered and moved -- ``None`` for a
-    section left as it was, or never offered, so a caller acts only on an
-    actual decision."""
+    """What an accepted dialog decided: the header as edited, and each
+    other section where it was offered and moved -- ``None`` for a section
+    left as it was, or never offered, so a caller acts only on an actual
+    decision."""
 
     header: bytes
     layer2: Layer2Entry | None = None
     secondary: bytes | None = None
     lunar_magic: bytes | None = None
     layer3: bytes | None = None
+    extended_header: bytes | None = None
+    dimensions: bytes | None = None
+    sprite_header: int | None = None
+    arrivals: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -216,8 +271,26 @@ class HeaderDialog(QDialog):
         secondary: bytes | None = None,
         lunar_magic: bytes | None = None,
         layer3: bytes | None = None,
+        extended_header: bytes | None = None,
+        dimensions: bytes | None = None,
+        sprite_header: int | None = None,
+        sprite_list: bool = False,
+        placed: tuple[int, int] = (0, 0),
+        layer2_background: bool = True,
+        arrivals: bytes | None = None,
     ) -> None:
         super().__init__(parent)
+        #: What the level's Layer 2 is where no Layer 2 section is offered
+        #: -- a cartridge opened without a project -- since the height
+        #: budget still turns on it (:meth:`_layer2_background`). A
+        #: background unless the caller says otherwise, which is what the
+        #: stock game's levels mostly are.
+        self._layer2_background_given = layer2_background
+        #: How many screens the level's objects reach on each layer --
+        #: :meth:`~shiny_mushroom.edit.Level.screens_placed` -- which a
+        #: height has to leave room for; see :meth:`accept`. Zero from a
+        #: caller with no level in hand, and then no height is refused.
+        self._placed = placed
         #: The two records as edited, and as they came in: a section is
         #: offered for a record the caller handed over, and hands back only
         #: what moved. Frozen records, so an edit is a replacement.
@@ -230,18 +303,34 @@ class HeaderDialog(QDialog):
         if lunar_magic is not None:
             self._given[LUNAR_MAGIC_KEY] = bytes(lunar_magic)
             self._records[LUNAR_MAGIC_KEY] = LunarMagicSettings(bytes(lunar_magic))
+        if arrivals is not None:
+            self._given[ARRIVALS_KEY] = bytes(arrivals)
+            self._records[ARRIVALS_KEY] = LevelArrivals(bytes(arrivals))
         if layer3 is not None:
             self._given[LAYER3_KEY] = bytes(layer3)
             self._records[LAYER3_KEY] = Layer3Settings(bytes(layer3))
-        #: What this project's eight music settings are called. The field's own
-        #: list is the *shipped* table's tracks and stops being true the moment
-        #: Project > Audio changes one, so a project's own names are asked for
-        #: and the field's are the fallback for a window with no project --
-        #: :func:`~shiny_mushroom.music_tables.setting_names`.
-        self._tracks = tuple(tracks) if tracks else None
+        if extended_header is not None:
+            self._given[EXTENDED_KEY] = bytes(extended_header)
+            self._records[EXTENDED_KEY] = ExtendedHeader(bytes(extended_header))
+        if dimensions is not None:
+            self._given[DIMENSIONS_KEY] = bytes(dimensions)
+            self._records[DIMENSIONS_KEY] = Dimensions(bytes(dimensions))
+        if sprite_header is not None:
+            self._given[SPRITE_HEADER_KEY] = bytes([sprite_header])
+            self._records[SPRITE_HEADER_KEY] = SpriteHeader(bytes([sprite_header]))
+        self._sprite_list = sprite_list
         self.setWindowTitle(TITLE)
-        self._header = bytes(header)
-        self._editors: dict[str, QWidget] = {}
+        #: The five bytes as edited, a frozen record like the sections'. What
+        #: this project's eight music settings are called goes into its
+        #: fields: the shipped names are a table Project > Audio can change,
+        #: so a project's own are asked for and the shipped ones are the
+        #: fallback for a window with no project --
+        #: :func:`~shiny_mushroom.music_tables.setting_names`.
+        self._record = Header(bytes(header))
+        self._fields: dict[str, BitField] = {
+            found.key: found for found in header_fields(tracks)
+        }
+        self._editors: dict[str, tuple[Field, QWidget]] = {}
         self._layer2 = layer2
         self._layer2_pick: QComboBox | None = None
         #: :meth:`~shiny_mushroom.project.Project.layer2_gap` bound to this
@@ -263,11 +352,11 @@ class HeaderDialog(QDialog):
         self._previews: dict[str, SwatchGrid] = {}
 
         form = QFormLayout()
-        for field in FIELDS:
-            editor = self._editor_for(field)
-            editor.setToolTip(f"{wrap_tip(field.description)}\n\n{_position(field)}")
-            self._editors[field.key] = editor
-            label = QLabel(f"{field.name}:")
+        for field in self._fields.values():
+            editor = field_widget(field, self._record, self._header_edited)
+            editor.setToolTip(f"{wrap_tip(field.hint)}\n\n{_position(field)}")
+            self._editors[field.key] = (field, editor)
+            label = QLabel(f"{field.label}:")
             label.setToolTip(editor.toolTip())
             form.addRow(label, self._with_preview(field.key, editor))
 
@@ -280,11 +369,7 @@ class HeaderDialog(QDialog):
         note = QLabel(SCOPE_NOTE)
         note.setWordWrap(True)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
+        buttons = ok_cancel(self)
 
         page = QVBoxLayout()
         page.setContentsMargins(0, 0, 0, 0)
@@ -292,6 +377,22 @@ class HeaderDialog(QDialog):
         page.addWidget(note)
         if layer2 is not None:
             self._build_layer2(page, layer2)
+        if DIMENSIONS_KEY in self._records:
+            self._build_record(
+                page,
+                DIMENSIONS_KEY,
+                DIMENSIONS_TITLE,
+                DIMENSIONS_NOTE,
+                list(dimensions_fields()),
+            )
+        if SPRITE_HEADER_KEY in self._records:
+            self._build_record(
+                page,
+                SPRITE_HEADER_KEY,
+                SPRITE_HEADER_TITLE,
+                SPRITE_HEADER_NOTE,
+                list(sprite_header_fields(self._sprite_list)),
+            )
         if ENTRANCE_KEY in self._records:
             self._build_record(
                 page,
@@ -299,6 +400,23 @@ class HeaderDialog(QDialog):
                 ENTRANCE_TITLE,
                 ENTRANCE_NOTE,
                 list(secondary_fields(lunar_magic=LUNAR_MAGIC_KEY in self._records)),
+            )
+        if ARRIVALS_KEY in self._records:
+            # One record, two sections: the level's main row and its midway
+            # row of the arrival table.
+            self._build_record(
+                page,
+                ARRIVALS_KEY,
+                MAIN_ENTRANCE_TITLE,
+                MAIN_ENTRANCE_NOTE,
+                list(main_fields()),
+            )
+            self._build_record(
+                page,
+                ARRIVALS_KEY,
+                MIDWAY_ENTRANCE_TITLE,
+                MIDWAY_ENTRANCE_NOTE,
+                list(midway_fields()),
             )
         if LUNAR_MAGIC_KEY in self._records:
             self._build_record(
@@ -315,6 +433,14 @@ class HeaderDialog(QDialog):
                 LAYER3_TITLE,
                 LAYER3_NOTE,
                 list(layer3_fields()),
+            )
+        if EXTENDED_KEY in self._records:
+            self._build_record(
+                page,
+                EXTENDED_KEY,
+                EXTENDED_TITLE,
+                EXTENDED_NOTE,
+                list(extended_header_fields()),
             )
         page.addStretch(1)
 
@@ -381,7 +507,7 @@ class HeaderDialog(QDialog):
     @property
     def header(self) -> bytes:
         """The edited header. Equal to the one passed in until something moves."""
-        return self._header
+        return self._record.data
 
     @property
     def layer2(self) -> Layer2Entry | None:
@@ -394,19 +520,10 @@ class HeaderDialog(QDialog):
         return None if chosen == self._layer2.current else chosen
 
     def set_field(self, key: str, value: int) -> None:
-        """Set one field by name, driving the widget rather than going round it.
-
-        The widget is the single source of the value -- its own signal writes
-        the byte -- so setting it here keeps the readout, the bytes and the
-        control in step however the change arrived.
-        """
-        editor = self._editors[key]
-        if isinstance(editor, QComboBox):
-            # By the value meant, as every other way in takes it: the rows are
-            # the stored values, so an offset field's row is not its value.
-            editor.setCurrentIndex(value - FIELDS_BY_KEY[key].offset)
-        else:
-            editor.setValue(value)
+        """Set one header field by name, as an edit from its widget would --
+        by the value meant, so an offset field takes its count and not its
+        stored row."""
+        self._header_edited(key, value)
 
     def set_layer2(self, entry: Layer2Entry) -> None:
         """Pick a Layer 2 entry, driving the widget as :meth:`set_field` does."""
@@ -431,48 +548,6 @@ class HeaderDialog(QDialog):
 
     # -- construction --------------------------------------------------------
 
-    def _choices_for(self, field: HeaderField) -> Sequence[str] | None:
-        """What a field's list offers, the music settings' being the project's.
-
-        Every other field's set is a fact about the game's code -- which
-        tileset, which scroll setting -- and cannot be edited. The music
-        settings' is a table this project may have changed, and a fixed list
-        over an changed table is a label that lies.
-        """
-        if field.key == MUSIC_FIELD and self._tracks is not None:
-            return self._tracks
-        return field.choices
-
-    def _editor_for(self, field: HeaderField) -> QWidget:
-        """A combo box where the value is one of a named set, a spin box where
-        it is a number."""
-        offered = self._choices_for(field)
-        if offered is not None:
-            box = ChoiceBox()
-            # Padded to the field's own width in hex digits, so the numbers down
-            # a five-bit field's list line up rather than stepping from "F" to
-            # "10". Every narrower field is one digit and reads as it always did.
-            digits = -(-field.bits // 4)
-            for value, name in enumerate(offered):
-                box.addItem(f"{value:0{digits}X} - {name}", value)
-            box.setCurrentIndex(field.get(self._header) - field.offset)
-            box.currentIndexChanged.connect(
-                lambda index, f=field: self._changed(f, index + f.offset)
-            )
-            return box
-        spin = NumberBox()
-        spin.setRange(field.minimum, field.maximum)
-        spin.setValue(field.get(self._header))
-        # Hex, because every other tool that will ever show this field does.
-        spin.setDisplayIntegerBase(16)
-        spin.setPrefix("$")
-        # Committed on Enter, focus-out or a step, not per digit: a header of
-        # `$1` on the way to `$18` is a level the user never asked for, and the
-        # byte readout underneath is there to be read while it is typed at.
-        spin.setKeyboardTracking(False)
-        spin.valueChanged.connect(lambda value, f=field: self._changed(f, value))
-        return spin
-
     def _build_layer2(self, layout: QVBoxLayout, options: Layer2Options) -> None:
         """The Layer 2 subsection: a rule, a caption, one dropdown, its note.
 
@@ -480,16 +555,7 @@ class HeaderDialog(QDialog):
         because it *is* one -- see the module docstring for the scope split
         the separation is stating.
         """
-        rule = QFrame()
-        rule.setFrameShape(QFrame.Shape.HLine)
-        rule.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(rule)
-
-        caption = QLabel(LAYER2_TITLE)
-        bold = caption.font()
-        bold.setBold(True)
-        caption.setFont(bold)
-        layout.addWidget(caption)
+        layout.addWidget(section_heading(LAYER2_TITLE))
 
         pick = ChoiceBox()
         for entry in options.choices:
@@ -497,6 +563,9 @@ class HeaderDialog(QDialog):
         pick.setCurrentIndex(self._offered(options.current))
         pick.setToolTip(wrap_tip(LAYER2_NOTE))
         pick.currentIndexChanged.connect(self._weigh_the_pair)
+        # The pick is the other half of the height budget: an object stream
+        # behind Layer 1 leaves it sixteen screens whatever the height.
+        pick.currentIndexChanged.connect(self._hold_screens_to_the_height)
         self._layer2_pick = pick
         form = QFormLayout()
         label = QLabel("Layer 2 data:")
@@ -530,15 +599,7 @@ class HeaderDialog(QDialog):
         there. An edit replaces the frozen record and refills the section's
         widgets from it; nothing reaches the level until accept.
         """
-        rule = QFrame()
-        rule.setFrameShape(QFrame.Shape.HLine)
-        rule.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(rule)
-        caption = QLabel(title)
-        bold = caption.font()
-        bold.setBold(True)
-        caption.setFont(bold)
-        layout.addWidget(caption)
+        layout.addWidget(section_heading(title))
         form = QFormLayout()
         record = self._records[key]
         for found in fields:
@@ -569,11 +630,87 @@ class HeaderDialog(QDialog):
         if edited is record:
             return
         self._records[section] = edited
+        if section == DIMENSIONS_KEY:
+            self._hold_screens_to_the_height()
         for (held_section, field_key), (field, _) in self._record_widgets.items():
             if held_section == section:
                 refill_field(
                     self._record_widgets, (held_section, field_key), field, edited
                 )
+
+    def _hold_screens_to_the_height(self) -> None:
+        """Keep the header's screen count to what the tile buffer holds at
+        the level's height: a screen past that would be written past the
+        buffer's end. Only a horizontal mode the dimensions apply to is
+        bounded here -- a vertical level's bound is the loader's own -- and
+        the Layer 2 kind decides whether Layer 1 has the whole buffer or its
+        first sixteen screens."""
+        if DIMENSIONS_KEY not in self._records:
+            return
+        mode = field_value(self.header, "level_mode")
+        if not dimensions_apply(mode):
+            return
+        rows = self._records[DIMENSIONS_KEY].rows
+        budget = horizontal_screens(rows, self._layer2_background())
+        if field_value(self.header, "screens") > budget:
+            self.set_field("screens", budget)
+
+    def _layer2_background(self) -> bool:
+        """Whether the level's Layer 2, as picked, is a background tilemap
+        rather than objects -- the caller's word for it where no Layer 2
+        section was offered."""
+        if self._layer2 is None:
+            return self._layer2_background_given
+        chosen = (
+            self._layer2_pick.currentData()
+            if self._layer2_pick is not None
+            else self._layer2.current
+        )
+        return bool(chosen.background)
+
+    def _height_refusal(self) -> str | None:
+        """Why the height as picked cannot be accepted, or ``None``.
+
+        The screen count above is *held* to the height, but the objects
+        already on the screens past it are not moved by a header edit, and
+        the cartridge would write every one of them past the tile buffer's
+        end -- the loader's pointer wraps into low RAM, over the stack. So a
+        height with no room for the level's objects is refused, naming the
+        screen to clear, rather than accepted and crashed on.
+        """
+        if DIMENSIONS_KEY not in self._records:
+            return None
+        if not dimensions_apply(field_value(self.header, "level_mode")):
+            return None
+        record = self._records[DIMENSIONS_KEY]
+        background = self._layer2_background()
+        layer1, layer2 = self._placed
+        fits = horizontal_screens(record.rows, background)
+        if layer1 > fits:
+            return (
+                f"At {record.rows} rows the tile buffer has room for {fits} "
+                f"screens, and this level places objects up to screen "
+                f"${layer1 - 1:02X}. An object past the last screen that fits "
+                "is written past the buffer's end, into work RAM. Pick a "
+                "shorter height, or remove those objects first."
+            )
+        fits = 0 if background else layer2_screens(record.value)
+        if not background and layer2 > fits:
+            return (
+                f"At {record.rows} rows the tile buffer has room for {fits} "
+                f"screens of Layer 2 objects behind Layer 1's sixteen, and "
+                f"this level's Layer 2 places objects up to screen "
+                f"${layer2 - 1:02X}. Pick a shorter height, or remove those "
+                "objects first."
+            )
+        return None
+
+    def accept(self) -> None:  # noqa: D102 -- QDialog's
+        refused = self._height_refusal()
+        if refused is not None:
+            warn(self, refused, title="Level dimensions")
+            return
+        super().accept()
 
     def set_record_field(self, section: str, key: str, value: int) -> None:
         """Set one record section's field by name, as an edit would."""
@@ -597,21 +734,54 @@ class HeaderDialog(QDialog):
         return self._record_bytes(LUNAR_MAGIC_KEY)
 
     @property
+    def arrivals(self) -> bytes | None:
+        """The edited main and midway rows, or ``None`` while as given."""
+        return self._record_bytes(ARRIVALS_KEY)
+
+    @property
     def layer3(self) -> bytes | None:
         """The edited Layer 3 settings, or ``None`` while as given."""
         return self._record_bytes(LAYER3_KEY)
 
-    def _changed(self, field: HeaderField, value: int) -> None:
-        self._header = field.set(self._header, value)
+    @property
+    def dimensions(self) -> bytes | None:
+        """The edited dimensions byte, or ``None`` while as given."""
+        return self._record_bytes(DIMENSIONS_KEY)
+
+    @property
+    def sprite_header(self) -> int | None:
+        """The edited sprite header, or ``None`` while as given."""
+        if SPRITE_HEADER_KEY not in self._records:
+            return None
+        edited = self._records[SPRITE_HEADER_KEY].value
+        return None if edited == self._given[SPRITE_HEADER_KEY][0] else edited
+
+    @property
+    def extended_header(self) -> bytes | None:
+        """The edited music and time limit, or ``None`` while as given."""
+        return self._record_bytes(EXTENDED_KEY)
+
+    def _header_edited(self, key: str, value: int) -> None:
+        """A header row committed: the new record, and the row refilled from
+        it -- the widget shows what the record says, however the value
+        arrived, and a value already there is no edit at all."""
+        found = self._fields[key]
+        edited = found.applied(self._record, value)
+        if edited is self._record:
+            return
+        self._record = edited
+        refill_field(self._editors, key, found, edited)
         self._show_bytes()
-        self._show_preview(field.key)
+        self._show_preview(key)
+        if key == "level_mode":
+            self._hold_screens_to_the_height()
         # Every field, not only the ones the canvas can answer for: which those
         # are is the window's to know, and it is the cheap comparison there.
         if self._preview is not None:
-            self._preview(self._header)
+            self._preview(self.header)
         # The level mode is the header's half of the pair below; no other
         # field can put the dialog in or out of that state.
-        if field.key == "level_mode":
+        if key == "level_mode":
             self._weigh_the_pair()
 
     def _weigh_the_pair(self) -> None:
@@ -624,7 +794,7 @@ class HeaderDialog(QDialog):
         """
         gap = None
         if self._gap is not None and self._layer2_pick is not None:
-            gap = self._gap(self._header, self._layer2_pick.currentData())
+            gap = self._gap(self.header, self._layer2_pick.currentData())
         self._ok.setEnabled(gap is None)
         if self._gap_note is None:
             return
@@ -632,7 +802,7 @@ class HeaderDialog(QDialog):
         self._gap_note.setVisible(gap is not None)
 
     def _show_bytes(self) -> None:
-        self._bytes.setText(format_bytes(self._header))
+        self._bytes.setText(hexbytes(self.header))
 
     # -- the colours a setting stands for -------------------------------------
 
@@ -663,7 +833,7 @@ class HeaderDialog(QDialog):
         preview = self._previews.get(key)
         if preview is None or self._colours is None:
             return
-        found = self._colours(key, field_value(self._header, key))
+        found = self._colours(key, field_value(self.header, key))
         # No offsets: these are a picture of the setting, not somewhere to
         # edit. See :data:`PREVIEW_TIP`.
         preview.set_swatches([Swatch(colour) for colour in found])
@@ -683,14 +853,21 @@ class HeaderDialog(QDialog):
         secondary: bytes | None = None,
         lunar_magic: bytes | None = None,
         layer3: bytes | None = None,
+        extended_header: bytes | None = None,
+        dimensions: bytes | None = None,
+        sprite_header: int | None = None,
+        sprite_list: bool = False,
+        placed: tuple[int, int] = (0, 0),
+        layer2_background: bool = True,
+        arrivals: bytes | None = None,
     ) -> HeaderEdit | None:
         """Show the dialog; return what was decided, or ``None`` if cancelled.
 
         One entry point rather than a build-exec-read dance at the call site,
         so that "cancel changes nothing" is a property of this method instead
         of something every caller has to remember. The result carries the
-        edited header and, for each of the other three sections, what moved
-        or ``None``, which for most accepts is all of them.
+        edited header and, for each other section, what moved or ``None``,
+        which for most accepts is all of them.
         """
         dialog = cls(
             header,
@@ -703,6 +880,13 @@ class HeaderDialog(QDialog):
             secondary=secondary,
             layer3=layer3,
             lunar_magic=lunar_magic,
+            extended_header=extended_header,
+            dimensions=dimensions,
+            sprite_header=sprite_header,
+            sprite_list=sprite_list,
+            placed=placed,
+            layer2_background=layer2_background,
+            arrivals=arrivals,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
@@ -712,10 +896,14 @@ class HeaderDialog(QDialog):
             dialog.secondary,
             dialog.lunar_magic,
             dialog.layer3,
+            dialog.extended_header,
+            dialog.dimensions,
+            dialog.sprite_header,
+            dialog.arrivals,
         )
 
 
-def _position(field: HeaderField) -> str:
+def _position(field: BitField) -> str:
     """Where the field lives, for the tooltip: byte and bits."""
     high = field.shift + field.bits - 1
     bits = f"bit {field.shift}" if field.bits == 1 else f"bits {high}-{field.shift}"

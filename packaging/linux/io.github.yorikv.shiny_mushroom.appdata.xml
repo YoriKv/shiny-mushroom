@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata for the Linux AppImage. packaging/build.py copies it into
+     the AppDir and adds the <releases> entry for the version being built, so the
+     version is never written twice. Named .appdata.xml, the legacy suffix,
+     because that is the one appimagetool and the AppImage catalog look for. The
+     screenshots are URLs, not files in the AppImage: software catalogs fetch
+     them from the public repository. -->
+<component type="desktop-application">
+  <id>io.github.yorikv.shiny_mushroom</id>
+  <name>Shiny Mushroom</name>
+  <summary>Super Mario World romhack editor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.yorikv">
+    <name>Yori Kvitchko</name>
+  </developer>
+  <description>
+    <p>
+      Shiny Mushroom edits Super Mario World. Rather than patching a ROM, it
+      assembles the cartridge from a disassembly of the game and the graphics,
+      music and samples extracted once from a cartridge you own, with every
+      change kept as a file in the project.
+    </p>
+    <ul>
+      <li>Level editing: objects, sprites, exits and backgrounds</li>
+      <li>Level headers, secondary entrances and per-level graphics and palettes</li>
+      <li>The world map: tiles, events, paths, warps, exits and sprites</li>
+      <li>Graphics and palette editing, through PNG files and the clipboard</li>
+      <li>Expanded tables for levels, strings and graphics, and a larger cartridge</li>
+      <li>The SA-1 Pack as a project base</li>
+      <li>Custom patches applied on every build, written against symbols</li>
+      <li>Instant in-editor playtesting through a built-in emulator</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.yorikv.shiny_mushroom.desktop</launchable>
+  <url type="homepage">https://github.com/YoriKv/shiny-mushroom</url>
+  <url type="bugtracker">https://github.com/YoriKv/shiny-mushroom/issues</url>
+  <provides>
+    <binary>shiny-mushroom</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Level editing</caption>
+      <image>https://raw.githubusercontent.com/YoriKv/shiny-mushroom/main/screenshots/sm_1.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Playtesting</caption>
+      <image>https://raw.githubusercontent.com/YoriKv/shiny-mushroom/main/screenshots/sm_2.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>World map</caption>
+      <image>https://raw.githubusercontent.com/YoriKv/shiny-mushroom/main/screenshots/sm_3.png</image>
+    </screenshot>
+  </screenshots>
+</component>

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from shiny_mushroom.project import ProjectError
 from shiny_mushroom.project_graphics import check_graphics_name
+from shiny_mushroom.ui.dialogs import ok_cancel
 from shiny_mushroom.ui.tables import style_note
 from shiny_mushroom.ui.tips import wrap_tip
 from smw_tools import graphics_memory
@@ -118,6 +119,50 @@ def answered[T](dialog: QDialog, answer: Callable[[], T]) -> T | None:
     return held
 
 
+class _Ask(QDialog):
+    """The form every ask here is: a hint over it saying what is asked for,
+    a form of fields, a note under them saying what may be typed, and OK
+    and Cancel. ``form`` takes the fields; :meth:`follow` ties OK to one.
+
+    The note is where a field's refusal is said, so it is a label the
+    subclass may rewrite (:attr:`_said`), and hidden where an ask has
+    nothing to say under its fields.
+    """
+
+    def __init__(
+        self, title: str, hint: str, note: str, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+
+        layout = QVBoxLayout(self)
+        self._hint = QLabel(hint)
+        self._hint.setWordWrap(True)
+        style_note(self._hint)
+        layout.addWidget(self._hint)
+
+        self.form = QFormLayout()
+        layout.addLayout(self.form)
+
+        self._said = QLabel(note)
+        self._said.setWordWrap(True)
+        style_note(self._said)
+        self._said.setVisible(bool(note))
+        layout.addWidget(self._said)
+
+        self._buttons = ok_cancel(self)
+        layout.addWidget(self._buttons)
+
+    @property
+    def _ok(self) -> QWidget:
+        return self._buttons.button(QDialogButtonBox.StandardButton.Ok)
+
+    def follow(self, field: FileNumberEdit) -> None:
+        """Let OK follow ``field``'s reading, now and as it is typed at."""
+        self._ok.setEnabled(field.usable)
+        field.usability_changed.connect(self._ok.setEnabled)
+
+
 class FileNumberEdit(QLineEdit):
     """Where a number for a file the project adds is typed.
 
@@ -171,7 +216,7 @@ class FileNumberEdit(QLineEdit):
             self.usability_changed.emit(usable)
 
 
-class FileNumberDialog(QDialog):
+class FileNumberDialog(_Ask):
     """Ask for a number for a file the project adds, and nothing else: the
     rename's ask and the duplicate's.
 
@@ -188,35 +233,10 @@ class FileNumberDialog(QDialog):
         taken: Iterable[int],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-
-        layout = QVBoxLayout(self)
-        self._hint = QLabel(hint)
-        self._hint.setWordWrap(True)
-        style_note(self._hint)
-        layout.addWidget(self._hint)
-
-        form = QFormLayout()
+        super().__init__(title, hint, RANGE_NOTE, parent)
         self._number = FileNumberEdit(taken)
-        form.addRow("&Number:", self._number)
-        layout.addLayout(form)
-
-        said = QLabel(RANGE_NOTE)
-        said.setWordWrap(True)
-        style_note(said)
-        layout.addWidget(said)
-
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
-        layout.addWidget(self._buttons)
-
-        ok = self._buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(self._number.usable)
-        self._number.usability_changed.connect(ok.setEnabled)
+        self.form.addRow("&Number:", self._number)
+        self.follow(self._number)
 
     @property
     def chosen_number(self) -> int | None:
@@ -269,7 +289,7 @@ class FileNameEdit(QLineEdit):
         return self.wanted is not None
 
 
-class FileNameDialog(QDialog):
+class FileNameDialog(_Ask):
     """Ask for a name for one of the project's own graphics files.
 
     ``hint`` says what the name is for; ``name`` is what the file is called
@@ -285,32 +305,10 @@ class FileNameDialog(QDialog):
         name: str = "",
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-
-        layout = QVBoxLayout(self)
-        self._hint = QLabel(hint)
-        self._hint.setWordWrap(True)
-        style_note(self._hint)
-        layout.addWidget(self._hint)
-
-        form = QFormLayout()
+        super().__init__(title, hint, NAME_NOTE, parent)
         self._name = FileNameEdit(taken)
         self._name.setText(Path(name).stem)
-        form.addRow("&Name:", self._name)
-        layout.addLayout(form)
-
-        self._said = QLabel(NAME_NOTE)
-        self._said.setWordWrap(True)
-        style_note(self._said)
-        layout.addWidget(self._said)
-
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
-        layout.addWidget(self._buttons)
+        self.form.addRow("&Name:", self._name)
 
         # Every keystroke, not only the ones that flip the button: what the
         # field refuses it refuses in words, and stale words are worse than
@@ -328,12 +326,11 @@ class FileNameDialog(QDialog):
         self._name.setText(text)
 
     def _sync(self) -> None:
-        ok = self._buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(self._name.usable)
+        self._ok.setEnabled(self._name.usable)
         self._said.setText(self._name.refusal or NAME_NOTE)
 
 
-class AddGraphicsFileDialog(QDialog):
+class AddGraphicsFileDialog(_Ask):
     """Choose a number, a format and a starting point for a new file.
 
     ``taken`` is every number the project already adds: the ones the new
@@ -343,16 +340,13 @@ class AddGraphicsFileDialog(QDialog):
     """
 
     def __init__(self, taken: Iterable[int], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Add a Graphics File")
-
-        layout = QVBoxLayout(self)
-        hint = QLabel("Nothing loads the new file until a level's tileset names it.")
-        hint.setWordWrap(True)
-        style_note(hint)
-        layout.addWidget(hint)
-
-        form = QFormLayout()
+        super().__init__(
+            "Add a Graphics File",
+            "Nothing loads the new file until a level's tileset names it.",
+            "",
+            parent,
+        )
+        form = self.form
         self._number = FileNumberEdit(taken)
         form.addRow("&Number:", self._number)
 
@@ -368,18 +362,7 @@ class AddGraphicsFileDialog(QDialog):
         self._source.addItem("Blank tiles", BLANK)
         self._source.addItem("A PNG on disk...", FILE)
         form.addRow("&Start from:", self._source)
-        layout.addLayout(form)
-
-        self._buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons.accepted.connect(self.accept)
-        self._buttons.rejected.connect(self.reject)
-        layout.addWidget(self._buttons)
-
-        ok = self._buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(self._number.usable)
-        self._number.usability_changed.connect(ok.setEnabled)
+        self.follow(self._number)
 
     @property
     def chosen_number(self) -> int | None:

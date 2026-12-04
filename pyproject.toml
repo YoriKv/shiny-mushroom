@@ -6,6 +6,7 @@ name = "shiny-mushroom"
 # project version is the editor's version. See [tool.hatch.version] below.
 dynamic = ["version"]
 description = "Super Mario World disassembly, its tooling, and the Shiny Mushroom editor"
+authors = [{ name = "Epi" }]
 requires-python = ">=3.12"
 # GPL-3.0-only, not "or later": the version is pinned deliberately, so a future
 # GPL revision cannot change this project's terms without a decision here. The
@@ -43,9 +44,9 @@ sm-shot = "shiny_mushroom.ui.screenshot:main"
 dev = [
     "pytest>=8",
     "pytest-qt>=4.4",
-    # Runs the suite across processes. Both suites together are a couple of
-    # thousand tests, nearly all of them cheap, so the run is bound by the sheer
-    # number of them rather than by any one -- exactly the shape that divides.
+    # Runs the suite across processes. Both suites together are many tests,
+    # nearly all of them cheap, so the run is bound by their number rather than
+    # by any one -- exactly the shape that divides.
     # See the `-n` in [tool.pytest.ini_options] below for why it is capped.
     "pytest-xdist>=3.6",
     "ruff>=0.6",
@@ -85,8 +86,10 @@ output-format = "concise"
 
 [tool.ruff.lint]
 # A pragmatic modern default: pyflakes/pycodestyle errors, import sorting,
-# pyupgrade, and bugbear. Expand as the codebase grows.
-select = ["E", "F", "I", "UP", "B"]
+# pyupgrade, and bugbear. Expand as the codebase grows. W605 is the one `W` rule
+# taken: an invalid escape such as rST's `\ ` in a docstring is a SyntaxWarning
+# on whichever interpreter next compiles the file.
+select = ["E", "F", "I", "UP", "B", "W605"]
 
 [tool.pytest.ini_options]
 testpaths = ["smw/tests", "editor/tests"]
@@ -107,4 +110,16 @@ testpaths = ["smw/tests", "editor/tests"]
 #
 # `-n0` runs everything in this process again -- which is what `-s`, a `pdb`
 # breakpoint and a readable traceback all need.
-addopts = "-ra -n auto --maxprocesses=8 --dist loadgroup"
+addopts = "-ra --strict-markers -n auto --maxprocesses=8 --dist loadgroup"
+markers = [
+    # Applied by editor/tests/conftest.py from each module's own source and
+    # fixtures, never written on a test by hand -- so `-m "not qt"` cannot fall
+    # behind a suite being added or split.
+    "qt: needs a QApplication (run the model layer alone with -m 'not qt')",
+    # Opts a test out of editor/tests/conftest.py's `_built_from_this_tree`, so
+    # opening a project really walks the source tree for edits newer than the
+    # symbol file. Only the tests about that reading want the walk.
+    "real_staleness: the disassembly-staleness walk runs for real",
+    # Read by the root conftest.py's `--changed`: see smw_tools.affected.
+    "watches(*paths): repository paths or globs the test reads but does not import",
+]

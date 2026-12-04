@@ -42,31 +42,51 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shiny_mushroom import patches as asm_patches
+from shiny_mushroom.asm_import import uses_freespace
+from shiny_mushroom.build_output import BuildError, _symbols, rom_path, symbol_file
+from shiny_mushroom.header import HEADER_SIZE
+from shiny_mushroom.hexnum import hexnum
+from shiny_mushroom.layer2_table import Layer2TableError
+from shiny_mushroom.level_graphics import modes_from_containers, unloadable
+from shiny_mushroom.level_pointers import ADDED_BACKGROUND_PREFIX, LevelPointersError
+from shiny_mushroom.level_streams import Cartridge, Reader, safe_region
+from shiny_mushroom.mwl import LAYER1, LAYER2, SPRITES, Container, MwlError
 from shiny_mushroom.project import (
     ASSETS_NAME,
     BUILD_STATE,
     OUTPUT_DIR,
     RAW_NAME,
     Project,
+    ProjectError,
     forget_readings,
 )
-from smw_tools import asm_codec, asm_regions, features, graphics_memory, rom_tables
+from shiny_mushroom.project_files import _write_atomic
+from shiny_mushroom.project_levels import LevelBanksFull
+from smw_tools import (
+    asm_regions,
+    features,
+    graphics_memory,
+    levels,
+    music_patch,
+    rom_tables,
+)
 from smw_tools import music as music_tools
 from smw_tools.asm_room import Run, run_for
 from smw_tools.bases import DEFAULT_BASE, RomBase
 from smw_tools.bases import base as rom_base
-from smw_tools.build import build_rom, symbols_path
+from smw_tools.build import build_rom
 from smw_tools.level_graphics import FRAGMENT as LEVEL_GRAPHICS_FRAGMENT
-from smw_tools.level_graphics import fragment_from_containers
+from smw_tools.level_graphics import derived_fragment, rows_from_containers
+from smw_tools.levels import undecorated
 from smw_tools.paths import GLOBAL_DIR, asar_binary
-from smw_tools.rom_sizes import STOCK
+from smw_tools.rom_sizes import ROM_SIZES, STOCK
 from smw_tools.symbols import SymbolTable, load_symbols, stale_sources
 
 #: Where a project's merged tree goes, inside the project folder. The output
 #: directory and the state file below it are the *project's* names -- its folder,
 #: and it reads the record itself to know what its cartridge is (see
-#: :attr:`~shiny_mushroom.project.Project.features`) -- and are re-exported here
-#: because this is the module that writes them.
+#: :attr:`~shiny_mushroom.project.Project.build_state`) -- and are re-exported
+#: here because this is the module that writes them.
 TREE_DIR = "build-tree"
 
 #: How many files the merge walks and copies at once.
@@ -78,20 +98,6 @@ TREE_DIR = "build-tree"
 #: threads are asleep in ``read`` and ``write``, so the GIL is not what bounds
 #: this.
 WORKERS = 4
-
-
-class BuildError(Exception):
-    """The project could not be assembled.
-
-    :attr:`log_path` is where the assembler's whole output went, for a failure
-    that came out of running it -- see :class:`~smw_tools.asar.AsarError`,
-    which is where it is written. ``None`` for everything else that stops a
-    build, which has no compiler output to show.
-    """
-
-    def __init__(self, message: str, log_path: Path | None = None) -> None:
-        super().__init__(message)
-        self.log_path = log_path
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,12 @@ class Merged:
     #: skipped -- see :func:`build`.
     fingerprint: str
 
+    #: What the merged tree assembles that the cartridge will not do as
+    #: written: each level graphics slot naming a file the project has not
+    #: got, or one the slot cannot take
+    #: (:func:`shiny_mushroom.level_graphics.unloadable`).
+    problems: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True)
 class Build:
@@ -119,22 +131,18 @@ class Build:
     rom: Path
     warnings: tuple[str, ...] = ()
 
+    #: The merge's :attr:`Merged.problems`: the build went through, and the
+    #: cartridge loads those slots as the tileset's.
+    problems: tuple[str, ...] = ()
+
     #: Whether asar was actually run. ``False`` means the ROM that was already
     #: there is the one this would have produced -- see :func:`build`.
     rebuilt: bool = True
 
-
-def rom_path(project: Project) -> Path:
-    """Where ``project``'s own cartridge is, built or not.
-
-    **This is the ROM the editor edits.** Not the reference cartridge -- that is
-    only ever an asset source, read once and then not needed again -- but the
-    one this project assembles from the disassembly, the extracted assets and
-    its own overlay. A new project's is byte-identical to the reference cart,
-    because its overlay is empty; from the first save they diverge, and what is
-    on the canvas is what the project actually produces.
-    """
-    return (project.root / OUTPUT_DIR / project.target.output_name).resolve()
+    #: The project the build assembled: the one it was handed, or that
+    #: project at the larger cartridge its growable banks needed -- the one a
+    #: caller holds from here on, since :class:`Project` is frozen.
+    project: Project | None = None
 
 
 def build(
@@ -157,6 +165,20 @@ def build(
     opening a project a fraction of a second rather than a few: the ROM from
     last time is the ROM this would produce. ``force`` runs it anyway, for a
     build whose inputs are unchanged but whose output is suspect.
+
+    **The cartridge grows here, for every build.** The growable banks follow
+    what the project holds -- a level saved past the level bank needs a level
+    streams' bank -- so the project is grown to the cartridge they need
+    (:meth:`~shiny_mushroom.project.Project.grown_for`) before anything is
+    assembled, and :attr:`Build.project` is the project that was built.
+
+    **One retry, for the level streams' banks.** Their count is priced
+    behind the project's code at the length the last build measured, so code
+    that has grown since can push a stream past the banks asked for, which
+    the assembler refuses under :data:`smw_tools.levels.STREAM_BANKS_SHORT`.
+    That one refusal is retried once with one bank more, the cartridge grown
+    for it; the build that goes through records the count it used and the
+    symbol file that prices the next one right.
     """
     # Absolute, both of them. asar is run with the merged tree as its working
     # directory, so a relative output path would be created relative to *that* --
@@ -164,6 +186,32 @@ def build(
     # a path from the same directory, which only comes out right when it is a
     # real one.
     _patches_fit(project)
+    _features_resolve(project)
+    _layer2_entries_defined(project)
+    project = _grown(project)
+    # The held-pages fragment is the container's to say: derived again here,
+    # before the cartridge is sized from it, in case the container was
+    # written by something other than the editor -- Lunar Magic opens it too.
+    try:
+        project.sync_custom_tiles_fragment()
+    except (ProjectError, OSError, ValueError) as error:
+        raise BuildError(f"the custom tiles cannot be read: {error}") from error
+    # So are the added files' fragment and their paged backgrounds: what an
+    # added file's Layer 2 inserts follows the file and the features. And
+    # the packing is priced here, so streams the level banks cannot hold
+    # are refused by name rather than by asar's position.
+    if project.level_memory_managed:
+        packing = project.level_packing()
+        if not packing.fits:
+            raise BuildError(str(LevelBanksFull(packing)))
+    if project.added_level_files():
+        try:
+            project.sync_level_fragments()
+        except (ProjectError, OSError, ValueError) as error:
+            raise BuildError(
+                f"the added level files cannot be read: {error}"
+            ) from error
+    _reservations_fit(project)
     merged = merge(project, on_progress=on_progress)
     tree = merged.tree.resolve()
     rom = rom_path(project)
@@ -178,43 +226,89 @@ def build(
     ):
         if on_progress:
             on_progress("The ROM is already up to date.")
-        return Build(rom=rom, rebuilt=False)
+        return Build(rom=rom, rebuilt=False, problems=merged.problems, project=project)
+    stream_banks = level_stream_banks_wanted(project)
     try:
-        result = build_rom(
+        result = _assemble(project, tree, merged.assets, rom, on_progress, stream_banks)
+    except BuildError as error:
+        if not _ran_out_of_banks(error):
+            raise
+        stream_banks = (stream_banks or 0) + 1
+        if on_progress:
+            on_progress(
+                f"The levels need {stream_banks} level streams' banks; building "
+                f"again with them."
+            )
+        try:
+            project = project.grown_for(stream_banks=stream_banks)
+        except ProjectError as grown_error:
+            raise BuildError(str(grown_error), error.log_path) from grown_error
+        result = _assemble(project, tree, merged.assets, rom, on_progress, stream_banks)
+    _apply_music_runtime(project, result.output_path, on_progress)
+    # Before the state is recorded: a build whose tables cannot be resolved
+    # must not be remembered as current, or the next attempt would skip the
+    # assembly and this check with it.
+    _verify_roles(project)
+    _record(project, merged.fingerprint, stream_banks)
+    return Build(
+        rom=result.output_path,
+        warnings=tuple(result.warnings),
+        problems=merged.problems,
+        project=project,
+    )
+
+
+def _grown(project: Project) -> Project:
+    """``project`` at the cartridge every growable run it reserves needs --
+    itself where it is that large already -- or :class:`BuildError` naming
+    the run no cartridge of its base holds."""
+    try:
+        return project.grown_for()
+    except ProjectError as error:
+        raise BuildError(str(error)) from error
+
+
+def _assemble(
+    project: Project,
+    tree: Path,
+    assets: Path,
+    rom: Path,
+    on_progress: Callable[[str], None] | None,
+    stream_banks: int | None,
+):  # noqa: ANN202 - smw_tools.build.BuildResult
+    """One run of asar over the merged ``tree``, with ``stream_banks`` level
+    streams' banks asked for."""
+    try:
+        return build_rom(
             project.target_id,
             base=rom_base(project.base_id),
             output_dir=rom.parent,
             symbols="wla",
             on_progress=on_progress,
             game_dir=tree / project.base.name,
-            assets_dir=merged.assets.resolve(),
+            assets_dir=assets.resolve(),
             rom_size=project.rom_size,
-            defines=defines_wanted(project),
+            defines=_defines(project, stream_banks),
         )
     except Exception as error:  # noqa: BLE001 - asar reports everything as one
         # The log travels with it where the assembler left one: the message is
         # the first few error lines, and the file is the rest of what it said.
         raise BuildError(str(error), getattr(error, "log_path", None)) from error
-    _apply_music_runtime(project, result.output_path, on_progress)
-    # Before the state is recorded: a build whose tables cannot be resolved
-    # must not be remembered as current, or the next attempt would skip the
-    # assembly and this check with it.
-    _verify_roles(project)
-    _record(project, merged.fingerprint)
-    return Build(rom=result.output_path, warnings=tuple(result.warnings))
 
 
-def symbol_file(project: Project) -> Path:
-    """Where ``project``'s build writes its symbol file, built or not.
-
-    One file for any base. On ``sa1`` the main pass assembles the pack's tree
-    too, so its labels land in the same file beside the source's -- which stay
-    the right addresses for pricing an asm region, since nothing of the pack
-    moves one.
-    """
-    return symbols_path(
-        rom_base(project.base_id), project.target, rom_path(project).parent
-    )
+def _ran_out_of_banks(error: BuildError) -> bool:
+    """Whether ``error`` is the assembler refusing streams past the level
+    streams' banks it was given -- its own token, in the message or in the
+    log behind it, and nothing else."""
+    if levels.ran_out_of_banks(str(error)):
+        return True
+    if error.log_path is None:
+        return False
+    try:
+        said = Path(error.log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return levels.ran_out_of_banks(said)
 
 
 def features_wanted(project: Project) -> tuple[str, ...]:
@@ -246,12 +340,19 @@ def defines_wanted(project: Project) -> tuple[tuple[str, str], ...]:
     into the cartridge afterwards. Neither has a switch to throw, so throwing
     one would be a define nothing reads.
 
-    Plus the one define that is a project setting rather than a feature's:
+    Plus the defines that are a project's counts rather than a feature's:
     how many graphics banks the managed graphics reserve
     (:func:`smw_tools.graphics_memory.bank_count_define`), handed over
     whenever the next build has the feature -- however it arrives -- since
-    the count is the project's and the build reads it wherever the switch is.
+    the count is the project's and the build reads it wherever the switch is;
+    the music banks the soundtrack needs; and the level streams' banks the
+    managed level banks overflow into (:func:`level_stream_banks_wanted`).
     """
+    return _defines(project, level_stream_banks_wanted(project))
+
+
+def _defines(project: Project, stream_banks: int | None) -> tuple[tuple[str, str], ...]:
+    """:func:`defines_wanted` with ``stream_banks`` level streams' banks."""
     base = rom_base(project.base_id)
     chosen = [
         feature_id
@@ -266,6 +367,8 @@ def defines_wanted(project: Project) -> tuple[tuple[str, str], ...]:
         music_banks = music_banks_wanted(project)
         if music_banks is not None:
             defines += (music_tools.bank_count_define(music_banks),)
+        if stream_banks is not None:
+            defines += (levels.stream_bank_count_define(stream_banks),)
         return defines
     except (
         features.FeatureError,
@@ -283,6 +386,22 @@ def graphics_banks_wanted(project: Project) -> int | None:
     if graphics_memory.FEATURE not in features_wanted(project):
         return None
     return project.graphics_banks
+
+
+def level_stream_banks_wanted(project: Project) -> int | None:
+    """How many level streams' banks the **next build** reserves, or
+    ``None`` for one that reserves the config's own none -- the level banks
+    stock, or every stream fitting short of them. The smallest count the
+    project's streams fit (:meth:`~shiny_mushroom.project.Project.level_stream_banks`),
+    so a save that grows the levels past the level bank grows the
+    reservation with it, as the music count above does."""
+    if features.MANAGED_LEVEL_MEMORY.id not in features_wanted(project):
+        return None
+    try:
+        banks = project.level_stream_banks()
+    except (ProjectError, OSError, ValueError) as error:
+        raise BuildError(f"the level banks cannot be priced: {error}") from error
+    return banks or None
 
 
 def music_banks_wanted(project: Project) -> int | None:
@@ -407,6 +526,27 @@ def asm_shared_rooms(
     return tuple(out)
 
 
+def save_region_models(project: Project, models: Mapping[str, object]) -> None:
+    """Write ``models`` -- a region model per region id -- into ``project``.
+
+    Only a region that differs from the stock one, or that the project has
+    already edited, is laid out: a region still the disassembly's owes no
+    fragment and no run. Raises what the layout and the save raise --
+    :class:`~smw_tools.asm_codec.AsmRegionFull` for a run the models no
+    longer fit, :class:`~shiny_mushroom.project.HandEditedRegion` for a
+    fragment somebody edited by hand, and the build's, the project's and
+    the codec's own errors.
+    """
+    changed = {
+        region_id: model
+        for region_id, model in models.items()
+        if model != project.asm_region_stock(region_id)
+        or project.asm_region_edited(region_id)
+    }
+    runs = asm_runs(project, changed) if changed else {}
+    project.save_asm_regions(dict(models), runs)
+
+
 def asm_runs(project: Project, only: Iterable[str] | None = None) -> dict[str, Run]:
     """The run each of ``project``'s regions has to fit in, and who shares it.
 
@@ -457,117 +597,6 @@ def world_map_room(
     return run.spare(used)
 
 
-#: The last symbol file parsed, by its path and the stamp it was parsed at.
-#:
-#: One entry, because the window has one project open and a report reads its
-#: symbols several times over.
-_SYMBOLS: dict[Path, tuple[tuple[int, int], SymbolTable]] = {}
-
-
-def _symbols(project: Project) -> SymbolTable:
-    """``project``'s own build's symbol file, parsed.
-
-    **Remembered against the file's own stamp**, and that is the whole of the
-    invalidation rule: size and modification time, the same trade
-    :func:`_fingerprint` and the reconcile make, so a symbol file replaced by
-    anything at all -- this build, another process, a hand copy -- is read
-    again. Nothing here rests on who wrote it.
-
-    Worth remembering because the file is ninety thousand lines and a fifth
-    of a second to parse, while the ``stat`` that checks it is three
-    milliseconds; and worth checking for exactly that reason, which is the
-    opposite of the trade a fragment makes
-    (:func:`smw_tools.asm_room.tree_text`), where the ``stat`` is most of the
-    read. Every report that prices a fragment asks for this -- the Source
-    Files listing, the memory map, a feature switch -- and each of them asked
-    more than once.
-
-    Nothing outside may write into the table it hands back; every reader here
-    only looks labels up in it.
-    """
-    path = symbol_file(project)
-    try:
-        found = path.stat()
-    except OSError as error:
-        raise BuildError(f"{path} is missing -- build the project first") from error
-    stamp = (found.st_size, found.st_mtime_ns)
-    held = _SYMBOLS.get(path)
-    if held is None or held[0] != stamp:
-        held = _SYMBOLS[path] = (stamp, load_symbols(path))
-    return held[1]
-
-
-def built_symbols(project: Project) -> SymbolTable | None:
-    """``project``'s build's symbols, or ``None`` where there are none to read.
-
-    :func:`_symbols` for a caller that is writing a *report* rather than
-    pricing a save: a project that has never been built, or whose symbol file
-    will not parse, is an ordinary state there and the half of the report that
-    needs no symbols is still worth showing.
-    """
-    try:
-        return _symbols(project)
-    except (BuildError, OSError, ValueError):
-        return None
-
-
-def role_addresses(project: Project) -> dict[str, int] | None:
-    """Every :mod:`~smw_tools.rom_tables` role, where ``project``'s own build
-    put it -- or ``None`` when the project has no symbol file to ask.
-
-    Resolved from the symbol file rather than read from the declared literals,
-    because the literals describe a cartridge nobody edited and this one is not
-    necessarily it: a table that grew pushed the ones after it, or a patch
-    relocated one, and either way the assembler is the record of where they
-    ended up. **This is the primary answer**, not a correction to the
-    declarations -- see :func:`_verify_roles`.
-
-    ``None`` means the caller reads through the declarations, which is exactly
-    as right as it was before the project was built -- and :func:`build` writes
-    a symbol file every time, so an open project answers with the real thing.
-    """
-    if not symbol_file(project).is_file():
-        return None
-    try:
-        return rom_tables.resolved(project.cartridge_base.tables, _symbols(project))
-    except rom_tables.RomTableError as error:
-        raise BuildError(str(error)) from error
-    except features.FeatureError as error:
-        raise BuildError(str(error)) from error
-
-
-def role_counts(project: Project) -> dict[str, int] | None:
-    """How many entries each growable table holds on ``project``'s own build,
-    by role -- or ``None`` when the project has no symbol file to ask.
-
-    The count of a table whose scan bound is the table's own length
-    (:attr:`smw_tools.asm_regions.FixedTables.growable`) is declared nowhere:
-    a save that grew it wrote more rows and the next assemble scanned them.
-    So it is read the way :func:`role_addresses` reads a moved table's
-    address -- off the distance between the build's own labels
-    (:func:`smw_tools.asm_regions.measured_counts`) -- and handed to the same
-    places: :meth:`~shiny_mushroom.addresses.Addresses.for_base`, so the
-    capture reads every row the cartridge holds, and
-    :meth:`~shiny_mushroom.overworld.MapShape.of`, so the document is checked
-    against what it was built as.
-
-    Only the growable regions' roles are answered; every other table's count
-    is the format's, which the registry already declares.
-    """
-    if not symbol_file(project).is_file():
-        return None
-    base = project.cartridge_base
-    symbols = _symbols(project)
-    counts: dict[str, int] = {}
-    try:
-        for region in asm_regions.regions(base).values():
-            if region.growable:
-                counts.update(asm_regions.measured_counts(region, symbols, base))
-    except asm_codec.AsmRegionError as error:
-        raise BuildError(str(error)) from error
-    return counts
-
-
 def _verify_roles(project: Project) -> None:
     """Refuse a build whose tables cannot be resolved. Not one that moved them.
 
@@ -591,12 +620,12 @@ def _verify_roles(project: Project) -> None:
     and renders wrong three subsystems away. :func:`~smw_tools.rom_tables.resolved`
     is what says so, by name.
     """
-    base = features.applied(
-        rom_base(project.base_id), features_wanted(project), project.rom_size_id
-    )
     try:
+        base = features.applied(
+            rom_base(project.base_id), features_wanted(project), project.rom_size_id
+        )
         rom_tables.resolved(base.tables, _symbols(project))
-    except rom_tables.RomTableError as error:
+    except (rom_tables.RomTableError, features.FeatureError) as error:
         raise BuildError(str(error)) from error
 
 
@@ -647,21 +676,6 @@ def _state_file(project: Project) -> Path:
     return project.root / OUTPUT_DIR / BUILD_STATE
 
 
-def _state(project: Project) -> dict:
-    """What the last build recorded, or nothing at all.
-
-    Nothing is not an error: a project built before a field existed, or not
-    built at all, answers the same way -- with whatever each reader's own
-    fallback is. This is the record of the *cartridge*, so a missing entry is
-    always "the stock answer", never "unknown".
-    """
-    try:
-        held = json.loads(_state_file(project).read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return held if isinstance(held, dict) else {}
-
-
 def _current(project: Project, fingerprint: str) -> bool:
     """Whether the ROM on disk was built from exactly these inputs.
 
@@ -680,7 +694,7 @@ def _current(project: Project, fingerprint: str) -> bool:
     question is asked of the whole set rather than of the part that is not --
     one list is the honest description of what the cartridge would be.
     """
-    state = _state(project)
+    state = project.build_state
     return bool(
         state
         and state.get("base", DEFAULT_BASE) == project.base_id
@@ -689,6 +703,7 @@ def _current(project: Project, fingerprint: str) -> bool:
         and _recorded_features(state) == features_wanted(project)
         and state.get("graphics_banks") == graphics_banks_wanted(project)
         and state.get("music_banks") == music_banks_wanted(project)
+        and state.get("level_stream_banks") == level_stream_banks_wanted(project)
         and state.get("fingerprint") == fingerprint
     )
 
@@ -702,7 +717,9 @@ def _recorded_features(state: dict) -> tuple[str, ...]:
     return tuple(dict.fromkeys(str(entry) for entry in held))
 
 
-def _record(project: Project, fingerprint: str) -> None:
+def _record(
+    project: Project, fingerprint: str, stream_banks: int | None = None
+) -> None:
     # The features go in beside the base: they are as much what the cartridge
     # *is* as the base is, and the only record of it -- a built ROM does not
     # say what was patched into it, and a switched one is a define that left
@@ -714,12 +731,18 @@ def _record(project: Project, fingerprint: str) -> None:
         "features": list(features_wanted(project)),
         "graphics_banks": graphics_banks_wanted(project),
         "music_banks": music_banks_wanted(project),
+        # The count the build used, which a retry may have raised past the
+        # one priced (:func:`build`).
+        "level_stream_banks": stream_banks,
         "fingerprint": fingerprint,
     }
-    _state_file(project).write_text(json.dumps(state, indent=2) + "\n", "utf-8")
-    # Not a write into the project folder proper, so the write count that
-    # invalidates what a project remembers does not move for it -- and this
-    # is the file `Project.features` reads.
+    # Atomic, like every other file the project writes: a truncated state
+    # file reads as empty, and an empty one makes the cartridge read through
+    # the base's stock declarations rather than the features it was built with.
+    _write_atomic(_state_file(project), json.dumps(state, indent=2) + "\n")
+    # The atomic writer steps the write count, but this is not a write into
+    # the project folder proper -- said explicitly, since this is the file
+    # `Project.build_state` reads.
     forget_readings()
 
 
@@ -767,9 +790,22 @@ def merge(
     # The overlay last and over everything, because that is what "laid over"
     # means -- and its own contents are part of the fingerprint, so a save is a
     # reason to rebuild even though the disassembly has not moved.
+    if project.graphics_managed:
+        # A stock file's format is its raw length, which a tile editor can
+        # change behind the editor's back: the formats fragment is derived
+        # again here, before the overlay is laid over the tree.
+        try:
+            project.sync_graphics_fragments()
+        except ProjectError as error:
+            raise BuildError(str(error)) from error
     overlaid = _apply(project, tree)
     _compile_raw(project, tree)
-    _derive_level_graphics(project, tree)
+    problems = (
+        _derive_level_graphics(project, tree)
+        + _derive_safe_levels(project, tree)
+        + _level_tile_problems(project)
+        + _derive_level_animations(project, tree)
+    )
     _derive_code(project, tree)
     # After the reconcile put the stock hook and switch back: the patches are
     # compiled into the tree the way the raw resources are, and toggling one
@@ -780,6 +816,7 @@ def merge(
         tree=tree,
         assets=tree / ASSETS_NAME,
         fingerprint=_fingerprint(stamps, overlaid, applied),
+        problems=problems,
     )
 
 
@@ -811,9 +848,16 @@ def _compile_raw(project: Project, tree: Path) -> None:
     (:func:`smw_tools.graphics_memory.asset_relative`).
     """
     known = project.packed_resources()
+    managed = project.graphics_managed
     for relative in project.raw_edits():
         resource = known[relative]
         raw = (project.overlay / RAW_NAME / relative).read_bytes()
+        if resource.is_wide(raw) and not managed:
+            raise BuildError(
+                f"{relative.name} is 4bpp, and without Growable graphics the "
+                f"cartridge loads the game's own files as 3bpp: turn the feature "
+                f"on under Project > Features, or convert the file back to 3bpp"
+            )
         destination = tree / resource.root / resource.relative
         baseline = destination.read_bytes() if destination.is_file() else None
         compiled = resource.encode(raw, baseline)
@@ -824,7 +868,7 @@ def _compile_raw(project: Project, tree: Path) -> None:
         destination.write_bytes(compiled)
 
 
-def _derive_level_graphics(project: Project, tree: Path) -> None:
+def _derive_level_graphics(project: Project, tree: Path) -> tuple[str, ...]:
     """Write the per-level graphics fragment the containers imply into the
     merged tree, over whatever the checkout or the overlay put there.
 
@@ -841,13 +885,22 @@ def _derive_level_graphics(project: Project, tree: Path) -> None:
     comment and no line -- put back where the overlay had laid one over it.
     The levels are resolved through the project rather than the tree, since
     the tree's banks do not define the containers a project adds.
+
+    What comes back is every slot a row names that the cartridge will not
+    load as written -- a file the project has not got, or one of a shape the
+    slot cannot take (:func:`shiny_mushroom.level_graphics.unloadable`) --
+    which the cartridge loads as the tileset's -- and a BG2 or BG3 file in a
+    level mode that is never laid out compactly, which it does not load.
     """
     game = tree / project.base.name
     files = {
         level: game / where.layer1.relative_to(project.base)
         for level, where in project.level_map().items()
     }
-    text = fragment_from_containers(game, project.target.romid, files)
+    rows = rows_from_containers(files)
+    modes = modes_from_containers({level: files[level] for level in rows})
+    problems = tuple(str(one) for one in unloadable(project, rows, modes))
+    text = derived_fragment(rows)
     destination = game / LEVEL_GRAPHICS_FRAGMENT
     shipped = project.base / LEVEL_GRAPHICS_FRAGMENT
     # Unlinked first either way: the reconcile may have left a hard link to
@@ -857,9 +910,127 @@ def _derive_level_graphics(project: Project, tree: Path) -> None:
     if text is None:
         if shipped.is_file():
             _link_or_copy(str(shipped), str(destination))
-        return
+        return problems
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(text, encoding="utf-8", newline="\n")
+    return problems
+
+
+def _derive_level_animations(project: Project, tree: Path) -> tuple[str, ...]:
+    """Write the level animations' fragment, index and bank blobs the
+    containers and the project file imply into the merged tree, where the
+    next build has the feature, and say every problem: a table not
+    converted, a slot or frame left out, a level past the VBlank budget
+    (:func:`shiny_mushroom.level_animations.compile_project`). The
+    shipped fragment and index stand where it is off."""
+    from shiny_mushroom import level_animations
+
+    if level_animations.FEATURE not in features_wanted(project):
+        return ()
+    try:
+        return level_animations.derive(project, tree / project.base.name)
+    except (ProjectError, OSError, ValueError) as error:
+        raise BuildError(f"the level animations cannot be compiled: {error}") from error
+
+
+def level_stream_problems(
+    project: Project,
+) -> dict[Path, tuple[Container, tuple[str, ...]]]:
+    """What each level container the next build assembles holds that the
+    cartridge :func:`features_wanted` describes cannot run, by the
+    container's path in the base tree, with the container as it is built.
+
+    Each region is checked against **its own readers**: a container's
+    Layer 1 region against the levels whose Layer 1 pointer names it, its
+    sprite list against those whose sprite pointer does, and its Layer 2
+    region against those whose Layer 2 pointer does -- each reader with its
+    own mode, tileset and dimensions byte, so a region several levels share
+    is made safe for every one of them
+    (:func:`shiny_mushroom.level_streams.safe_region`). A label the project
+    deleted inserts the empty level, so its stream is read by nobody. A
+    container the cartridge runs whole is not listed."""
+    cart = Cartridge.of(features_wanted(project))
+    sized = cart.level_dimensions and project.has_level_dimensions
+    deleted = set(project.deleted_level_labels())
+    readers: dict[tuple[Path, int], list[Reader]] = {}
+    payloads: dict[Path, Container | None] = {}
+
+    def container(path: Path) -> Container | None:
+        if path not in payloads:
+            try:
+                payloads[path] = Container.read(project.source(path).read_bytes())
+            except (MwlError, OSError):
+                payloads[path] = None
+        return payloads[path]
+
+    for level, where in project.level_map().items():
+        held = container(where.layer1)
+        if held is None:
+            continue
+        try:
+            layer1_label, sprite_label = project.level_labels(level)
+        except (LevelPointersError, ProjectError, OSError, ValueError):
+            layer1_label = sprite_label = ""
+        dimension = project.level_dimensions(level)[0] if sized else 0
+        reader = Reader.of(held.payload(LAYER1)[:HEADER_SIZE], dimension)
+        if layer1_label not in deleted:
+            readers.setdefault((where.layer1, LAYER1), []).append(reader)
+        if sprite_label not in deleted:
+            readers.setdefault((where.sprites, SPRITES), []).append(reader)
+        try:
+            layer2 = project.layer2_file(level)
+        except (Layer2TableError, ProjectError, OSError, ValueError):
+            continue
+        try:
+            label = undecorated(project.layer2_table().entry(level).label)
+        except (Layer2TableError, ProjectError, OSError, ValueError):
+            label = ""
+        if layer2 is not None and label not in deleted:
+            readers.setdefault((layer2, LAYER2), []).append(reader)
+    out: dict[Path, tuple[Container, tuple[str, ...]]] = {}
+    for (path, region), reading in sorted(readers.items()):
+        held = container(path)
+        if held is None or (region == LAYER2 and held.layer2_is_background):
+            continue
+        built, said = out.get(path, (held, ()))
+        safe = safe_region(region, built.payload(region), cart, reading)
+        if safe.payload != built.payload(region):
+            built = built.replacing(region, safe.payload)
+        said += tuple(one for one in safe.problems if one not in said)
+        if built != held:
+            out[path] = (built, said)
+    return out
+
+
+def _derive_safe_levels(project: Project, tree: Path) -> tuple[str, ...]:
+    """Write every level container the next build's cartridge cannot run
+    whole into the merged tree with what it cannot run taken out
+    (:func:`level_stream_problems`), and say what was taken -- the level
+    loads without those records rather than taking the machine down
+    partway through its load. The overlay's own copy is left as it is, so
+    switching on the feature a record needs brings it back."""
+    said = []
+    game = tree / project.base.name
+    for path, (safe, problems) in level_stream_problems(project).items():
+        destination = game / path.relative_to(project.base)
+        # The reconcile may have left a hard link to the overlay's own file.
+        destination.unlink(missing_ok=True)
+        destination.write_bytes(safe.write())
+        said += [f"{path.stem}: {one}" for one in problems]
+    return tuple(said)
+
+
+def _level_tile_problems(project: Project) -> tuple[str, ...]:
+    """What the levels' direct-tile records place that the cartridge draws
+    otherwise (:func:`shiny_mushroom.placed_tiles.level_tile_problems`): the
+    records are built as they are, and these are said with the build."""
+    from shiny_mushroom.placed_tiles import level_tile_problems
+
+    try:
+        found = level_tile_problems(project)
+    except (ProjectError, OSError, ValueError):
+        return ()
+    return tuple(f"{path.stem}: {one}" for path, said in found.items() for one in said)
 
 
 def _derive_code(project: Project, tree: Path) -> None:
@@ -1138,12 +1309,100 @@ def _patches_fit(project: Project) -> None:
     needy = [
         patch.name
         for patch in asm_patches.enabled_patches(project)
-        if asm_patches.uses_freespace(patch.source)
+        if uses_freespace(patch.source)
     ]
     if needy:
         raise BuildError(
             f"{', '.join(needy)} claim(s) freespace; the stock cartridge has "
             f"none -- choose a larger size under ROM Size"
+        )
+
+
+def _features_resolve(project: Project) -> None:
+    """Refuse a build whose feature set cannot describe a cartridge, before
+    the assembler is run over it.
+
+    The set is what :func:`features_wanted` collects, and the half of it a
+    patch claims arrives unchecked: a ``.json`` sibling is a hand-editable
+    file, and :func:`shiny_mushroom.patches.add_patch` reads its ids
+    leniently. An id nothing declares, or a pair no cartridge can carry,
+    would otherwise fail :func:`_verify_roles` after the assembly it took
+    half a minute to run -- the same refusal, made where nothing has been
+    spent yet, and naming the patch that made the claim.
+    """
+    for patch in asm_patches.enabled_patches(project):
+        for feature_id in patch.provides:
+            if feature_id not in features.FEATURES:
+                raise BuildError(
+                    f"the patch {patch.name} claims the feature {feature_id!r}, "
+                    f"which this build does not declare"
+                )
+    try:
+        features.applied(
+            rom_base(project.base_id), features_wanted(project), project.rom_size_id
+        )
+    except features.FeatureError as error:
+        raise BuildError(str(error)) from error
+
+
+def _layer2_entries_defined(project: Project) -> None:
+    """Refuse a build whose Layer 2 table names an added file's Layer 2 the
+    build does not insert
+    (:meth:`~shiny_mushroom.project.Project.undefined_layer2_entries`),
+    before the assembler is run over it -- asar would say only "undefined
+    label", and not which level or why."""
+    try:
+        undefined = project.undefined_layer2_entries()
+    except (ProjectError, OSError, Layer2TableError) as error:
+        raise BuildError(
+            f"the Layer 2 pointer table cannot be read: {error}"
+        ) from error
+    if not undefined:
+        return
+    by_label: dict[str, list[int]] = {}
+    for level, label in undefined.items():
+        by_label.setdefault(label, []).append(level)
+    custom_tiles_on = features.CUSTOM_TILES.id in features_wanted(project)
+    said = []
+    for label, numbers in sorted(by_label.items()):
+        listed = ", ".join(hexnum(level, 3) for level in numbers)
+        why = (
+            "a paged background is drawn by the custom tiles, which this build "
+            "leaves out"
+            if label.startswith(ADDED_BACKGROUND_PREFIX) and not custom_tiles_on
+            else "the file holds no such Layer 2 now"
+        )
+        said.append(
+            f"{listed} {'point' if len(numbers) > 1 else 'points'} at {label}: {why}"
+        )
+    raise BuildError(
+        "a level's Layer 2 names what the build does not insert -- "
+        + "; ".join(said)
+        + ". Point each at another Layer 2 first"
+    )
+
+
+def _reservations_fit(project: Project) -> None:
+    """Refuse a build whose growable banks -- the graphics, the music, the
+    custom tiles, the animations and the level streams -- do not all exist in
+    the project's cartridge, before the assembler is run over it.
+
+    :func:`build` grows the cartridge first, so this is the backstop for a
+    caller that did not: the same sentence the editor would have given,
+    where the assembler would refuse one bank's reservation half a minute
+    later.
+    """
+    try:
+        wanted = project.cartridge_needed()
+    except ProjectError as error:
+        raise BuildError(str(error)) from error
+    if ROM_SIZES[wanted].size > project.rom_size.size:
+        raise BuildError(
+            f"the graphics, music, custom tiles, animation and level streams' banks "
+            f"this project reserves need a {ROM_SIZES[wanted].label} cartridge, and "
+            f"it builds a "
+            f"{project.rom_size.label} one. Choose {ROM_SIZES[wanted].label} or "
+            f"larger under Project > ROM Size."
         )
 
 
@@ -1221,7 +1480,7 @@ def _apply_music_runtime(
     work = rom.parent / ".music-runtime"
     shutil.rmtree(work, ignore_errors=True)
     try:
-        music_tools.apply_patch(
+        music_patch.apply_patch(
             patch, rom, load_symbols(symbol_file(project)), asar_binary(), work
         )
     except music_tools.MusicError as error:

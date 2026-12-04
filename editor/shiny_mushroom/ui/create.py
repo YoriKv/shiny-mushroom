@@ -22,8 +22,9 @@ never reach the other -- so that is the division the format itself makes. The
 screen exit sits with the objects because that is what it is, rather than in a
 tab of its own.
 
-The third is the **Layer 2 background**, which is no catalogue at all: a page
-of Map16 blocks offered by :mod:`shiny_mushroom.ui.level_palette`, shown in
+The third is the **Layer 2 background**, which is no catalogue at all: a Map16
+page's Map16 tiles offered by the level's tile palette
+(:mod:`shiny_mushroom.ui.level_tile_palette`), shown in
 place of the searchable list. It is here rather than in a panel of its own
 because it answers the same question the other two do -- what can I put into
 this level -- and because two panels taking turns in one spot is a spot whose
@@ -44,13 +45,12 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QImage
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -63,7 +63,8 @@ from PySide6.QtWidgets import (
 from shiny_mushroom.catalog import ART_LABELS, Art, CatalogKey, Entry, Stream
 from shiny_mushroom.ui.custom_tiles_page import NO_FEATURE, CustomTilesPage
 from shiny_mushroom.ui.hover_preview import REST_MS, HoverPreview
-from shiny_mushroom.ui.level_palette import NO_LAYER2, LevelPalette
+from shiny_mushroom.ui.level_tile_palette import NO_LAYER2, LevelTilePalette
+from shiny_mushroom.ui.offer_page import OfferPage, clear_picked
 from shiny_mushroom.ui.tips import wrap_tip
 
 #: The tabs, in order, as ``(label, stream)``. A tuple rather than the
@@ -99,7 +100,7 @@ TABS: tuple[tuple[str, Stream | None], ...] = (
 #: :meth:`CreatePanel.offer_layer2`.
 LAYER2_TAB = 3
 
-#: The second tab: a Map16 page's blocks, placed on Layer 1 as Lunar Magic's
+#: The second tab: a Map16 page's Map16 tiles, placed on Layer 1 as Lunar Magic's
 #: direct-tile objects (:mod:`shiny_mushroom.ui.custom_tiles_page`). Its
 #: page is the panel's third; it places in the records' mode, so its entries
 #: arm exactly as the catalogue's do.
@@ -150,20 +151,47 @@ NO_MATCHES = "  Nothing matches."
 HIDDEN = "  {count} hidden -- no graphics for them here."
 
 
-class CreatePanel(QWidget):
+class _ShiftClick(QObject):
+    """Shift+click on a catalogue row asks for its uses instead of arming it,
+    where the panel offers that (:meth:`CreatePanel.set_finds_uses`).
+
+    The press is eaten, and the release that follows it, so the list neither
+    selects the row nor emits the click that arms it. Anything not offered is
+    left alone and is a plain click.
+    """
+
+    def __init__(self, panel: CreatePanel) -> None:
+        super().__init__(panel)
+        self._panel = panel
+        self._eating = False
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: ANN001, N802 - Qt override
+        kind = event.type()
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            shifted = event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            if event.button() == Qt.MouseButton.LeftButton and shifted:
+                entry = self._panel.offers_find_uses_at(event.position().toPoint())
+                if entry is not None:
+                    self._eating = True
+                    self._panel.find_uses_wanted.emit(entry)
+                    return True
+        elif kind == QEvent.Type.MouseButtonRelease and self._eating:
+            self._eating = False
+            return True
+        return False
+
+
+class CreatePanel(OfferPage):
     """What can be put into the level: a searchable catalogue per record
-    stream, and the Layer 2 background's page of blocks.
+    stream, and the Layer 2 background's tile palette.
 
     Emits :attr:`armed` with the :class:`~shiny_mushroom.catalog.Entry` that was
     picked. It does not place it, does not touch the document, and does not know
     that a canvas exists: what an armed entry *becomes* is :meth:`Entry.at`'s
-    answer, and where it goes is a click on the picture. The background's page
-    is :attr:`layer2` and says the same thing on its own signal, because what it
-    offers is a block number and not an entry.
+    answer, and where it goes is a click on the picture. The background's tile
+    palette is :attr:`layer2` and says the same thing on its own signal, because
+    what it offers is a Map16 number and not an entry.
     """
-
-    #: An entry was picked: put this in hand. Carries the ``Entry``.
-    armed = Signal(object)
 
     #: A tab belonging to a different editing mode was opened. Carries that
     #: mode as the level bar's Editing row index -- 0 for the records, 1 for
@@ -177,6 +205,11 @@ class CreatePanel(QWidget):
     #: business -- the panel only says which row is being looked at, and says it
     #: once per row rather than once per mouse event.
     wants_preview = Signal(object)
+
+    #: Shift+click on a catalogue row: search the project for that entry's
+    #: uses. Carries the ``Entry``. Only where :meth:`set_finds_uses` has said
+    #: a search would be answered, and never on the Layer 2 tab.
+    find_uses_wanted = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -204,7 +237,7 @@ class CreatePanel(QWidget):
         #: object is and what a panel with no cartridge behind it should show.
         self._art: dict[CatalogKey, Art] = {}
         self._hidden = 0
-        self._armed: Entry | None = None
+
         #: A picture of each entry, by :attr:`Entry.key`. Rendered where the
         #: level's own memories could answer for it and simply absent otherwise
         #: -- an entry with no render gets no popup rather than an empty frame.
@@ -286,9 +319,8 @@ class CreatePanel(QWidget):
         # Enter and a double click both mean "this one" as well, and arming is
         # idempotent, so the two paths cannot fight over a single row.
         self._list.itemActivated.connect(self._picked)
-
-        self._hint = QLabel()
-        self._hint.setWordWrap(True)
+        self._finds_uses = False
+        self._list.viewport().installEventFilter(_ShiftClick(self))
 
         catalogue = QWidget()
         page = QVBoxLayout(catalogue)
@@ -298,10 +330,10 @@ class CreatePanel(QWidget):
         page.addWidget(self._list, 1)
         page.addWidget(self._hint)
 
-        #: The background's page of blocks -- the level's third placeable
+        #: The background's tile palette -- the level's third placeable
         #: thing, and the one the window reads and fills directly.
-        self.layer2 = LevelPalette()
-        #: A Map16 page's blocks as direct-tile objects -- the fourth, filled
+        self.layer2 = LevelTilePalette()
+        #: A Map16 page's Map16 tiles as direct-tile objects -- the fourth, filled
         #: by the window the same way, and armed as an entry.
         self.custom = CustomTilesPage()
         self.custom.armed.connect(self._custom_armed)
@@ -329,7 +361,7 @@ class CreatePanel(QWidget):
     @property
     def stream(self) -> Stream | None:
         """Which record stream's tab is open, or ``None`` on a Layer 2 tab that
-        is offering a tilemap's blocks and so has no stream to be.
+        is offering a tilemap's Map16 tiles and so has no stream to be.
 
         The Layer 2 tab answers :attr:`~shiny_mushroom.catalog.Stream.OBJECT`
         on a level whose Layer 2 is an object stream: it is the same catalogue,
@@ -372,12 +404,7 @@ class CreatePanel(QWidget):
     @property
     def armed_entry(self) -> Entry | None:
         """What is in hand, or ``None`` when nothing is."""
-        return self._armed
-
-    @property
-    def hint(self) -> str:
-        """What the hint line says. The panel's own state, for tests."""
-        return self._hint.text()
+        return self._held
 
     def show_tab(self, stream: Stream | None) -> None:
         """Open a particular stream's tab -- ``None`` for the Layer 2 one,
@@ -438,8 +465,8 @@ class CreatePanel(QWidget):
         """Arm or grey the Layer 2 tab, and say which page it opens.
 
         ``records`` is the alternate pathway: the level's Layer 2 is an object
-        stream, so the tab offers the object catalogue rather than a page of
-        background blocks. Greyed only when the level has neither -- a Layer 2
+        stream, so the tab offers the object catalogue rather than the
+        background's Map16 tiles. Greyed only when the level has neither -- a Layer 2
         background this editor could not read.
         """
         self._layer2_records = records
@@ -491,7 +518,7 @@ class CreatePanel(QWidget):
     def _custom_armed(self, entry: Entry) -> None:
         """The Custom Tiles page armed an entry: it is the panel's hand now,
         said on the one signal every placement arrives on."""
-        self._armed = entry
+        self._held = entry
         self._list.clearSelection()
         self.armed.emit(entry)
 
@@ -573,39 +600,18 @@ class CreatePanel(QWidget):
 
     # -- what is in hand ----------------------------------------------------
 
-    def arm(self, entry: Entry | None) -> None:
-        """Put ``entry`` in hand, or ``None`` to put down what is there.
-
-        Idempotent, which is what lets a double click and a press of Enter both
-        arrive at the same row without the second one undoing the first.
-        """
-        if entry == self._armed:
-            return
-        self._armed = entry
-        self._show_state()
-        if entry is not None:
-            self.armed.emit(entry)
-
     def rearm(self, entry: Entry) -> None:
         """Hold ``entry`` in place of what is in hand, **without saying so**:
         the same row, its placement reshaped by the keys. The window did
         the reshaping and already knows; the row stays highlighted."""
-        self._armed = entry
+        self._held = entry
         self._show_state()
 
-    def disarm(self) -> None:
-        """Put down what is in hand, **without saying so**.
-
-        What the window calls once a placement has been made or cancelled: it
-        already knows, and an :attr:`armed` round trip back into it would be the
-        panel telling it what it had just decided. The row is unhighlighted here,
-        because the highlight is the panel's own way of saying what is in hand.
-        """
-        self._armed = None
-        self._list.clearSelection()
-        self._list.setCurrentItem(None)
+    def _clear_selection(self) -> None:
+        """The row is unhighlighted, because the highlight is the panel's own
+        way of saying what is in hand -- and the Custom Tiles page's with it."""
+        clear_picked(self._list)
         self.custom.disarm()
-        self._show_state()
 
     def focus_search(self) -> None:
         """Put the keyboard in the search box, with what is there selected.
@@ -642,7 +648,7 @@ class CreatePanel(QWidget):
         """
         stream = self.stream
         if stream is None:
-            # The background's page is not filled from a catalogue, and the
+            # The background's tile palette is not filled from a catalogue, and the
             # filters above the list are not on screen to have moved.
             return
         entries = self._catalog[stream]
@@ -668,7 +674,7 @@ class CreatePanel(QWidget):
             self._list.addItem(self._row(entry, art))
             # By key: what is in hand may carry a picked-up record's
             # properties, and it is still this row.
-            if self._armed is not None and entry.key == self._armed.key:
+            if self._held is not None and entry.key == self._held.key:
                 self._list.setCurrentItem(self._list.item(self._list.count() - 1))
         self._show_state()
 
@@ -720,6 +726,25 @@ class CreatePanel(QWidget):
             # sight, so the box and the list cannot disagree about what is being
             # filtered.
             self._categories[self.stream] = ""
+
+    def set_finds_uses(self, on: bool) -> None:
+        """Whether a Shift+click on a row would be answered by a search -- the
+        window's to say, since it holds the index and the mode."""
+        self._finds_uses = on
+
+    def offers_find_uses_at(self, point: QPoint) -> Entry | None:
+        """The entry a Shift+click at ``point`` on the list would search for,
+        or ``None`` where it is a plain click.
+
+        Not on the Layer 2 tab: its rows place into the Layer 2 stream, which
+        the search does not hold, so a search there would answer for the
+        wrong layer.
+        """
+        if not self._finds_uses or self._tabs.currentIndex() == LAYER2_TAB:
+            return None
+        item = self._list.itemAt(point)
+        entry = None if item is None else item.data(Qt.ItemDataRole.UserRole)
+        return entry if isinstance(entry, Entry) else None
 
     def _picked(self, item: QListWidgetItem) -> None:
         self.arm(item.data(Qt.ItemDataRole.UserRole))
@@ -835,15 +860,12 @@ class CreatePanel(QWidget):
         self._hide_preview()
         super().hideEvent(event)
 
-    def _show_state(self) -> None:
-        """Put what is in hand, or what is missing, on the hint line."""
+    def _hint_text(self) -> str:
         if not any(self._catalog.values()):
-            self._hint.setText(NO_LEVEL)
-            return
-        if self._armed is None:
+            return NO_LEVEL
+        if self._held is None:
             note = "" if self._list.count() else NO_MATCHES
             if self._hidden:
                 note += HIDDEN.format(count=self._hidden)
-            self._hint.setText(NOTHING_ARMED + note)
-            return
-        self._hint.setText(ARMED.format(what=self._armed.label))
+            return NOTHING_ARMED + note
+        return ARMED.format(what=self._held.label)

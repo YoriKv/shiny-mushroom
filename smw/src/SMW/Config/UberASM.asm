@@ -68,7 +68,6 @@ if !Define_SMW_UberASM == !TRUE
 ; The library, in the level bank with the code that calls it.
 SMW_UberASM_Library:
 	incsrc "code/uberasm/lib.asm"
-	assert (pc()>>$10) == !Define_SMW_LevelBank, "A library file left the level bank: an org into the game needs a pushpc/pullpc bracket around it, or the rest of the file assembles over the game. Check code/uberasm/lib/."
-	assert pc() <= !Loc_SMW_LevelBank_RunEnd, "The shared library has outgrown the level bank: less fits in it than the editor was told. Check code/uberasm/lib/."
+	%SMW_AssertCodeInBank(!Define_SMW_LevelBank, !Loc_SMW_LevelBank_RunEnd, level, "A library file", "The shared library", code/uberasm/lib/)
 endif
 endmacro

@@ -1,7 +1,7 @@
 """The world map's pixels, behind the mode.
 
 One place that owns the RGB buffers and the ``QImage`` made of them, with two
-verbs per buffer: render the whole map, or patch a handful of cells. The mode
+verbs per buffer: render the whole map, or repaint a handful of cells. The mode
 decides *what* to draw -- which document, which cells changed -- and this
 holds the result, which is what keeps the picture bookkeeping out of the
 gesture machine.
@@ -9,7 +9,7 @@ gesture machine.
 There are two buffers: the **base** map as the document draws it, and the
 **events** twin with every event replayed over it. :meth:`show_events` picks
 which one :attr:`image` answers with, so the toggle costs nothing once both
-are drawn; the mode keeps whichever exists patched as edits land.
+are drawn; the mode keeps whichever exists repainted as edits land.
 """
 
 from __future__ import annotations
@@ -18,14 +18,10 @@ from collections.abc import Iterable
 
 from PySide6.QtGui import QImage
 
-from shiny_mushroom.level import BLOCK, Blocks
-from shiny_mushroom.overworld import (
-    COLUMNS,
-    ROWS,
-    WorldPainters,
-    render_world,
-    world_runs,
-)
+from shiny_mushroom.level import Blocks
+from shiny_mushroom.level_geometry import BLOCK
+from shiny_mushroom.overworld_geometry import COLUMNS, ROWS
+from shiny_mushroom.overworld_render import WorldPainters, render_world, world_runs
 from shiny_mushroom.overworld_snapshot import OverworldSnapshot
 from shiny_mushroom.ui.render import pixels_to_image
 
@@ -64,7 +60,7 @@ class WorldPicture:
     def set_layers(self, layer1: bool, layer2: bool) -> None:
         """Which layers the next render draws.
 
-        Held here rather than passed per call so a patch can never disagree
+        Held here rather than passed per call so a repaint can never disagree
         with the render it lands on; the mode re-renders after changing them.
         """
         self._show_layer1 = layer1
@@ -134,7 +130,7 @@ class WorldPicture:
         )
         return self._event_image
 
-    def patch(
+    def repaint(
         self,
         snapshot: OverworldSnapshot,
         tiles: bytes,
@@ -146,7 +142,7 @@ class WorldPicture:
 
         The same inputs as :meth:`render`, so the mode speaks one vocabulary
         whichever verb it needs. ``None`` before a render, which is also the
-        honest answer: there is nothing to patch.
+        honest answer: there is nothing to repaint.
         """
         if self._image is None:
             return None
@@ -163,7 +159,7 @@ class WorldPicture:
         self._image = pixels_to_image(self._pixels, COLUMNS * BLOCK, ROWS * BLOCK)
         return self._image
 
-    def patch_events(
+    def repaint_events(
         self,
         snapshot: OverworldSnapshot,
         tiles: bytes,

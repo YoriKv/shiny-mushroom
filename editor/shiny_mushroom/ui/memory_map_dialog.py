@@ -34,11 +34,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPalette
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -60,8 +59,18 @@ from shiny_mushroom.memory_map import (
     MemoryMap,
     Segment,
 )
+from shiny_mushroom.ui.dialogs import close_box
+from shiny_mushroom.ui.scale_bar import (
+    BAR_HEIGHT,
+    BLUE,
+    GREEN,
+    ORANGE,
+    PURPLE,
+    ScaleBar,
+    ground,
+)
 from shiny_mushroom.ui.tables import note_ink
-from shiny_mushroom.ui.theme import blended
+from shiny_mushroom.ui.theme import blended, follow_theme
 from smw_tools.rom_sizes import bytes_label
 
 TITLE = "Memory Map"
@@ -89,10 +98,6 @@ UNMAPPED = (
     "switching addresses the cartridge."
 )
 
-#: How tall one bank's bar is, in device-independent pixels. Tall enough that
-#: the wash and the solid inside one segment read as two tones rather than as a
-#: hairline, short enough that sixteen of them are a page.
-BAR_HEIGHT = 26
 
 #: How tall the foot under the banks starts out: the legend, and room under
 #: it for a readout of three wrapped lines. A height the window keeps rather
@@ -100,30 +105,17 @@ BAR_HEIGHT = 26
 #: would otherwise shove every bank up and down under it.
 FOOT_HEIGHT = 96
 
-#: The narrowest a segment may be painted. Bank $00 has five runs of padding
-#: between them worth 119 bytes -- four thousandths of the bank, and a
-#: hairline at any honest scale. They are the point of the picture, so they
-#: get a mark wide enough to have a colour.
-MINIMUM_WIDTH = 3
 
 #: How far an editable segment's unused part is washed toward the surface
 #: behind it. Far enough to read as empty, near enough to keep its hue.
 WASH = 0.72
 
-#: How far the flat "other" tone sits from the surface it is drawn on. Enough
-#: to be a shape rather than a background, little enough that the coloured runs
-#: over it are the only things with a hue.
-OTHER_GREY = 0.22
-
-#: The hues, and the one rule behind them: what you can put bytes in is green,
-#: what already holds your bytes is coloured, and what is not yours is grey.
-#: Chosen to hold up against both the light and the dark surface, since the bar
-#: is painted on the window rather than over the game's own artwork.
+#: The hue of each kind of run that has one; ``other`` is the bar's ground.
 KIND_COLORS = {
-    LEVEL_DATA: QColor(0x3D, 0x7F, 0xC8),
-    DATA_TABLE: QColor(0xC2, 0x7B, 0x2E),
-    GRAPHICS: QColor(0x8E, 0x5B, 0xC4),
-    FREE: QColor(0x46, 0x9E, 0x5E),
+    LEVEL_DATA: BLUE,
+    DATA_TABLE: ORANGE,
+    GRAPHICS: PURPLE,
+    FREE: GREEN,
 }
 
 #: What each kind is called, in the legend and in the readout.
@@ -144,19 +136,10 @@ COUNTED = (
 
 
 def kind_color(kind: str, palette: QPalette) -> QColor:
-    """The solid colour one kind of run is painted in.
-
-    ``other`` is derived rather than written down: it is the *surface* seen
-    from a little way off, and a literal grey that reads right against the
-    light window is a smear against the dark one.
-    """
+    """The solid colour one kind of run is painted in."""
     if kind in KIND_COLORS:
         return KIND_COLORS[kind]
-    return blended(
-        palette.color(QPalette.ColorRole.WindowText),
-        palette.color(QPalette.ColorRole.Base),
-        OTHER_GREY,
-    )
+    return ground(palette)
 
 
 def wash(kind: str, palette: QPalette) -> QColor:
@@ -192,11 +175,9 @@ def spare_note(spare: int) -> str:
     return f"{spare:,} to spare"
 
 
-class BankBar(QWidget):
+class BankBar(ScaleBar):
     """One bank, painted to scale, with the run under the cursor pickable."""
 
-    #: A run was hovered, or ``None`` when the cursor left the bar.
-    hovered = Signal(object)
     #: A run was clicked.
     picked = Signal(object)
 
@@ -204,12 +185,6 @@ class BankBar(QWidget):
         super().__init__(parent)
         self.bank = bank
         self._selected: Segment | None = None
-        self.setMouseTracking(True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumHeight(BAR_HEIGHT)
-
-    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
-        return QSize(480, BAR_HEIGHT)
 
     def select(self, segment: Segment | None) -> None:
         """Outline ``segment``, or nothing. Given a run in another bank this
@@ -219,92 +194,51 @@ class BankBar(QWidget):
             self._selected = wanted
             self.update()
 
-    def segment_at(self, x: int) -> Segment | None:
-        """Which run a point along the bar is in.
+    def _extent(self) -> int:
+        return self.bank.size
 
-        Off the *address* rather than off the painted rectangles, so a segment
-        too narrow to have been drawn at its true width is still picked where
-        it really is -- the picture rounds, and this must not.
-        """
-        width = max(self.width(), 1)
-        offset = min(int(x * self.bank.size / width), self.bank.size - 1)
-        if offset < 0:
-            return None
-        seen = 0
-        for one in self.bank.segments:
-            seen += one.size
-            if offset < seen:
-                return one
-        return None
-
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt override
-        painter = QPainter(self)
-        palette = self.palette()
-        area = self.rect()
-
-        # The flat tone first, so every run the editor does not own is already
-        # painted and only the ones it does have to be placed.
-        painter.fillRect(area, kind_color(OTHER, palette))
-
-        for one, box in self._boxes(area):
-            if one.kind == OTHER:
-                continue
-            if one.spare is None or one.kind == FREE:
-                painter.fillRect(box, kind_color(one.kind, palette))
-                continue
-            # Whole run washed, used bytes solid over it: the same rectangle
-            # says how big the run is and how much of it is gone.
-            painter.fillRect(box, wash(one.kind, palette))
-            used = round(box.width() * min(one.used / max(one.size, 1), 1.0))
-            if used:
-                painter.fillRect(
-                    QRect(box.left(), box.top(), used, box.height()),
-                    kind_color(one.kind, palette),
-                )
-
-        if self._selected is not None:
-            self._outline(painter, palette)
-        painter.setPen(kind_color(OTHER, palette).darker(140))
-        painter.drawRect(area.adjusted(0, 0, -1, -1))
-
-    def _boxes(self, area: QRect) -> list[tuple[Segment, QRect]]:
-        """Every run and the rectangle it gets, in order.
-
-        Both edges are rounded from the same running offset, so neighbouring
-        runs share an edge exactly and the bar has no seams -- and a run that
-        rounds to nothing is widened to :data:`MINIMUM_WIDTH` rather than
-        dropped. Widening overlaps the next run by a pixel, which costs nothing:
-        the flat tone is painted underneath everything anyway, and a segment
-        that needed the widening was too small to have an inside.
-        """
-        made = []
+    def _spans(self) -> list[tuple[Segment, int, int]]:
+        """The bank's runs end to end: each starts where the one before it
+        stopped."""
+        spans = []
         offset = 0
         for one in self.bank.segments:
-            left = round(offset * area.width() / self.bank.size)
+            spans.append((one, offset, offset + one.size))
             offset += one.size
-            right = round(offset * area.width() / self.bank.size)
-            width = max(right - left, MINIMUM_WIDTH)
-            made.append((one, QRect(left, area.top(), width, area.height())))
-        return made
+        return spans
 
-    def _outline(self, painter: QPainter, palette: QPalette) -> None:
-        """Ring the selected run. Drawn last and over everything, because what
-        it has to be legible against is whatever it happens to sit on."""
+    def _describe(self, run: Segment) -> str:
+        return describe(run)
+
+    def _paint_run(
+        self, painter: QPainter, run: Segment, box: QRect, palette: QPalette
+    ) -> None:
+        if run.kind == OTHER:
+            return
+        if run.spare is None or run.kind == FREE:
+            painter.fillRect(box, kind_color(run.kind, palette))
+            return
+        # Whole run washed, used bytes solid over it: the same rectangle
+        # says how big the run is and how much of it is gone.
+        painter.fillRect(box, wash(run.kind, palette))
+        used = round(box.width() * min(run.used / max(run.size, 1), 1.0))
+        if used:
+            painter.fillRect(
+                QRect(box.left(), box.top(), used, box.height()),
+                kind_color(run.kind, palette),
+            )
+
+    def _paint_over(self, painter: QPainter, palette: QPalette) -> None:
+        """Ring the selected run. Drawn over every run, because what it has
+        to be legible against is whatever it happens to sit on."""
+        if self._selected is None:
+            return
         for one, box in self._boxes(self.rect()):
             if one is not self._selected:
                 continue
             painter.setPen(palette.color(QPalette.ColorRole.WindowText))
             painter.drawRect(box.adjusted(0, 0, -1, -1))
             return
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        found = self.segment_at(event.position().toPoint().x())
-        self.setToolTip(describe(found) if found is not None else "")
-        self.hovered.emit(found)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        self.hovered.emit(None)
-        super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         found = self.segment_at(event.position().toPoint().x())
@@ -335,6 +269,10 @@ class BudgetBar(QWidget):
         self._text = ""
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(height)
+        # Repainted on a theme change, for :class:`_Swatch`'s reason: the
+        # colours are derived here rather than held, so nothing about the
+        # widget is content Qt could notice going stale.
+        follow_theme(self, self.update)
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
         return QSize(240, self._height)
@@ -370,14 +308,6 @@ class BudgetBar(QWidget):
         painter.drawRect(area.adjusted(0, 0, -1, -1))
         painter.setPen(palette.color(QPalette.ColorRole.WindowText))
         painter.drawText(area, Qt.AlignmentFlag.AlignCenter, self._text)
-
-    def changeEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        """Repaint on a theme change, for :class:`_Swatch`'s reason: the
-        colours are derived here rather than held, so nothing about the widget
-        is content Qt could notice going stale."""
-        if event.type() == QEvent.Type.PaletteChange:
-            self.update()
-        super().changeEvent(event)
 
 
 class MemoryMapDialog(QDialog):
@@ -451,9 +381,7 @@ class MemoryMapDialog(QDialog):
         split.setSizes([560, FOOT_HEIGHT])
         layout.addWidget(split, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(close_box(self))
         self.resize(880, 720)
 
     def show_map(self, laid_out: MemoryMap) -> None:
@@ -537,34 +465,21 @@ class _Note(QLabel):
 
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
-        self._inking = False
         self._ink()
+        follow_theme(self, self._ink)
 
     def _ink(self) -> None:
         """Grey this label's ink against the *application's* colours.
 
-        Against the application's rather than its own, and guarded against
-        itself, because both ways round this eats its own tail: setting a
-        palette sends the widget a ``PaletteChange`` synchronously, and a
-        greying derived from the colour it just set would step toward the
-        surface every time until the text was the surface.
-        :class:`shiny_mushroom.ui.tables._Restyled` guards the same trap for
-        the same reason.
+        Against the application's rather than its own, because a greying
+        derived from the colour it just set would step toward the surface
+        every time until the text was the surface. Setting a palette sends the
+        widget a ``PaletteChange`` synchronously, which
+        :func:`~shiny_mushroom.ui.theme.follow_theme` does not answer twice.
         """
-        if self._inking:
-            return
-        self._inking = True
-        try:
-            palette = self.palette()
-            palette.setColor(QPalette.ColorRole.WindowText, note_ink())
-            self.setPalette(palette)
-        finally:
-            self._inking = False
-
-    def changeEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        if event.type() == QEvent.Type.PaletteChange:
-            self._ink()
-        super().changeEvent(event)
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.WindowText, note_ink())
+        self.setPalette(palette)
 
 
 class _Swatch(QWidget):
@@ -577,18 +492,14 @@ class _Swatch(QWidget):
         super().__init__(parent)
         self._kind = kind
         self.setFixedSize(self.SIDE, self.SIDE)
+        # Repainted when the theme moves. Asked for explicitly because the
+        # only thing this widget draws is a colour it derives itself: nothing
+        # about it is content Qt could notice going stale.
+        follow_theme(self, self.update)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt override
         painter = QPainter(self)
         painter.fillRect(self.rect(), kind_color(self._kind, self.palette()))
-
-    def changeEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        """Repaint when the theme moves. Asked for explicitly because the only
-        thing this widget draws is a colour it derives itself: nothing about it
-        is content Qt could notice going stale."""
-        if event.type() == QEvent.Type.PaletteChange:
-            self.update()
-        super().changeEvent(event)
 
 
 def _summary(laid_out: MemoryMap) -> str:

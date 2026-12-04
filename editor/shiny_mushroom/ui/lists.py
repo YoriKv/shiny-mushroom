@@ -26,7 +26,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QListView, QListWidget, QListWidgetItem
 
 from shiny_mushroom.ui.gestures import RightGrab
-from shiny_mushroom.ui.overlays import PLACING_COLOR
+from shiny_mushroom.ui.marks import PLACING_COLOR
 from shiny_mushroom.ui.ring import draw_ring
 
 
@@ -235,14 +235,6 @@ class TileGrid(RowScrollList):
         width = max(dx for _, dx, _ in entries) + 1
         height = max(dy for dy, _, _ in entries) + 1
         return [(dx, dy, number) for dy, dx, number in entries], width, height
-
-    def _region_within(
-        self, box: QRect
-    ) -> tuple[list[tuple[int, int, int]], int, int] | None:
-        """The grid cells ``box`` covers, as relative entries, or ``None``
-        where it covers none."""
-        covered = self._covered(box)
-        return self._region_of(covered) if covered else None
 
     def _items_rect(self, first: int, last: int) -> QRect:
         """The cells from item ``first`` to item ``last``, as drawn now."""

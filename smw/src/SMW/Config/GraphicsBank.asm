@@ -8,7 +8,7 @@ includeonce
 ;# (Config/LevelBank.asm) are each one bank, because each holds occupants
 ;# whose appetite is bounded. The graphics are not: a project may redraw
 ;# every one of the game's 52 files with pixels that compress worse and add
-;# files up to $FE, so the room they need is whatever the project makes it.
+;# files up to $FFE, so the room they need is whatever the project makes it.
 ;# The managed graphics (Config/ManagedGraphicsMemory.asm) therefore pack
 ;# into a run of whole banks -- !Define_SMW_GraphicsBankCount of them from
 ;# !Define_SMW_GraphicsBank up -- and that count is a build setting the
@@ -23,12 +23,17 @@ includeonce
 ;# SMW_GraphicsBankEnd the last bank's last byte, the pair the editor reads
 ;# the whole reservation by.
 ;#
-;# The first bank's head is fixed: the managed graphics' pointer table, its
-;# format table and its two stubs, !Define_SMW_ManagedGraphicsHeadBytes in
-;# all, so the loader's hooks and the editor reach them at one address on
-;# every cartridge this bank is. The packed streams begin behind them, at
-;# SMW_ManagedGraphics_Streams, and every later bank is streams from its
-;# first byte past the tag.
+;# The first bank's head is fixed: the managed graphics' files table and
+;# their stubs, !Define_SMW_ManagedGraphicsHeadBytes in all, so the loader's
+;# hooks and the editor reach them at one address on every cartridge this
+;# bank is, and the packed streams begin behind them, at
+;# SMW_ManagedGraphics_Streams. When the per-level graphics are on, the
+;# second bank's head is fixed too: their $200 rows of sixteen words and
+;# their stubs, !Define_SMW_LevelGraphicsBlockBytes -- $4000 bytes of rows
+;# beside the files table's $4000 is more than one bank holds -- and that
+;# bank's streams begin behind them. Every other bank is streams from its
+;# first byte past the tag. So the per-level graphics need two banks, and
+;# the count defaults to two with them on.
 ;#
 ;# Graphics is the last reservation, and nothing may ever reserve above
 ;# it: a run that grows upward has no ceiling to price against but the
@@ -60,7 +65,11 @@ if defined("Define_SMW_GraphicsBank") == 0
 	!Define_SMW_GraphicsBank #= $13
 endif
 if defined("Define_SMW_GraphicsBankCount") == 0
-	!Define_SMW_GraphicsBankCount #= 1
+	if !Define_SMW_LevelGraphics == !TRUE
+		!Define_SMW_GraphicsBankCount #= 2
+	else
+		!Define_SMW_GraphicsBankCount #= 1
+	endif
 endif
 !Define_SMW_GraphicsBankBase #= (!Define_SMW_GraphicsBank<<$10)|$8000
 !Define_SMW_GraphicsBankLast #= !Define_SMW_GraphicsBank+!Define_SMW_GraphicsBankCount-1
@@ -68,14 +77,17 @@ endif
 ; Whether anything wants the banks at all. A build without the managed
 ; graphics reserves nothing, so a stock cartridge gains no RATS tag and no
 ; symbol.
-!SMW_GraphicsBankWanted #= !FALSE
-if !Define_SMW_ManagedGraphicsMemory == !TRUE
-	!SMW_GraphicsBankWanted #= !TRUE
-endif
+!SMW_GraphicsBankWanted #= !Define_SMW_ManagedGraphicsMemory
 
 !Loc_SMW_GraphicsBank_Tag	#= !Define_SMW_GraphicsBankBase+$0000	;> the first bank's RATS tag, 8 bytes
 !Loc_SMW_GraphicsBank_Packed	#= !Define_SMW_GraphicsBankBase+$0008	;> the head, and SMW_GraphicsBankStart
 !Loc_SMW_GraphicsBank_Streams	#= !Loc_SMW_GraphicsBank_Packed+!Define_SMW_ManagedGraphicsHeadBytes	;> SMW_ManagedGraphics_Streams, the first run's start
+!Loc_SMW_GraphicsBank_LevelGraphics	#= ((!Define_SMW_GraphicsBank+1)<<$10)|$8008	;> SMW_LevelGraphics_Rows, the second bank's head
+if !Define_SMW_LevelGraphics == !TRUE
+	!Loc_SMW_GraphicsBank_SecondStreams	#= !Loc_SMW_GraphicsBank_LevelGraphics+!Define_SMW_LevelGraphicsBlockBytes	;> the second run's start, behind the rows
+else
+	!Loc_SMW_GraphicsBank_SecondStreams	#= ((!Define_SMW_GraphicsBank+1)<<$10)|$8008	;> the second run's start
+endif
 !Loc_SMW_GraphicsBank_End	#= (!Define_SMW_GraphicsBankLast<<$10)|$FFFF	;> SMW_GraphicsBankEnd, the last bank's last byte
 
 ; The RATS tags over the banks, and the labels that bound the run. Called
@@ -90,6 +102,11 @@ macro SMW_ReserveGraphicsBanks()
 if !SMW_GraphicsBankWanted == !TRUE
 	if !Define_SMW_GraphicsBankCount < 1
 		error "The managed graphics need at least one graphics bank. Check Define_SMW_GraphicsBankCount."
+	endif
+	if !Define_SMW_LevelGraphics == !TRUE
+		if !Define_SMW_GraphicsBankCount < 2
+			error "The per-level graphics' rows are the second graphics bank's head, so they need at least two graphics banks. Check Define_SMW_GraphicsBankCount."
+		endif
 	endif
 	if !Define_SMW_GraphicsBankLast > $3F
 		error "The graphics banks run past bank $3F, above which the work RAM mirror is gone and the loader's stubs cannot run. Fewer banks, or a lower Define_SMW_GraphicsBank."

@@ -34,7 +34,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
-    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -50,17 +49,19 @@ from PySide6.QtWidgets import (
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.level_data import LevelData, LevelLabelRow, LevelNumberRow
 from shiny_mushroom.level_files import ContainerUse, LevelFileRow
+from shiny_mushroom.ui.dialogs import close_box
 from shiny_mushroom.ui.level_budgets import LevelBudgetFoot
 from shiny_mushroom.ui.tables import (
     CELL_PADDING,
     VALUE_ROLE,
     PaddedCells,
     PickedCells,
+    plain_table,
     style_note,
-    style_table,
     widen_widget_column,
 )
 from shiny_mushroom.ui.tips import wrap_tip
+from shiny_mushroom.words import matches_search, search_needles
 from smw_tools.levels import LEVEL_COUNT
 
 TITLE = "Level Data"
@@ -92,7 +93,8 @@ NUMBER_COLUMNS = ("Level", "Layer 1", "Sprites", "Layer 2", "Shares With")
 LABEL_COLUMNS = ("Label", "Stream", "File", "Region", "Used By")
 FILE_COLUMNS = ("File", "Level No.", "Size", "Extras", "Used By")
 
-#: Kept under its old name: the file listing's link column.
+#: The file listing's columns, under the name ``tests/window/test_level_data_window.py``
+#: imports them by.
 COLUMNS = FILE_COLUMNS
 FILE_COLUMN = FILE_COLUMNS.index("File")
 LEVEL_COLUMN = NUMBER_COLUMNS.index("Level")
@@ -153,8 +155,6 @@ SHOW_DELETED = "Show &deleted files"
 #: that is only read.
 _READ_ONLY = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
 _EDITABLE = _READ_ONLY | Qt.ItemFlag.ItemIsEditable
-
-#: Where a cell's plain value is kept, beside the text that is drawn for it.
 
 
 def _parsed_level(text: str) -> int | None:
@@ -264,9 +264,7 @@ class LevelDataDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self._split, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(close_box(self))
         self._sync_buttons()
 
     # -- building --------------------------------------------------------------
@@ -285,24 +283,16 @@ class LevelDataDialog(QDialog):
         search.setPlaceholderText("Filter rows")
         search.setClearButtonEnabled(True)
         layout.addWidget(search)
-        table = QTableWidget(0, len(columns), page)
-        table.setHorizontalHeaderLabels(columns)
-        for column, name in enumerate(columns):
-            held = notes.get(name)
-            if held is not None:
-                table.horizontalHeaderItem(column).setToolTip(wrap_tip(held))
+        # The look every table in the editor shares, and the reason these
+        # need it most: a selected row is washed rather than repainted, so a
+        # link column's link is still a link in it. See
+        # :mod:`shiny_mushroom.ui.tables`.
+        table = plain_table(columns, notes, parent=page)
         # The last column is the list of level numbers, which runs as wide as
         # its longest row: a centred title would sit off-screen in it.
         table.horizontalHeaderItem(len(columns) - 1).setTextAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
-        table.verticalHeader().setVisible(False)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        # The look every table in the editor shares, and the reason these
-        # need it most: a selected row is washed rather than repainted, so a
-        # link column's link is still a link in it. See
-        # :mod:`shiny_mushroom.ui.tables`.
-        style_table(table)
         layout.addWidget(table, 1)
         return page, search, table
 
@@ -817,12 +807,12 @@ def _select_row_of(table: QTableWidget, column: int, label: object) -> None:
 def _hide_unmatched(
     table: QTableWidget, rows: list, needle: str, text_of: Callable[[object], str]
 ) -> None:
-    """Hide every row whose words do not contain ``needle``, case blind.
-    Hiding rather than refilling keeps the row indexes the edits are
-    reported by stable."""
-    wanted = needle.strip().lower()
+    """Hide every row that does not carry every word of ``needle``, case
+    blind -- the same rule as every other filter box. Hiding rather than
+    refilling keeps the row indexes the edits are reported by stable."""
+    wanted = search_needles(needle)
     for index, row in enumerate(rows):
-        table.setRowHidden(index, bool(wanted) and wanted not in text_of(row).lower())
+        table.setRowHidden(index, not matches_search(text_of(row), wanted))
 
 
 def _number_text(row: LevelNumberRow) -> str:

@@ -41,7 +41,7 @@ rows, since what an added file is for is its author's to say.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QMimeData, Qt, Signal
@@ -55,16 +55,20 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QSplitter,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from shiny_mushroom import graphics, palettes
+from shiny_mushroom import (
+    graphics,
+    palettes,
+    rom_animations_import,
+    rom_graphics_import,
+    rom_map16_import,
+)
 from shiny_mushroom.graphics import (
     Colour,
     GraphicsError,
@@ -73,9 +77,10 @@ from shiny_mushroom.graphics import (
     PaletteRow,
 )
 from shiny_mushroom.hexnum import hexnum
-from shiny_mushroom.project import Project, ProjectError
+from shiny_mushroom.project import PROJECT_FILE, Project, ProjectError, scanning_once
+from shiny_mushroom.project_files import capture_tree, restore_tree
 from shiny_mushroom.project_graphics import GraphicsBanksFull, GraphicsSaved
-from shiny_mushroom.ui.dialogs import open_folder
+from shiny_mushroom.ui.dialogs import ask, close_box, inform, open_folder, warn
 from shiny_mushroom.ui.graphics_asks import (
     ADDED_FORMATS,
     FILE,
@@ -87,16 +92,21 @@ from shiny_mushroom.ui.graphics_asks import (
 )
 from shiny_mushroom.ui.palette_grid import Swatch, SwatchGrid
 from shiny_mushroom.ui.render import raster_to_image
+from shiny_mushroom.ui.rom_import_dialog import TITLE as IMPORT_DIALOG_TITLE
+from shiny_mushroom.ui.rom_import_dialog import RomImportDialog
 from shiny_mushroom.ui.settings import load_str_setting, save_str_setting
-from shiny_mushroom.ui.tables import PaddedCells, style_note, style_table
+from shiny_mushroom.ui.tables import PaddedCells, plain_table, style_note
 from shiny_mushroom.ui.tile_sheet import TileSheet
 from shiny_mushroom.ui.tips import wrap_tip
 from shiny_mushroom.ui.zooming import ZoomedArea, ZoomPicker
 from smw_tools import graphics as codec
 from smw_tools import graphics_memory, packed
+from smw_tools.features import FeatureError
 from smw_tools.graphics import TILE_PIXELS, TileFormat
 
 TITLE = "Graphics Files"
+#: The Import from ROM gesture's own title, its dialog's.
+IMPORT_TITLE = IMPORT_DIALOG_TITLE
 
 #: What the list is, and the one idea a reader has to be handed: the raw file
 #: in the project is the edit, and everything here is a way of making one.
@@ -111,6 +121,34 @@ HINT = (
 ADD = "add"
 CLONE = "clone"
 DELETE = "delete"
+IMPORT_ROM = "import-rom"
+CONVERT = "convert"
+
+#: What the ROM chooser offers.
+ROM_FILTER = "SNES ROMs (*.sfc *.smc);;All files (*)"
+#: Where it opens, remembered like the PNG folder.
+ROM_FOLDER_KEY = "graphics/rom_folder"
+
+
+def _converts(row: GraphicsFile) -> bool:
+    """Whether the file of ``row`` has a 3bpp and a 4bpp form to move
+    between: one of the game's own the managed graphics may hold at 4bpp
+    (:func:`smw_tools.graphics_memory.stock_wide_format`), or an added
+    slot file. ``GFX33`` is not offered, its 4bpp form being animated
+    tiles that only an import brings in."""
+    if row.kind is Kind.ADDED:
+        return row.shape in ("3bpp", "4bpp")
+    return (
+        row.number != codec.ANIMATED_TILES_FILE
+        and graphics_memory.stock_wide_format(row.number) == graphics_memory.FORMAT_4BPP
+    )
+
+
+def ask_import(dialog: RomImportDialog) -> bool:
+    """Show the import's plan and say whether it was accepted -- the seam a
+    test answers through, since a modal never returns offscreen."""
+    return dialog.exec() == QDialog.DialogCode.Accepted.value
+
 
 COLUMNS = ("File", "Purpose", "Format", "Tiles", "Status")
 
@@ -155,12 +193,29 @@ def status_text(row: GraphicsFile, changed: int) -> str:
     """What a row's Status column says: stock, added and what it packs to,
     or edited and what it cost."""
     if row.kind is Kind.ADDED:
-        return f"added, {format_name(row.format)}, {row.encoded:,} bytes"
+        return f"added, {_shape_of(row)}, {row.encoded:,} bytes"
     if not row.edited:
         return "stock"
     if row.grown > 0:
         return f"edited, grown by {row.grown:,} bytes"
     return f"edited ({changed} tile{'s' if changed != 1 else ''})"
+
+
+def _shape_of(row: GraphicsFile) -> str:
+    """What a row's Format column says: an added file's shape
+    (:attr:`~shiny_mushroom.graphics.GraphicsFile.shape`), a stock file's
+    layout."""
+    if row.shape:
+        return row.shape
+    assert row.format is not None
+    return format_name(row.format)
+
+
+#: What the sheet says in place of a picture over an added Layer 3 tilemap.
+TILEMAP_NOTE = (
+    "{name} is a Layer 3 tilemap of {entries:,} entries: not tiles, so there is "
+    "nothing to draw or edit here. A level's LT3 slot names it."
+)
 
 
 def room_text(room: graphics.Room) -> str:
@@ -211,14 +266,19 @@ def copied_shape(fmt: TileFormat, tiles: int) -> packed.AddedShape:
     keeps a copy of the animated tiles the animated tiles: their 384 is a
     shape a project adds (:data:`~smw_tools.packed.ADDED_SHAPES`), so a copy
     of ``GFX33`` is one of those rather than the first 128 of it. Anything
-    else is copied as the slot shape of :func:`added_format`'s layout.
+    else is copied as the slot shape of :func:`added_format`'s layout. Only
+    the one-length shapes are matched: the others are a project's own files'
+    and Lunar Magic's, and a copy of one of those keeps its code outright
+    (:func:`clone_file`).
     """
     layout = added_format(fmt)
     exact = next(
         (
             shape
             for shape in packed.ADDED_SHAPES
-            if shape.format is layout and shape.tiles == tiles
+            if shape.format is layout
+            and shape.tiles == tiles
+            and packed.implied_shape(shape.size) is shape
         ),
         None,
     )
@@ -294,15 +354,24 @@ def clone_file(
     clones a slot's file into the slot without the Graphics window open.
     """
     source = _name(number)
+    own = project.added_graphics_shapes().get(number)
     try:
         taken = project.added_graphics()
-        held = graphics.tiles(project, number)
-        fmt = graphics.file_format(project, number)
-        shape = copied_shape(fmt, len(held))
-        tiles = fitted_tiles(held, shape)
+        if own is not None:
+            # A file of the project's own is copied byte for byte under its
+            # own code, whatever its shape -- a tilemap's included.
+            raw = project.graphics(number)
+            note = ""
+        else:
+            held = graphics.tiles(project, number)
+            fmt = graphics.file_format(project, number)
+            shape = copied_shape(fmt, len(held))
+            assert shape.format is not None
+            raw = codec.encode_tiles(shape.format, fitted_tiles(held, shape))
+            note = clone_note(fmt, len(held))
     except (packed.PackedError, ProjectError, OSError) as error:
         raise GraphicsError(str(error)) from error
-    note = clone_note(fmt, len(held))
+    code = own.code if own is not None else shape.code
     dialog = FileNumberDialog(
         "Clone file",
         f"{source} is copied into the number typed here."
@@ -314,9 +383,7 @@ def clone_file(
     if to is None:
         return None
     try:
-        return project.add_graphics(
-            to, codec.encode_tiles(shape.format, tiles), shape.format
-        )
+        return project.add_graphics(to, raw, code=code)
     except GraphicsBanksFull as error:
         raise GraphicsError(f"GFX{to:02X} was not added: {error}.") from error
     except (packed.PackedError, ProjectError, OSError) as error:
@@ -347,8 +414,15 @@ class GraphicsDialog(QDialog):
     #: says what happened.
     project_replaced = Signal(object, str)
 
+    #: An import brought Map16 in: the Tilemap editor's documents are the
+    #: project's no longer, and the window reads them again.
+    map16_imported = Signal()
+
     def __init__(self, project: Project, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        #: Why Map16 cannot be imported right now -- the window's answer,
+        #: which holds the Tilemap editor's unsaved documents -- or ``""``.
+        self.map16_busy: Callable[[], str] = lambda: ""
         self._project = project
         self._rows: list[GraphicsFile] = []
         #: What the overlay's raw graphics files looked like when last read
@@ -380,17 +454,8 @@ class GraphicsDialog(QDialog):
         split = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(split, 1)
 
-        self._table = QTableWidget(0, len(COLUMNS))
-        self._table.setHorizontalHeaderLabels(COLUMNS)
-        for column, name in enumerate(COLUMNS):
-            note = _COLUMN_NOTES.get(name)
-            if note is not None:
-                self._table.horizontalHeaderItem(column).setToolTip(wrap_tip(note))
-        self._table.verticalHeader().setVisible(False)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table = plain_table(COLUMNS, _COLUMN_NOTES)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        style_table(self._table)
         self._table.setItemDelegate(PaddedCells(self._table))
         self._table.currentCellChanged.connect(lambda *_a: self._selected())
         split.addWidget(self._table)
@@ -502,6 +567,27 @@ class GraphicsDialog(QDialog):
         )
         self._clone.clicked.connect(self._clone_file)
         row.addWidget(self._clone)
+        self._import_rom = QPushButton("Import from R&OM...")
+        self._import_rom.setToolTip(
+            wrap_tip(
+                "Bring a Lunar Magic hack's graphics files in, under their own "
+                "numbers, so its levels name the right files. Shows what would "
+                "land first. Needs Growable graphics."
+            )
+        )
+        self._import_rom.clicked.connect(lambda: self.import_rom())
+        row.addWidget(self._import_rom)
+        self._convert = QPushButton("Make &4bpp")
+        self._convert.setToolTip(
+            wrap_tip(
+                "Convert the file on show between 3bpp and 4bpp, its pixels kept. "
+                "4bpp draws with sixteen colours; back to 3bpp is refused where "
+                "colours 8-15 are drawn. One of the game's own files needs "
+                "Growable graphics to be 4bpp."
+            )
+        )
+        self._convert.clicked.connect(lambda: self.convert_file())
+        row.addWidget(self._convert)
         row.addStretch()
         self._revert = QPushButton("&Revert")
         self._revert.setToolTip(
@@ -543,8 +629,7 @@ class GraphicsDialog(QDialog):
         row.addWidget(self._delete)
         layout.addLayout(row)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
+        buttons = close_box(self)
         folder = buttons.addButton(
             "Open &Folder", QDialogButtonBox.ButtonRole.ActionRole
         )
@@ -637,6 +722,12 @@ class GraphicsDialog(QDialog):
         """Read the catalogue again, keeping the row somebody was on -- or,
         where that file has gone, following the table onto whatever took its
         place, so that the sheet and the buttons are the row on show."""
+        with scanning_once():
+            self._refill_under_one_scan(stamps)
+
+    def _refill_under_one_scan(
+        self, stamps: dict[Path, tuple[int, int]] | None
+    ) -> None:
         chosen = self._number
         self._stamps = graphics.stamps(self._project) if stamps is None else stamps
         self._rows = graphics.files(self._project)
@@ -663,13 +754,15 @@ class GraphicsDialog(QDialog):
 
     def _fill_row(self, index: int, row: GraphicsFile) -> None:
         changed = (
-            len(graphics.changed_tiles(self._project, row.number)) if row.edited else 0
+            len(graphics.changed_tiles(self._project, row.number))
+            if row.edited and row.kind is not Kind.ADDED
+            else 0
         )
         cells = (
             row.name,
             row.purpose,
-            format_name(row.format),
-            str(row.tiles),
+            _shape_of(row),
+            str(row.tiles) if row.is_tiles else "",
             status_text(row, changed),
         )
         for column, text in enumerate(cells):
@@ -699,11 +792,21 @@ class GraphicsDialog(QDialog):
         row = self._current()
         have = row is not None
         added = have and row.kind is Kind.ADDED
-        self._export.setEnabled(have)
-        self._import.setEnabled(have)
-        self._copy.setEnabled(have)
-        self._paste.setEnabled(have)
+        # A tilemap has no pixels: it is renamed, moved, copied and deleted
+        # like any added file, and nothing turns it into a picture.
+        pixels = have and row.is_tiles
+        self._export.setEnabled(pixels)
+        self._import.setEnabled(pixels)
+        self._copy.setEnabled(pixels)
+        self._paste.setEnabled(pixels)
         self._clone.setEnabled(have)
+        depth = have and _converts(row)
+        self._convert.setEnabled(depth)
+        self._convert.setText(
+            "Make &3bpp"
+            if depth and row.format is codec.TileFormat.PLANAR_4BPP
+            else "Make &4bpp"
+        )
         self._revert.setVisible(not added)
         self._revert.setEnabled(have and row.edited and not added)
         self._rename.setVisible(added)
@@ -725,7 +828,10 @@ class GraphicsDialog(QDialog):
             self._sync_buttons()
             return
         self._number = row.number
-        self._read_tiles()
+        # The file's tiles and which of them moved: one reading of the raw
+        # folder for both, whatever the folder holds.
+        with scanning_once():
+            self._read_tiles()
         self._offer_rows()
         self._draw()
         self._sync_buttons()
@@ -751,6 +857,11 @@ class GraphicsDialog(QDialog):
 
     def _read_tiles(self) -> None:
         if self._number is None:
+            return
+        row = self._current()
+        if row is not None and not row.is_tiles:
+            self._tiles = []
+            self._changed = set()
             return
         try:
             self._tiles = graphics.tiles(self._project, self._number)
@@ -780,7 +891,7 @@ class GraphicsDialog(QDialog):
             self._palette_pick.clear()
             return
         was = self.palette_row.name if self._chosen and self.palette_row else None
-        rows = self._rows_for(row.format)
+        rows = self._rows_for(row.format or TileFormat.PLANAR_2BPP)
         self._palette_rows = rows
         self._palette_pick.blockSignals(True)
         self._palette_pick.clear()
@@ -828,6 +939,9 @@ class GraphicsDialog(QDialog):
         )
         if row is None or self._number is None or not self._tiles:
             self._sheet.set_sheet(QImage(), None, graphics.COLUMNS, 0)
+            current = self._current()
+            if current is not None and not current.is_tiles:
+                self._hover.setText(self._summary())
             return
         picture = raster_to_image(graphics.raster(self._tiles, row.colours))
         # The same tiles with each pixel's index as its grey level: where the
@@ -844,7 +958,9 @@ class GraphicsDialog(QDialog):
         row = self._current()
         if row is None:
             return ""
-        text = f"{row.name}: {row.tiles} tiles, {format_name(row.format)}"
+        if not row.is_tiles:
+            return TILEMAP_NOTE.format(name=row.name, entries=row.raw_size // 2)
+        text = f"{row.name}: {row.tiles} tiles, {_shape_of(row)}"
         if row.kind is Kind.ADDED:
             text += "; added by this project"
         elif self._changed:
@@ -885,9 +1001,7 @@ class GraphicsDialog(QDialog):
             )
             destination.write_bytes(png)
         except (GraphicsError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"{row.name} could not be exported: {error}"
-            )
+            warn(self, f"{row.name} could not be exported: {error}", title=TITLE)
             return
         save_str_setting(EXPORT_FOLDER_KEY, str(destination.parent))
         self._hover.setText(f"Exported {destination.name} ({len(self._tiles)} tiles)")
@@ -914,9 +1028,7 @@ class GraphicsDialog(QDialog):
                 path.read_bytes(), row.format, self._tiles, palette.colours
             )
         except (GraphicsError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"{path.name} could not be imported: {error}"
-            )
+            warn(self, f"{path.name} could not be imported: {error}", title=TITLE)
             return False
         if not self._save_tiles(row, tiles, f"Imported {path.name} into {row.name}"):
             return False
@@ -933,13 +1045,13 @@ class GraphicsDialog(QDialog):
         try:
             price = graphics.price(self._project, row.number, tiles)
         except (GraphicsError, packed.PackedError, ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, f"{row.name} could not be saved: {error}")
+            warn(self, f"{row.name} could not be saved: {error}", title=TITLE)
             return False
         if not price.fits:
-            QMessageBox.warning(
+            warn(
                 self,
-                TITLE,
                 over_budget(row.name, price, self._project.graphics_managed),
+                title=TITLE,
             )
             return False
         try:
@@ -947,19 +1059,19 @@ class GraphicsDialog(QDialog):
                 row.number, codec.encode_tiles(row.format, tiles)
             )
         except packed.RegionFull as error:
-            QMessageBox.warning(
+            warn(
                 self,
-                TITLE,
                 f"{row.name} was not saved: its run would need {error.used:,} "
                 f"bytes and has {error.budget:,} -- {error.used - error.budget:,} "
                 f"too many.",
+                title=TITLE,
             )
             return False
         except GraphicsBanksFull as error:
-            QMessageBox.warning(self, TITLE, f"{row.name} was not saved: {error}.")
+            warn(self, f"{row.name} was not saved: {error}.", title=TITLE)
             return False
         except (GraphicsError, packed.PackedError, ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, f"{row.name} could not be saved: {error}")
+            warn(self, f"{row.name} could not be saved: {error}", title=TITLE)
             return False
         self._take(saved, said)
         return True
@@ -979,7 +1091,7 @@ class GraphicsDialog(QDialog):
                 self._tiles, row.format, palette.colours, name=row.name
             )
         except GraphicsError as error:
-            QMessageBox.warning(self, TITLE, f"{row.name} could not be copied: {error}")
+            warn(self, f"{row.name} could not be copied: {error}", title=TITLE)
             return False
         mime = QMimeData()
         mime.setData(TILES_MIME, png)
@@ -1015,15 +1127,120 @@ class GraphicsDialog(QDialog):
             else:
                 tiles = image_tiles(picture, row.format, self._tiles, palette.colours)
         except GraphicsError as error:
-            QMessageBox.warning(
+            warn(
                 self,
-                TITLE,
                 f"The clipboard could not be pasted into {row.name}: {error}",
+                title=TITLE,
             )
             return False
         return self._save_tiles(row, tiles, f"Pasted into {row.name}")
 
     # -- the files the project adds --------------------------------------------
+
+    def import_rom(self, path: Path | None = None) -> bool:
+        """Bring a Lunar Magic hack's graphics and Map16 in: the ROM chosen
+        (or ``path``), read once for both, the plans shown
+        (:class:`RomImportDialog`), and on Import everything written in one
+        operation -- the Map16 half first, then the graphics
+        (:meth:`~shiny_mushroom.project.Project.import_graphics`), a failure
+        of either putting both back
+        (:func:`shiny_mushroom.rom_map16_import.apply_with`).
+        A ROM the reader refuses is said with the reason and nothing is
+        asked; a project without the managed graphics banks hands the
+        gesture to the window, as an add does. Bringing the Map16 while the
+        Tilemap editor holds unsaved custom tiles or tables is refused, since
+        the import would write under them (:attr:`map16_busy`)."""
+        if not self._project.graphics_managed:
+            self.feature_needed.emit(IMPORT_ROM, -1)
+            return False
+        if path is None:
+            folder = load_str_setting(ROM_FOLDER_KEY) or str(Path.home())
+            chosen, _filter = QFileDialog.getOpenFileName(
+                self, "Import from a Lunar Magic ROM", folder, ROM_FILTER
+            )
+            if not chosen:
+                return False
+            path = Path(chosen)
+            save_str_setting(ROM_FOLDER_KEY, str(path.parent))
+        try:
+            hack = rom_graphics_import.read_hack(path)
+            dialog = RomImportDialog(self._project, hack, self)
+        except rom_graphics_import.ImportRefused as error:
+            warn(self, str(error), title=IMPORT_TITLE)
+            return False
+        except (packed.PackedError, ProjectError, OSError) as error:
+            warn(self, f"{path.name} could not be weighed: {error}", title=IMPORT_TITLE)
+            return False
+        if not ask_import(dialog):
+            dialog.deleteLater()
+            return False
+        planned, mapped = dialog.plan, dialog.map16_plan
+        animated = dialog.animations_plan
+        dialog.deleteLater()
+        busy = self.map16_busy() if mapped is not None else ""
+        if busy:
+            warn(self, f"Nothing was imported: {busy}", title=IMPORT_TITLE)
+            return False
+        before = self._project
+
+        def graphics_then_animations(held: Project) -> object:
+            # The animations last, over the project the graphics left: their
+            # banks are priced over the graphics' count in the plan.
+            done = None
+            if planned is not None and not planned.nothing_to_do:
+                done = rom_graphics_import.apply(held, planned)
+                held = done.project
+            if animated is not None and not animated.nothing_to_do:
+                grown = rom_animations_import.apply(held, animated)
+                return _AnimatedImport(done, grown)
+            return done
+
+        # One decision across the three halves: each lands all or nothing
+        # itself, and a failure of a later one takes the earlier ones' files
+        # back out too -- the overlay and project.json as they were.
+        whole = capture_tree(self._project.overlay, [self._project.root / PROJECT_FILE])
+        try:
+            project, imported = rom_map16_import.apply_with(
+                self._project,
+                mapped,
+                graphics_then_animations,
+            )
+        except BaseException as error:
+            restore_tree(whole)
+            if isinstance(error, GraphicsBanksFull):
+                warn(self, f"Nothing was imported: {error}.", title=IMPORT_TITLE)
+                return False
+            if isinstance(
+                error, (packed.PackedError, ProjectError, FeatureError, OSError)
+            ):
+                warn(self, f"Nothing was imported: {error}", title=IMPORT_TITLE)
+                return False
+            raise
+        said = []
+        if isinstance(imported, _AnimatedImport):
+            project = imported.project
+            said.append("the animations")
+            imported = imported.graphics
+            if imported is not None:
+                landed = len(planned.landing) + len(planned.stock_landing)
+                said.insert(0, f"{landed} files")
+        elif imported is not None:
+            landed = len(planned.landing) + len(planned.stock_landing)
+            said.append(f"{landed} files")
+            project = imported.project
+        if mapped is not None:
+            said.append(f"{len(mapped.landing)} Map16 pages")
+        note = imported.note if imported is not None else ""
+        if mapped is not None and mapped.features:
+            note = " ".join(filter(None, (note, "Custom tiles switched on: rebuild.")))
+        if project is not before:
+            self._project = project
+            self.project_replaced.emit(project, note)
+        if mapped is not None:
+            self.map16_imported.emit()
+        what = " and ".join(said) or "nothing"
+        self._changed_here(f"{what} imported from {path.name}")
+        return True
 
     def add_file(self) -> bool:
         """Bring a new file into the project, through the add dialog.
@@ -1038,7 +1255,7 @@ class GraphicsDialog(QDialog):
         try:
             taken = self._project.added_graphics()
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         dialog = AddGraphicsFileDialog(taken, self)
         chosen = answered(
@@ -1064,8 +1281,10 @@ class GraphicsDialog(QDialog):
                     Path(chosen).read_bytes(), fmt, tiles, palette.colours
                 )
             except (GraphicsError, OSError) as error:
-                QMessageBox.warning(
-                    self, TITLE, f"{Path(chosen).name} could not be imported: {error}"
+                warn(
+                    self,
+                    f"{Path(chosen).name} could not be imported: {error}",
+                    title=TITLE,
                 )
                 return False
             save_str_setting(EXPORT_FOLDER_KEY, str(Path(chosen).parent))
@@ -1086,12 +1305,10 @@ class GraphicsDialog(QDialog):
             raw = codec.encode_tiles(fmt, tiles)
             saved = self._project.add_graphics(number, raw, fmt)
         except GraphicsBanksFull as error:
-            QMessageBox.warning(self, TITLE, f"GFX{number:02X} was not added: {error}.")
+            warn(self, f"GFX{number:02X} was not added: {error}.", title=TITLE)
             return False
         except (GraphicsError, packed.PackedError, ProjectError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"GFX{number:02X} could not be added: {error}"
-            )
+            warn(self, f"GFX{number:02X} could not be added: {error}", title=TITLE)
             return False
         self._number = saved.number
         self._take(saved, f"{said} GFX{saved.number:02X}")
@@ -1125,7 +1342,7 @@ class GraphicsDialog(QDialog):
         try:
             saved = clone_file(self._project, number, self)
         except GraphicsError as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         if saved is None:
             return False
@@ -1161,7 +1378,7 @@ class GraphicsDialog(QDialog):
                 if found.name != row.file_name
             ]
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         dialog = FileNameDialog(
             "Rename file",
@@ -1176,9 +1393,7 @@ class GraphicsDialog(QDialog):
         try:
             self._project.rename_graphics(number, name)
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"{row.file_name} could not be renamed: {error}"
-            )
+            warn(self, f"{row.file_name} could not be renamed: {error}", title=TITLE)
             return False
         self._changed_here(f"Renamed {row.file_name} to {name}")
         return True
@@ -1190,11 +1405,11 @@ class GraphicsDialog(QDialog):
         try:
             taken = self._project.added_graphics()
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return
         dialog = FileNumberDialog(
             "Reposition file",
-            f"{row.purpose} packs into the slot typed here instead of {row.name}.",
+            f"{row.file_name} packs into the slot typed here instead of {row.name}.",
             taken,
             self,
         )
@@ -1217,13 +1432,13 @@ class GraphicsDialog(QDialog):
         try:
             saved = self._project.reposition_graphics(number, to)
         except GraphicsBanksFull as error:
-            QMessageBox.warning(
-                self, TITLE, f"GFX{number:02X} was not repositioned: {error}."
-            )
+            warn(self, f"GFX{number:02X} was not repositioned: {error}.", title=TITLE)
             return False
         except (GraphicsError, packed.PackedError, ProjectError, OSError) as error:
-            QMessageBox.warning(
-                self, TITLE, f"GFX{number:02X} could not be repositioned: {error}"
+            warn(
+                self,
+                f"GFX{number:02X} could not be repositioned: {error}",
+                title=TITLE,
             )
             return False
         self._number = saved.number
@@ -1252,17 +1467,15 @@ class GraphicsDialog(QDialog):
         if len(levels) > 6:
             shown += f" and {len(levels) - 6} more"
         many = len(levels) != 1
-        asked = QMessageBox.question(
+        return ask(
             self,
-            "Reposition file",
-            f"Move GFX{number:02X} to GFX{to:02X}?\n\n"
+            f"Move GFX{number:02X} to GFX{to:02X}?",
             f"{len(levels)} level{'s' if many else ''} "
             f"({shown}) name{'' if many else 's'} GFX{number:02X} in a "
             f"graphics slot and will go on naming it, which is a file the "
             f"cartridge no longer has. Point them at GFX{to:02X} on the "
             f"level header's Graphics page.",
         )
-        return asked == QMessageBox.StandardButton.Yes
 
     def _delete_file(self) -> None:
         row = self._current()
@@ -1278,18 +1491,17 @@ class GraphicsDialog(QDialog):
         if not self._project.graphics_managed:
             self.feature_needed.emit(DELETE, number)
             return False
-        asked = QMessageBox.question(
+        if not ask(
             self,
-            "Delete file",
-            f"Delete GFX{number:02X}?\n\nThe added file is deleted; nothing "
-            f"ships in its place, and a tileset naming it loads nothing there.",
-        )
-        if asked != QMessageBox.StandardButton.Yes:
+            f"Delete GFX{number:02X}?",
+            "The added file is deleted; nothing ships in its place, and a "
+            "tileset naming it loads nothing there.",
+        ):
             return False
         try:
             self._project.delete_graphics(number)
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return False
         self._changed_here(f"Deleted GFX{number:02X}")
         return True
@@ -1324,24 +1536,50 @@ class GraphicsDialog(QDialog):
         if open_folder(folder):
             self._hover.setText(f"Opened {folder}")
             return
-        QMessageBox.information(
+        inform(
             self,
-            TITLE,
             f"Nothing on this desktop is registered to browse folders. The "
             f"project's own copies of these files are in {folder}.",
+            title=TITLE,
         )
+
+    def convert_file(self, number: int | None = None) -> bool:
+        """Convert the file on show -- or file ``number`` -- between 3bpp and
+        4bpp through :meth:`~shiny_mushroom.project.Project.set_graphics_depth`,
+        priced as every graphics save is. One of the game's own files going
+        to 4bpp on a project without the managed graphics hands the gesture
+        to the window, as an add does; a refusal is said with its reason."""
+        row = self._current() if number is None else self._row_of(number)
+        if row is None or not _converts(row):
+            return False
+        wide = row.format is codec.TileFormat.PLANAR_3BPP
+        if wide and row.kind is not Kind.ADDED and not self._project.graphics_managed:
+            self.feature_needed.emit(CONVERT, row.number)
+            return False
+        try:
+            saved = self._project.set_graphics_depth(row.number, wide)
+        except GraphicsBanksFull as error:
+            warn(self, f"{row.name} was not converted: {error}.", title=TITLE)
+            return False
+        except (GraphicsError, packed.PackedError, ProjectError, OSError) as error:
+            warn(self, f"{row.name} was not converted: {error}", title=TITLE)
+            return False
+        self._take(saved, f"{row.name} is {'4bpp' if wide else '3bpp'}")
+        return True
+
+    def _row_of(self, number: int) -> GraphicsFile | None:
+        return next((row for row in self._rows if row.number == number), None)
 
     def _revert_file(self) -> None:
         row = self._current()
         if row is None or not row.edited:
             return
-        asked = QMessageBox.question(
+        if not ask(
             self,
-            "Revert file",
-            f"Revert {row.name}?\n\nThe file goes back to the cartridge's own "
-            f"graphics; any tile-editor work on it is lost.",
-        )
-        if asked != QMessageBox.StandardButton.Yes:
+            f"Revert {row.name}?",
+            "The file goes back to the cartridge's own graphics; any "
+            "tile-editor work on it is lost.",
+        ):
             return
         try:
             self._project.revert_graphics(row.number)
@@ -1350,7 +1588,7 @@ class GraphicsDialog(QDialog):
                 missing_ok=True
             )
         except (ProjectError, OSError) as error:
-            QMessageBox.warning(self, TITLE, str(error))
+            warn(self, str(error), title=TITLE)
             return
         self._changed_here(f"Reverted {row.name}")
 
@@ -1374,6 +1612,10 @@ class GraphicsDialog(QDialog):
         when none moved. A file that did is read again and its row and sheet
         redrawn, and the window is told once, whatever the count.
         """
+        with scanning_once():
+            self._recheck_under_one_scan()
+
+    def _recheck_under_one_scan(self) -> None:
         found = graphics.stamps(self._project)
         if found == self._stamps:
             return
@@ -1443,3 +1685,13 @@ __all__ = [
     "rooms_text",
     "status_text",
 ]
+
+
+class _AnimatedImport:
+    """What Import from ROM's graphics-then-animations step hands back: the
+    graphics half's result, ``None`` where it was left out, and the project
+    the animations left."""
+
+    def __init__(self, graphics: object, project: Project) -> None:
+        self.graphics = graphics
+        self.project = project

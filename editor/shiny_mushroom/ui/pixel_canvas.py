@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import Enum
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -32,7 +32,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from shiny_mushroom.ui.hatching import hatch
+from shiny_mushroom.ui.device_pixels import logical_rect, physical_rect
+from shiny_mushroom.ui.hatching import HATCH_STEP, hatch
 from shiny_mushroom.ui.ring import draw_ring
 from shiny_mushroom.ui.zoomed_grid import ZoomedPicture
 from smw_tools.graphics import TILE_SIDE
@@ -42,8 +43,8 @@ from smw_tools.graphics import TILE_SIDE
 PIXEL_GRID = QColor(0x80, 0x80, 0x80, 0x50)
 TILE_GRID = QColor(0x40, 0x80, 0xFF, 0xA0)
 
-#: A pixel is a grid cell once it is this many widget pixels wide.
-PIXEL_GRID_ZOOM = 4
+#: A pixel is a grid cell once it is this many physical pixels wide.
+_PIXEL_GRID_ZOOM = 4
 
 
 class GridMode(Enum):
@@ -140,14 +141,25 @@ class PixelCanvas(ZoomedPicture):
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
         if self._image.isNull():
             return QSize(0, 0)
-        return self._image.size() * self._zoom
+        return QSize(
+            self.logical_span(self._image.width()),
+            self.logical_span(self._image.height()),
+        )
 
-    def pixel_at(self, point: QPoint, clamp: bool = False) -> tuple[int, int] | None:
+    def pixel_at(
+        self, point: QPoint | QPointF, clamp: bool = False
+    ) -> tuple[int, int] | None:
         """Which image pixel ``point`` (widget pixels) is over; with
-        ``clamp``, the nearest one for a point off the picture."""
+        ``clamp``, the nearest one for a point off the picture.
+
+        The one hit-test every gesture here goes through -- a stroke, the
+        eyedropper's sweep, the hover the pen previews on -- and the exact
+        inverse of the draw (:meth:`~ZoomedPicture.source_pixel`), so on a
+        scaled screen the pixel named is the one drawn under the pointer.
+        """
         if self._image.isNull():
             return None
-        x, y = point.x() // self._zoom, point.y() // self._zoom
+        x, y = self.source_pixel(point.x()), self.source_pixel(point.y())
         w, h = self._image.width(), self._image.height()
         if clamp:
             return max(0, min(x, w - 1)), max(0, min(y, h - 1))
@@ -155,10 +167,15 @@ class PixelCanvas(ZoomedPicture):
             return x, y
         return None
 
+    def device_rect_of(self, rect: QRect) -> QRect:
+        """Where ``rect`` (image pixels) is drawn, in physical pixels."""
+        return physical_rect(self._magnification, rect)
+
     def rect_of(self, rect: QRect) -> QRect:
-        """Where ``rect`` (image pixels) is drawn, in widget pixels."""
-        z = self._zoom
-        return QRect(rect.x() * z, rect.y() * z, rect.width() * z, rect.height() * z)
+        """The widget pixels ``rect`` (image pixels) is drawn over -- every
+        logical pixel it reaches into, the rectangle itself scaled on an
+        unscaled screen."""
+        return logical_rect(self._magnification, self.device_rect_of(rect))
 
     # -- gestures, for the mouse and for a test ---------------------------------
 
@@ -198,8 +215,11 @@ class PixelCanvas(ZoomedPicture):
         self._last = None
         self.pixel_released.emit(x, y)
 
+    # The handlers hand on the position as Qt reports it, fractions and all:
+    # on a scaled screen two physical pixels share a logical one.
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        pixel = self.pixel_at(event.position().toPoint())
+        pixel = self.pixel_at(event.position())
         if pixel is None:
             super().mousePressEvent(event)
             return
@@ -209,7 +229,7 @@ class PixelCanvas(ZoomedPicture):
     def mouseDoubleClickEvent(  # noqa: N802 - Qt override
         self, event: QMouseEvent
     ) -> None:
-        pixel = self.pixel_at(event.position().toPoint())
+        pixel = self.pixel_at(event.position())
         if pixel is None or event.button() is not Qt.MouseButton.LeftButton:
             super().mouseDoubleClickEvent(event)
             return
@@ -221,7 +241,7 @@ class PixelCanvas(ZoomedPicture):
         self.pixel_double_clicked.emit(*pixel)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        point = event.position().toPoint()
+        point = event.position()
         buttons = event.buttons()
         if self._dragging and buttons & Qt.MouseButton.LeftButton:
             pixel = self.pixel_at(point, clamp=True)
@@ -235,7 +255,7 @@ class PixelCanvas(ZoomedPicture):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        pixel = self.pixel_at(event.position().toPoint(), clamp=True)
+        pixel = self.pixel_at(event.position(), clamp=True)
         if pixel is None:
             super().mouseReleaseEvent(event)
             return
@@ -260,42 +280,47 @@ class PixelCanvas(ZoomedPicture):
         if self._image.isNull():
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        z = self._zoom
-        painter.drawImage(QRect(QPoint(0, 0), self.sizeHint()), self._image)
-        if self._locked:
-            region = QRegion()
-            for rect in self._locked:
-                region = region.united(self.rect_of(rect))
-            hatch(painter, region)
-        if self._grid is not GridMode.NONE:
-            self._paint_grid(painter)
-        if self._marquee is not None and not self._marquee.isEmpty():
-            draw_ring(painter, self.rect_of(self._marquee))
-        if self._preview is not None and self._hover is not None:
-            x, y = self._hover
-            target = QRect(x * z, y * z, z, z)
-            painter.fillRect(target, self._preview)
-            painter.setPen(QPen(PREVIEW_RING, 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(target.adjusted(0, 0, -1, -1))
+        self.draw_picture(painter, self._image)
+        # Everything over the picture sits on its pixels' edges, which on a
+        # scaled screen are whole physical pixels between logical ones: drawn
+        # in those, so a one-pixel line is one physical pixel on the edge.
+        with self.physical_painting(painter):
+            if self._locked:
+                region = QRegion()
+                for rect in self._locked:
+                    region = region.united(self.device_rect_of(rect))
+                step = max(2, round(HATCH_STEP * self._magnification.ratio))
+                hatch(painter, region, step)
+            if self._grid is not GridMode.NONE:
+                self._paint_grid(painter)
+            if self._marquee is not None and not self._marquee.isEmpty():
+                draw_ring(painter, self.device_rect_of(self._marquee))
+            if self._preview is not None and self._hover is not None:
+                x, y = self._hover
+                target = self.device_rect_of(QRect(x, y, 1, 1))
+                painter.fillRect(target, self._preview)
+                painter.setPen(QPen(PREVIEW_RING, 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(target.adjusted(0, 0, -1, -1))
         painter.end()
 
     def _paint_grid(self, painter: QPainter) -> None:
-        z = self._zoom
-        width, height = self.sizeHint().width(), self.sizeHint().height()
-        if self._grid is GridMode.PIXELS and z >= PIXEL_GRID_ZOOM:
-            painter.setPen(QPen(PIXEL_GRID, 1))
-            for x in range(z, width, z):
-                painter.drawLine(x, 0, x, height)
-            for y in range(z, height, z):
-                painter.drawLine(0, y, width, y)
-        painter.setPen(QPen(TILE_GRID, 1))
-        step = TILE_SIDE * z
-        for x in range(step, width, step):
-            painter.drawLine(x, 0, x, height)
-        for y in range(step, height, step):
-            painter.drawLine(0, y, width, y)
+        """The lattices, in physical pixels: every line on the edge the
+        pixel it follows is drawn from."""
+        w, h = self._image.width(), self._image.height()
+        width, height = self.physical(w), self.physical(h)
+        steps = [(TILE_SIDE, TILE_GRID)]
+        if (
+            self._grid is GridMode.PIXELS
+            and self._magnification.physical >= _PIXEL_GRID_ZOOM
+        ):
+            steps.insert(0, (1, PIXEL_GRID))
+        for step, colour in steps:
+            painter.setPen(QPen(colour, 1))
+            for x in range(step, w, step):
+                painter.drawLine(self.physical(x), 0, self.physical(x), height)
+            for y in range(step, h, step):
+                painter.drawLine(0, self.physical(y), width, self.physical(y))
 
 
-__all__ = ["PIXEL_GRID_ZOOM", "GridMode", "PixelCanvas"]
+__all__ = ["GridMode", "PixelCanvas"]

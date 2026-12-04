@@ -32,7 +32,10 @@ The drags mirror the other records': a record is **grain-bound** -- a Layer 2
 stamp moves in 8x8 tiles and cannot straddle the page seam, exactly as a
 placement drag cannot, while a Layer 1 write, a destroyed cell and a
 substitution cell move in 16x16 cells as a warp trigger does -- and the mode
-commits one move when the button comes up.
+commits one move when the button comes up. Every record's drag answers the
+same three questions (:class:`RecordDrag`), so the mode holds one drag at a
+time and never asks which kind it is; the cell-grained ones share
+:class:`CellDrag`, which is the whole of the geometry.
 
 Qt here, no model: handed a document, it answers rectangles.
 """
@@ -41,27 +44,28 @@ from __future__ import annotations
 
 from collections.abc import Container, Iterable
 from dataclasses import dataclass, replace
+from typing import Protocol, Self
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor
 
-from shiny_mushroom.level import BLOCK, TILE
-from shiny_mushroom.overworld import (
-    COLUMNS,
-    DESTROY_TWO_CELL,
+from shiny_mushroom.hexnum import hexnum, hexspot
+from shiny_mushroom.level_geometry import BLOCK, TILE
+from shiny_mushroom.overworld import WorldMap
+from shiny_mushroom.overworld_fields import ruin_kind_at, swap_pair_at
+from shiny_mushroom.overworld_geometry import (
     LAYER2_ENTRY_COUNT,
-    LAYER2_TILES,
-    ROWS,
-    SHEET_6X6_SIZE,
-    SWAP_DOUBLED_PAIR,
+    LAYER2_SIDE,
     TILEMAP_SIZE,
-    WorldMap,
+    block_side,
     cell_at,
     cell_index,
-    layer2_at,
+    cell_place,
+    clamped_cell,
     layer2_index,
+    stacked_tile,
 )
-from shiny_mushroom.overworld_fields import ruin_kind_at, swap_pair_at
+from shiny_mushroom.overworld_regions import DESTROY_TWO_CELL, SWAP_DOUBLED_PAIR
 
 #: A silent slot's hue: a slate blue desaturated below every other mark here.
 #: The loud hues all say "this changes something you can watch happen"; a
@@ -124,9 +128,9 @@ def silent_spot(document: WorldMap, slot: int) -> tuple[int, int, bool, int]:
     location the table holds."""
     _event, layer, location, tile = document.silent_entry(slot)
     if layer & 1:
-        side = 2 if tile >= SHEET_6X6_SIZE else 6
-        tx, ty, submap_area = layer2_at(min(location // 2, LAYER2_ENTRY_COUNT - 1))
-        return tx, ty + (LAYER2_TILES if submap_area else 0), True, side
+        side = block_side(tile)
+        tx, ty = stacked_tile(min(location // 2, LAYER2_ENTRY_COUNT - 1))
+        return tx, ty, True, side
     x, y = cell_at(min(location, TILEMAP_SIZE - 1))
     return x, y, False, 1
 
@@ -299,34 +303,108 @@ def subs_at(shown: Iterable[SubsMarker], point: QPoint) -> int | None:
     return found[0].event if found else None
 
 
-@dataclass(frozen=True)
-class SubsDrag:
-    """A substitution row mid-drag: cell-grained like a destroyed-tile slot
-    -- the table holds a Layer 1 cell index -- keyed by the event whose row
-    it is."""
+class RecordDrag(Protocol):
+    """What the mode asks of any record mid-drag, whichever table it is a
+    row of: where it is now that the pointer has moved, what the status line
+    says of it there, and the document with the move made.
 
-    event: int
+    Three answers, so the mode holds **one** drag at a time and its three
+    dispatchers never ask which kind of record is in hand -- a drag begins
+    with whatever record the grab found, and moves and lands the same way
+    for a sprite, a warp trigger, a stamp placement or a table slot.
+    """
+
+    def moved(self, point: QPoint) -> RecordDrag:
+        """This drag with the record under ``point``, kept where its table
+        can put it."""
+        ...
+
+    def said(self, document: WorldMap) -> str:
+        """The status line while the drag is in flight: the record, and
+        where it is."""
+        ...
+
+    def applied(self, document: WorldMap) -> WorldMap:
+        """``document`` with the record moved to where the drag left it --
+        what the mode commits at the release."""
+        ...
+
+
+@dataclass(frozen=True)
+class CellDrag:
+    """A cell-grained record mid-drag: the cell it sits on right now, held
+    inside the tilemap -- a table row has to name a cell that exists.
+
+    ``anchor`` is where inside the grabbed cell the pointer took hold, in
+    image pixels. Subtracting it before dividing by the block is what makes
+    the mark move a cell when the pointer moves a cell, wherever on it the
+    grip was taken -- rather than jumping so the pointer lands at a corner.
+    The subclasses add which record it is and answer the other two questions
+    of :class:`RecordDrag`.
+    """
+
     anchor: QPoint
     x: int
     y: int
 
-    @classmethod
-    def begun(cls, document: WorldMap, event: int, point: QPoint) -> SubsDrag:
-        x, y = cell_at(min(document.subs_cell(event), TILEMAP_SIZE - 1))
-        return cls(event, point - QPoint(x * BLOCK, y * BLOCK), x, y)
+    @staticmethod
+    def grip(point: QPoint, x: int, y: int) -> QPoint:
+        """The anchor for a grab at ``point`` of the record on cell
+        ``(x, y)``."""
+        return point - QPoint(x * BLOCK, y * BLOCK)
 
-    def moved(self, point: QPoint) -> SubsDrag:
-        left = point.x() - self.anchor.x()
-        top = point.y() - self.anchor.y()
-        return replace(
-            self,
-            x=max(0, min(COLUMNS - 1, left // BLOCK)),
-            y=max(0, min(ROWS - 1, top // BLOCK)),
+    def moved(self, point: QPoint) -> Self:
+        x, y = clamped_cell(
+            (point.x() - self.anchor.x()) // BLOCK,
+            (point.y() - self.anchor.y()) // BLOCK,
         )
+        return replace(self, x=x, y=y)
 
     @property
     def location(self) -> int:
+        """The cell index the current spot means -- what the tables hold."""
         return cell_index(self.x, self.y)
+
+
+@dataclass(frozen=True)
+class SubsDrag(CellDrag):
+    """A substitution row mid-drag, keyed by the event whose row it is --
+    the table holds a Layer 1 cell index."""
+
+    event: int
+
+    @classmethod
+    def begun(cls, document: WorldMap, event: int, point: QPoint) -> SubsDrag:
+        x, y = cell_at(min(document.subs_cell(event), TILEMAP_SIZE - 1))
+        return cls(cls.grip(point, x, y), x, y, event)
+
+    def said(self, document: WorldMap) -> str:
+        where = cell_place(self.x, self.y)
+        return f"event {hexnum(self.event)} substitution -> {where}"
+
+    def applied(self, document: WorldMap) -> WorldMap:
+        return document.subs_cell_set(self.event, self.location)
+
+
+@dataclass(frozen=True)
+class DestroyDrag(CellDrag):
+    """A destroyed-tile slot mid-drag -- the table holds a Layer 1 cell
+    index, and the move rewrites that alone; the slot's event rides along."""
+
+    slot: int
+
+    @classmethod
+    def begun(cls, document: WorldMap, slot: int, point: QPoint) -> DestroyDrag:
+        _event, location = document.destroy_entry(slot)
+        x, y = cell_at(min(location, TILEMAP_SIZE - 1))
+        return cls(cls.grip(point, x, y), x, y, slot)
+
+    def said(self, document: WorldMap) -> str:
+        return f"destroyed tile slot {self.slot} -> {cell_place(self.x, self.y)}"
+
+    def applied(self, document: WorldMap) -> WorldMap:
+        event, _location = document.destroy_entry(self.slot)
+        return document.destroy_entry_set(self.slot, event, self.location)
 
 
 @dataclass(frozen=True)
@@ -361,14 +439,13 @@ class SilentDrag:
         x = point.x() // grain - self.anchor[0]
         y = point.y() // grain - self.anchor[1]
         if self.stamped:
-            x = max(0, min(LAYER2_TILES - self.side, x))
-            if y < LAYER2_TILES:
-                y = max(0, min(LAYER2_TILES - self.side, y))
+            x = max(0, min(LAYER2_SIDE - self.side, x))
+            if y < LAYER2_SIDE:
+                y = max(0, min(LAYER2_SIDE - self.side, y))
             else:
-                y = max(LAYER2_TILES, min(2 * LAYER2_TILES - self.side, y))
+                y = max(LAYER2_SIDE, min(2 * LAYER2_SIDE - self.side, y))
         else:
-            x = max(0, min(COLUMNS - 1, x))
-            y = max(0, min(ROWS - 1, y))
+            x, y = clamped_cell(x, y)
         return replace(self, x=x, y=y)
 
     @property
@@ -376,38 +453,16 @@ class SilentDrag:
         """The table word the current spot means, in the layer's own
         encoding: a Layer 2 buffer byte offset, or a Layer 1 cell index."""
         if self.stamped:
-            return (
-                layer2_index(self.x, self.y % LAYER2_TILES, self.y >= LAYER2_TILES) * 2
-            )
+            return layer2_index(self.x, self.y % LAYER2_SIDE, self.y >= LAYER2_SIDE) * 2
         return cell_index(self.x, self.y)
 
+    def said(self, document: WorldMap) -> str:
+        return f"silent slot {self.slot} -> {hexspot(self.x, self.y)}"
 
-@dataclass(frozen=True)
-class DestroyDrag:
-    """A destroyed-tile slot mid-drag: cell-grained, like a warp trigger --
-    the table holds a Layer 1 cell index. ``anchor`` is where inside the
-    grabbed cell the pointer took hold, in image pixels."""
-
-    slot: int
-    anchor: QPoint
-    x: int
-    y: int
-
-    @classmethod
-    def begun(cls, document: WorldMap, slot: int, point: QPoint) -> DestroyDrag:
-        _event, location = document.destroy_entry(slot)
-        x, y = cell_at(min(location, TILEMAP_SIZE - 1))
-        return cls(slot, point - QPoint(x * BLOCK, y * BLOCK), x, y)
-
-    def moved(self, point: QPoint) -> DestroyDrag:
-        left = point.x() - self.anchor.x()
-        top = point.y() - self.anchor.y()
-        return replace(
-            self,
-            x=max(0, min(COLUMNS - 1, left // BLOCK)),
-            y=max(0, min(ROWS - 1, top // BLOCK)),
+    def applied(self, document: WorldMap) -> WorldMap:
+        # The move rewrites the location alone; the rest of the slot -- its
+        # event, layer and tile -- rides along unchanged.
+        event, layer, _location, tile = document.silent_entry(self.slot)
+        return document.silent_entry_set(
+            self.slot, event, layer & 1, self.location, tile
         )
-
-    @property
-    def location(self) -> int:
-        return cell_index(self.x, self.y)

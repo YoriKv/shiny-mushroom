@@ -91,6 +91,26 @@ VANILLA_COUNTS = {
 #: so both are spoken for and the spawn stub leaves the flag unset.
 GOAL_TAPE = 0x7B
 
+#: The second extra bit, where it rides in a level sprite record's first
+#: byte -- and in the Y high byte the loader masks it into, which is where
+#: the spawn stub reads it.
+CUSTOM_BIT = 0x08
+
+
+def is_custom_record(first: int, number: int) -> bool:
+    """Whether a level sprite record is one of the project's own sprites.
+
+    The spawn stub's reading, for a record's first byte and its number: the
+    custom bit, on a normal-range number that is not the goal tape. A number
+    from the shooters up is a command to the loader before any bit is read.
+    """
+    return (
+        bool(first & CUSTOM_BIT)
+        and number < VANILLA_COUNTS["normal"]
+        and number != GOAL_TAPE
+    )
+
+
 #: The fragment naming each sprite's routines, one macro line per row --
 #: read with the defines, because the hooks in ``Banks/`` ask which entry
 #: points and kinds are wanted long before the tables are placed.
@@ -229,8 +249,7 @@ def _check_number(kind: str, number: int) -> None:
     numbers = NORMAL_NUMBERS if kind == "normal" else KIND_NUMBERS
     if not 0 <= number < numbers:
         raise SpriteCodeError(
-            f"a {kind} sprite is numbered $00 to ${numbers - 1:02X}, "
-            f"not ${number:02X}"
+            f"a {kind} sprite is numbered $00 to ${numbers - 1:02X}, not ${number:02X}"
         )
     if kind != "normal" and number < VANILLA_COUNTS[kind]:
         raise SpriteCodeError(
@@ -283,9 +302,7 @@ def properties_fragment(sprites: Mapping[int, str]) -> str:
     lines = []
     for number in sorted(sprites):
         _check_number("normal", number)
-        lines.append(
-            f"%SMW_CustomSpriteProperties(${number:02X}, {sprites[number]})\n"
-        )
+        lines.append(f"%SMW_CustomSpriteProperties(${number:02X}, {sprites[number]})\n")
     return "".join(lines)
 
 

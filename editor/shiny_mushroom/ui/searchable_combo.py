@@ -21,7 +21,7 @@ level number and still show, and be found by, the file that level comes out of.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import cast
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, Qt
@@ -35,6 +35,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from shiny_mushroom.words import matches_search, search_needles
 
 #: Marks a row as a heading rather than a choosable entry. A private sentinel
 #: rather than ``None``, because ``None`` is a *value* a picker may store, and a
@@ -64,18 +66,6 @@ MAX_VISIBLE_ROWS = 16
 #: count; a list with headings always gets ours, since Qt's popup has nowhere to
 #: draw them.
 SEARCH_THRESHOLD = 8
-
-
-def matches_search(text: str, needles: Sequence[str]) -> bool:
-    """Whether ``text`` contains every word of the search, in any order.
-
-    Word-wise rather than one substring so "donut 2" finds
-    "Level009_DonutPlains2_Main": a name puts the place, the number and which
-    room it is in an order the reader has no reason to have memorised, and a
-    literal-substring search makes them reproduce it.
-    """
-    lowered = text.lower()
-    return all(needle in lowered for needle in needles)
 
 
 def _as_heading(item: QStandardItem) -> QStandardItem:
@@ -273,7 +263,7 @@ class SearchableComboBox(QComboBox):
         view, model = self._list, self._popup_model
         if view is None or model is None:
             return
-        needles = text.lower().split()
+        needles = search_needles(text)
         model.clear()
         pending = -1
         for row in range(self.count()):

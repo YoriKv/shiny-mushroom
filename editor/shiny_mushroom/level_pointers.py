@@ -5,8 +5,8 @@ walk :mod:`smw_tools.levels` describes: one directive per level number in
 order, each naming the label above a container's insertion. Unlike the Layer 2
 table (:mod:`shiny_mushroom.layer2_table`) they speak a single grammar --
 ``dl SMW_LEVEL_L1_105`` down one file, ``dw SMW_LEVEL_SP_105`` down the other
--- so a remap does not need a donor line to borrow a spelling from, and both
-are :class:`~shiny_mushroom.token_table.TokenTable`\ s: one label token moves
+-- so a remap does not need a donor line to borrow a spelling from, and each
+is a :class:`~shiny_mushroom.token_table.TokenTable`: one label token moves
 and the file is otherwise byte for byte what it was. That type carries what
 that guarantees, including that a level may be pointed at a label **no line
 currently names** -- which the shipped tree makes ordinary, since thirty-odd
@@ -21,18 +21,22 @@ it is the caller's
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.token_table import TokenTable, TokenTableError
 from smw_tools.levels import (
     ADDED_FRAGMENT,
+    BACKGROUND,
     DELETED_FRAGMENT,
     LAYER_1,
+    LAYER_2,
     SPRITE_BANKS_FRAGMENT,
     SPRITES,
     Insertion,
+    added_background_path,
     sprite_bank_rows,
 )
 
@@ -42,6 +46,20 @@ from smw_tools.levels import (
 #: outside it.
 ADDED_LAYER1_PREFIX = "ShinyLevel_L1_"
 ADDED_SPRITE_PREFIX = "ShinyLevel_SP_"
+
+#: And of its Layer 2, where the file's own is inserted: a stream of objects
+#: the tree holds nowhere else (``ShinyLevel_L2_``), or a background no stock
+#: blob draws, packed as a paged background (``ShinyLevel_BG_``). Which a
+#: file has, if either, is the project's to say
+#: (:meth:`~shiny_mushroom.project.Project.added_layer2_kinds`).
+ADDED_LAYER2_PREFIX = "ShinyLevel_L2_"
+ADDED_BACKGROUND_PREFIX = "ShinyLevel_BG_"
+
+#: The prefix of each Layer 2 kind's label.
+ADDED_LAYER2_PREFIXES = {
+    LAYER_2: ADDED_LAYER2_PREFIX,
+    BACKGROUND: ADDED_BACKGROUND_PREFIX,
+}
 
 #: The two fragments the managed level banks read
 #: (``Config/ManagedLevelMemory.asm``), regenerated into the overlay by the
@@ -64,28 +82,49 @@ BANKS_FRAGMENT = SPRITE_BANKS_FRAGMENT
 ADDED_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_]{0,63}$")
 
 
-def added_labels(names: tuple[str, ...]) -> dict[str, str]:
+def added_labels(
+    names: tuple[str, ...], layer2: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """Label -> container for the containers a project adds, on
     :func:`smw_tools.levels.definitions`' terms -- the entries the generated
     fragment will define, said here so the pointer tables and the fragment
-    cannot spell them differently."""
+    cannot spell them differently. ``layer2`` is each file's inserted Layer
+    2 kind, where it has one."""
     found: dict[str, str] = {}
-    for name in names:
-        found[ADDED_LAYER1_PREFIX + name] = name
-        found[ADDED_SPRITE_PREFIX + name] = name
+    for one in added_insertions(names, layer2):
+        found[one.label] = one.container
     return found
 
 
-def added_insertions(names: Iterable[str]) -> tuple[Insertion, ...]:
+def added_insertions(
+    names: Iterable[str], layer2: Mapping[str, str] | None = None
+) -> tuple[Insertion, ...]:
     """The added containers' streams as the fragment inserts them, in its
-    order: the Layer 1 then the sprite list of each file, files in the order
-    given. What :func:`streams_fragment` writes and what the packer is asked
-    to place, from one list so the two cannot disagree."""
+    order: the Layer 1 then the sprite list of each file, then its Layer 2
+    where ``layer2`` names one for it -- :data:`~smw_tools.levels.LAYER_2`
+    or :data:`~smw_tools.levels.BACKGROUND` -- files in the order given.
+    What :func:`streams_fragment` writes and what the packer is asked to
+    place, from one list so the two cannot disagree."""
+    kinds = layer2 or {}
     found: list[Insertion] = []
     for name in names:
         found.append(Insertion(name, LAYER_1, ADDED_LAYER1_PREFIX + name))
         found.append(Insertion(name, SPRITES, ADDED_SPRITE_PREFIX + name))
+        kind = kinds.get(name)
+        if kind is not None:
+            found.append(Insertion(name, kind, ADDED_LAYER2_PREFIXES[kind] + name))
     return tuple(found)
+
+
+def added_layer2_label(name: str, kind: str) -> str:
+    """The label an added file's inserted Layer 2 of ``kind`` is under."""
+    return ADDED_LAYER2_PREFIXES[kind] + name
+
+
+def background_blob_path(name: str) -> Path:
+    """Where, relative to the game folder, the build reads an added file's
+    paged background from -- the fragment's ``incbin``."""
+    return added_background_path(name)
 
 
 _GENERATED = (
@@ -95,15 +134,22 @@ _GENERATED = (
 )
 
 
-def streams_fragment(names: Iterable[str]) -> str:
+def streams_fragment(
+    names: Iterable[str], layer2: Mapping[str, str] | None = None
+) -> str:
     """The added files' fragment: one insertion per added stream, under the
     labels the pointer tables spell, through the same macro the level banks
-    use -- packed after the banks' own streams by the managed level banks."""
+    use -- packed after the banks' own streams by the managed level banks. A
+    paged background is its own blob, :func:`background_blob_path`, which
+    the project writes beside the fragment."""
     parts = [_GENERATED]
-    parts.extend(
-        f"\t%SMW_InsertLevelData({one.label}, {one.container}, SMW_U, {one.kind})\n"
-        for one in added_insertions(names)
-    )
+    for one in added_insertions(names, layer2):
+        if one.kind == BACKGROUND:
+            arguments = f"{one.label}, {one.container}"
+            parts.append(f"\t%SMW_InsertLevelBackground({arguments})\n")
+        else:
+            arguments = f"{one.label}, {one.container}, SMW_U, {one.kind}"
+            parts.append(f"\t%SMW_InsertLevelData({arguments})\n")
     return "".join(parts)
 
 

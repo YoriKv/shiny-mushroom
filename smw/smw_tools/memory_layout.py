@@ -8,7 +8,7 @@ store into a write of both.
 
 Addresses come from the map itself -- every entry is `!Name #= $address`, some
 relative to an earlier one -- resolved by
-:func:`smw_tools.address_index._memory_label_locations`, which is the single place
+:func:`smw_tools.address_index.memory_label_locations`, which is the single place
 that arithmetic lives so two callers cannot disagree about it.
 
 **Size is inferred, not declared.** This map states addresses and nothing else,
@@ -65,10 +65,10 @@ def build_memory_layout(base: RomBase | None = None) -> MemoryLayout:
     """
     # Imported here rather than at module scope: address_index pulls in the code
     # graph, and only this function needs it.
-    from .address_index import _memory_label_locations  # noqa: PLC0415
+    from .address_index import memory_label_locations  # noqa: PLC0415
 
     layout = MemoryLayout()
-    located = _memory_label_locations(base)
+    located = memory_label_locations(base)
     if not located:
         return layout
 

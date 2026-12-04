@@ -1,6 +1,6 @@
 """The child process that owns the emulator core.
 
-This is the only module in the editor that loads native code, and it runs
+This is the only module in the editor that opens the emulator core, and it runs
 nowhere near the Qt event loop. If Mesen segfaults -- a bad ROM, an ABI drift, a
 genuine bug -- this process dies and
 :class:`shiny_mushroom.emu.supervisor.EmulatorSupervisor` notices and restarts it.
@@ -26,16 +26,27 @@ from __future__ import annotations
 import base64
 import faulthandler
 import io
+import logging
 import os
+import queue
 import sys
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from shiny_mushroom import configure_logging
+from shiny_mushroom import configure_logging, level_snapshot, overworld_snapshot
 from shiny_mushroom import worker_protocol as protocol
 from shiny_mushroom.brk import BrkRaised, BrkReport
-from shiny_mushroom.worker_protocol import MODE_PLAY, MODE_RENDER, WORKER_FLAG
+from shiny_mushroom.worker_protocol import (
+    MODE_AUDITION,
+    MODE_PLAY,
+    MODE_RENDER,
+    WORKER_FLAG,
+    decode_patches,
+)
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["WORKER_FLAG", "main"]
 
@@ -54,11 +65,17 @@ class _Session:
         self.core = None
         self.loader = None
         self.play = None
+        self.audition = None
         self._state_dir: tempfile.TemporaryDirectory | None = None
+        #: The core library's digest, read once at the open: the ``open``
+        #: reply carries it and the caches' keys are made of it.
+        self._core_digest = ""
+        #: How the cartridge reached its title screen, for the ``open`` reply.
+        self._boot = ""
 
     def open_rom(
         self,
-        rom: Path,
+        rom: Path | None,
         mode: str = MODE_RENDER,
         *,
         audio: bool = True,
@@ -67,20 +84,35 @@ class _Session:
         role_addresses: dict[str, int] | None = None,
         features: list[str] | None = None,
         role_counts: dict[str, int] | None = None,
+        cache: Path | None = None,
     ) -> dict[str, Any]:
         # Imported here, not at module scope, so that a worker which is only
         # ever asked to report its unavailability does not need the library to
         # exist -- and so an import error arrives as a protocol reply rather
         # than a process that dies before saying anything.
         from shiny_mushroom.addresses import Addresses
+        from shiny_mushroom.emu import art_cache, boot_cache, level_mask
+        from shiny_mushroom.emu.audition import AuditionSession
         from shiny_mushroom.emu.core import MesenCore
+        from shiny_mushroom.emu.disk_cache import code_digest, library_digest
         from shiny_mushroom.emu.play import PlaySession
         from shiny_mushroom.emu.smw import SmwLevelLoader
+        from shiny_mushroom.memtype import MemoryType
 
         if self.core is not None:
             raise RuntimeError("this worker already has a ROM open")
-        if mode not in (MODE_RENDER, MODE_PLAY):
+        if mode not in (MODE_RENDER, MODE_PLAY, MODE_AUDITION):
             raise RuntimeError(f"unknown worker mode {mode!r}")
+        if mode == MODE_AUDITION:
+            # No cartridge, no addresses and no savestates: the files this
+            # worker plays arrive with each request, and a sound-only core is
+            # the whole of what it holds -- see :mod:`shiny_mushroom.emu.audition`.
+            self.core = MesenCore(audio=audio, single_track=True)
+            self._core_digest = library_digest(self.core.library)
+            self.audition = AuditionSession(core=self.core)
+            return self._opened(mode)
+        if rom is None:
+            raise RuntimeError(f"a {mode} worker needs a cartridge to open")
 
         # Resolved before the core is built, so a base this build does not have
         # -- or a feature it does not declare -- is refused while the process
@@ -107,17 +139,62 @@ class _Session:
             # settings as it is constructed, which is what LoadRom does.
             self.core.attach_controller()
         self.core.load_rom(rom)
+        self._core_digest = library_digest(self.core.library)
         self._state_dir = tempfile.TemporaryDirectory(prefix="shiny_mushroom-states-")
         state_dir = Path(self._state_dir.name)
+
+        keys: dict[bytes, bytes] = {}
+        contexts = None
+        if cache is not None:
+            opened = {
+                "base": base_id,
+                "target": target_id,
+                "addresses": role_addresses,
+                "features": features,
+                "counts": role_counts,
+            }
+            code = code_digest()
+            keys = {
+                b"boot": cache_key(self.core, b"boot", code, self._core_digest, opened)
+            }
+            if not playing:
+                # The boot is a function of every byte; the sprite art file
+                # outlives a build that changed only levels -- see
+                # :mod:`shiny_mushroom.emu.level_mask`.
+                art_image, contexts = level_mask.art_image(
+                    Path(rom), self.core.read_all(MemoryType.SNES_PRG_ROM), addresses
+                )
+                keys[b"sprite art"] = cache_key(
+                    self.core,
+                    b"sprite art",
+                    code,
+                    self._core_digest,
+                    opened,
+                    image=art_image,
+                )
+        boot = boot_cache.BootCache(cache, keys[b"boot"]) if cache is not None else None
         if playing:
             self.play = PlaySession(
-                core=self.core, state_dir=state_dir, addresses=addresses
+                core=self.core,
+                state_dir=state_dir,
+                addresses=addresses,
+                boot_cache=boot,
             )
             session = self.play
         else:
             self.loader = SmwLevelLoader(
-                core=self.core, state_dir=state_dir, addresses=addresses
+                core=self.core,
+                state_dir=state_dir,
+                addresses=addresses,
+                boot_cache=boot,
+                art_file=(
+                    art_cache.ArtCache(cache, keys[b"sprite art"])
+                    if cache is not None
+                    else None
+                ),
+                art_context=contexts,
             )
+            self.loader.read_art_file()
             session = self.loader
         # Before the boot, so a cartridge that BRKs on its way to the title
         # screen is reported as that rather than as a cart that never booted.
@@ -126,7 +203,20 @@ class _Session:
             self.play.open()
         else:
             self.loader.prepare()
-        return {"version": list(self.core.version), "mode": mode}
+        self._boot = "restored" if session.boot_restored else "booted"
+        return self._opened(mode)
+
+    def _opened(self, mode: str) -> dict[str, Any]:
+        """The ``open`` reply: the core's version, the digest of its library
+        -- which names the core in the player capture's cache key -- and
+        whether the cartridge was ``"booted"`` or ``"restored"`` from the
+        boot cache."""
+        return {
+            "version": list(self.core.version),
+            "core": self._core_digest,
+            "mode": mode,
+            "boot": self._boot,
+        }
 
     # -- playing -----------------------------------------------------------
 
@@ -139,6 +229,25 @@ class _Session:
         if self.loader is None:
             raise RuntimeError("no ROM is open")
         return self.loader
+
+    def _auditioning(self):
+        if self.audition is None:
+            raise RuntimeError("this worker is not an audition session")
+        return self.audition
+
+    # -- auditioning -------------------------------------------------------
+
+    def play_file(self, path: Path) -> tuple[dict[str, Any], list[bytes]]:
+        """Play one ``.spc``, replacing whatever was playing."""
+        self._auditioning().play(path)
+        return {}, []
+
+    def stop_file(self) -> tuple[dict[str, Any], list[bytes]]:
+        self._auditioning().stop()
+        return {}, []
+
+    def audition_status(self) -> tuple[dict[str, Any], list[bytes]]:
+        return dict(self._auditioning().status()), []
 
     def enter_level(
         self, level: int, patches: dict[int, bytes], options: dict[str, Any]
@@ -176,7 +285,7 @@ class _Session:
             int(request["y"]),
             base64.b64decode(request["tile_settings"]),
             base64.b64decode(request["event_flags"]),
-            _patches(request) or None,
+            decode_patches(request.get("patches", {})) or None,
         )
         return {
             "duration": entry.duration,
@@ -223,22 +332,39 @@ class _Session:
         session = self._playing()
         return {}, [RamView(session.core, session.addresses).slots(table)]
 
+    def hold_buttons(self, buttons: int) -> None:
+        """Hold exactly ``buttons`` from now on. **Runs on the reading thread.**
+
+        The one request served off the reading thread rather than queued
+        behind the pump: a pump is a reply held open for up to a frame, and a
+        press that queued behind it would land a frame late -- two, on a
+        still screen. Applied as it is read instead, so a press is on the
+        emulated pad within a pipe write of being made. Before a play session
+        exists there is no pad to hold, and the press is dropped.
+        """
+        if self.play is not None:
+            self.play.set_buttons(buttons)
+
     def pump(
-        self, buttons: int, seen: int, paused: bool | None
+        self, buttons: int | None, seen: int, paused: bool | None
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """One turn of the play loop: buttons in, the next picture out.
+        """One turn of the play loop: pause state in, the next picture out.
 
         Everything the window needs per frame in one round trip, because the
         alternative is three, and this one runs sixty times a second. A long
-        poll: the buttons land first, then the reply is **held until the next
-        frame** (or the wait's timeout), so frames cross the pipe at the
-        emulator's own cadence -- see
-        :meth:`~shiny_mushroom.emu.play.PlaySession.await_frame`.
+        poll: the reply is **held until the next frame** (or the wait's
+        timeout), so frames cross the pipe at the emulator's own cadence --
+        see :meth:`~shiny_mushroom.emu.play.PlaySession.await_frame`.
+
+        ``buttons`` may still ride a pump, for a caller that drives the pad
+        and the picture from one loop; the window does not, because a press
+        it made would wait for the reply in flight -- see :meth:`hold_buttons`.
         """
         session = self._playing()
         if paused is not None:
             session.set_paused(paused)
-        session.set_buttons(buttons)
+        if buttons is not None:
+            session.set_buttons(buttons)
         frame = session.await_frame(seen)
         header = {
             "sequence": frame.sequence if frame else seen,
@@ -264,78 +390,8 @@ class _Session:
     def load_level(
         self, level: int, patches: dict[int, bytes], footprints: bool = False
     ) -> tuple[dict[str, Any], list[bytes]]:
-        from shiny_mushroom.sprite_art import encode_tiles
-
         snapshot = self._rendering().load(level, patches or None, footprints=footprints)
-        header = {
-            "level": snapshot.level,
-            "duration": snapshot.duration,
-            "screen_mode": snapshot.screen_mode,
-            "back_area_color": snapshot.back_area_color,
-            # Small enough for the JSON header: a level has a handful of
-            # distinct sprite numbers and each draws a few tiles. The bulk
-            # blobs below are the memories, which are not.
-            "sprite_art": {
-                str(number): encode_tiles(tiles)
-                for number, tiles in snapshot.sprite_art.items()
-            },
-            # The custom sprites' extra-byte stride, off the cartridge's own
-            # count table: whoever parses this snapshot's stream needs it.
-            "extra_counts": {
-                str(number): count for number, count in snapshot.extra_counts.items()
-            },
-            # One list of tilemap offsets per object. A couple of thousand small
-            # integers for a whole level, so the header carries it rather than
-            # earning another blob.
-            "footprints": [sorted(cells) for cells in snapshot.footprints],
-            # Which kind of Layer 2 the level has, and where the loader left
-            # Layer 3. Small, and none of it is derivable on the far side: the
-            # kind comes from the cartridge's pointer table and the scroll from
-            # work RAM, and a snapshot that arrives without them renders every
-            # level as though its Layer 2 were a level and it had no Layer 3.
-            "layer2_background": snapshot.layer2_background,
-            "layer3_setting": snapshot.layer3_setting,
-            "layer3_x": snapshot.layer3_x,
-            "layer3_y": snapshot.layer3_y,
-            # The camera the Layer 3 scroll above is expressed against. Without
-            # it that scroll cannot be placed on the level at all -- see
-            # `shiny_mushroom.level.layer3_origin`.
-            "camera": [snapshot.camera_x, snapshot.camera_y],
-            # Where the game put the player. Two numbers, so the header rather
-            # than a blob, and not derivable on the far side: the entrance is a
-            # pair of indices into tables in bank $05 and a vertical level
-            # ignores one of them.
-            "spawn": [snapshot.spawn.x, snapshot.spawn.y],
-        }
-        blobs = [
-            snapshot.header,
-            snapshot.map16_low,
-            snapshot.map16_high,
-            snapshot.map16_defs,
-            snapshot.vram,
-            snapshot.cgram,
-            snapshot.sprites,
-            snapshot.objects,
-            snapshot.layer2_low,
-            snapshot.layer2_high,
-            snapshot.layer2_defs,
-            # The Layer 2 object stream and the five bytes in front of it, for
-            # the levels whose Layer 2 is a level. Cut out of the cartridge
-            # rather than out of RAM, so the far side cannot re-derive them
-            # from anything else in this reply.
-            snapshot.layer2_header,
-            snapshot.layer2_objects,
-            # The four pipe tables, concatenated: the framing carries a flat
-            # list of blobs and not a nested one, and they are all the same
-            # length, so the far side divides rather than being told where the
-            # cuts are. Not derivable there -- they are four bank $0D tables
-            # the capture followed the cartridge's own pointers to.
-            b"".join(snapshot.pipe_definitions),
-            # The custom tiles' definitions, one flat table off the cartridge
-            # where it carries the feature and empty where it does not.
-            snapshot.custom_defs,
-        ]
-        return header, blobs
+        return level_snapshot.to_wire(snapshot)
 
     def load_overworld(
         self, palettes: bool = True, patches: dict[int, bytes] | None = None
@@ -343,66 +399,7 @@ class _Session:
         snapshot = self._rendering().load_overworld(
             palettes=palettes, patches=patches or None
         )
-        header = {
-            "duration": snapshot.duration,
-            "back_area_color": snapshot.back_area_color,
-            # How many equal slices the submap-palette blob divides into. The
-            # blob is their concatenation because the framing carries a flat
-            # list of blobs, not a nested one.
-            "submaps": len(snapshot.submap_cgram),
-            # The sprite artwork rows, JSON-shaped: a few hundred small ints
-            # ride the header rather than earning a blob format of their own.
-            "sprite_art": [
-                [number, [list(row) for row in rows]]
-                for number, rows in snapshot.sprite_art
-            ],
-            # The player's marker rows, the same JSON shape without a number.
-            "player_art": [list(row) for row in snapshot.player_art],
-        }
-        blobs = [
-            snapshot.tiles,
-            snapshot.map16_defs,
-            snapshot.vram,
-            snapshot.cgram,
-            snapshot.layer2,
-            snapshot.translevels,
-            snapshot.directions,
-            snapshot.tile_settings,
-            snapshot.event_flags,
-            snapshot.level_events,
-            snapshot.level_directions,
-            snapshot.event_entries,
-            snapshot.event_pointers,
-            snapshot.event_l1_locations,
-            snapshot.event_l1_from,
-            snapshot.event_l1_to,
-            snapshot.event_stamps,
-            snapshot.event_stamp_props,
-            snapshot.destroy_events,
-            snapshot.destroy_locations,
-            snapshot.destroy_before,
-            snapshot.destroy_top,
-            snapshot.destroy_bottom,
-            snapshot.silent_tiles,
-            snapshot.sprite_slots,
-            snapshot.sprite_submap_disable,
-            snapshot.sprite_boo_x_offsets,
-            snapshot.sprite_boo_y_offsets,
-            snapshot.sprite_smoke_x_positions,
-            snapshot.sprite_smoke_y_positions,
-            b"".join(snapshot.submap_cgram),
-            snapshot.player_vram,
-            snapshot.player_cgram,
-            snapshot.warp_trigger_columns,
-            snapshot.warp_trigger_rows,
-            snapshot.warp_landings_x,
-            snapshot.warp_landings_y,
-            snapshot.exit_triggers,
-            snapshot.exit_landings,
-            snapshot.exit_landing_cells,
-            snapshot.level_names,
-        ]
-        return header, blobs
+        return overworld_snapshot.to_wire(snapshot)
 
     def replayed_overworld(self) -> tuple[dict[str, Any], list[bytes]]:
         tiles, layer2 = self._rendering().probe_replayed_overworld()
@@ -446,14 +443,54 @@ class _Session:
         }, []
 
     def close(self) -> None:
-        if self.core is not None:
-            self.core.release()
-            self.core = None
-        self.loader = None
-        self.play = None
-        if self._state_dir is not None:
-            self._state_dir.cleanup()
-            self._state_dir = None
+        # The savestate directory goes whether or not the core lets go
+        # cleanly: a release that raises is the process's last act either way,
+        # and the directory is what would otherwise be left on disk.
+        try:
+            if self.core is not None:
+                self.core.release()
+                self.core = None
+        finally:
+            self.loader = None
+            self.play = None
+            self.audition = None
+            if self._state_dir is not None:
+                self._state_dir.cleanup()
+                self._state_dir = None
+
+
+def cache_key(
+    core: Any,
+    kind: bytes,
+    code: bytes,
+    library: str,
+    opened: dict[str, Any],
+    image: bytes | None = None,
+) -> bytes:
+    """The key ``kind`` of cache is filed under for the cartridge ``core`` has
+    open -- :func:`~shiny_mushroom.emu.disk_cache.cartridge_key` over what the
+    core holds.
+
+    The image and the configuration are read **off the core**, not the file
+    and not the defaults: the image as mapped is what runs, and the
+    configuration is the one this load pushed. ``opened`` is everything the
+    worker was opened with besides the ROM -- base, target, the build's role
+    addresses and counts, its features. ``image`` stands for the core's image
+    where given: the sprite art file's level-masked digest
+    (:func:`~shiny_mushroom.emu.level_mask.art_image`).
+    """
+    from shiny_mushroom.emu.disk_cache import cartridge_key
+    from shiny_mushroom.memtype import MemoryType
+
+    assert core.config is not None
+    return cartridge_key(
+        kind,
+        code,
+        core.read_all(MemoryType.SNES_PRG_ROM) if image is None else image,
+        library,
+        bytes(core.config),
+        {**opened, "features": sorted(opened.get("features") or ())},
+    )
 
 
 def _dispatch(
@@ -490,7 +527,7 @@ def _serve(
         return {"pong": True}, []
     if op == "open":
         return session.open_rom(
-            Path(request["rom"]),
+            Path(request["rom"]) if request.get("rom") else None,
             request.get("mode", MODE_RENDER),
             audio=bool(request.get("audio", True)),
             base_id=request.get("base"),
@@ -498,16 +535,18 @@ def _serve(
             role_addresses=request.get("addresses"),
             features=request.get("features"),
             role_counts=request.get("counts"),
+            cache=Path(request["cache"]) if request.get("cache") else None,
         ), []
     if op == "load":
         return session.load_level(
             int(request["level"]),
-            _patches(request),
+            decode_patches(request.get("patches", {})),
             bool(request.get("footprints", False)),
         )
     if op == "overworld":
         return session.load_overworld(
-            bool(request.get("palettes", True)), _patches(request)
+            bool(request.get("palettes", True)),
+            decode_patches(request.get("patches", {})),
         )
     if op == "overworld_replay":
         return session.replayed_overworld()
@@ -521,7 +560,9 @@ def _serve(
         )
     if op == "enter":
         return session.enter_level(
-            int(request["level"]), _patches(request), request.get("options", {})
+            int(request["level"]),
+            decode_patches(request.get("patches", {})),
+            request.get("options", {}),
         )
     if op == "enter_overworld":
         return session.enter_overworld(request)
@@ -538,19 +579,52 @@ def _serve(
     if op == "loadout":
         return session.loadout(request.get("player", {}))
     if op == "pump":
+        buttons = request.get("buttons")
         return session.pump(
-            int(request.get("buttons", 0)),
+            None if buttons is None else int(buttons),
             int(request.get("seen", 0)),
             request.get("paused"),
         )
+    if op == "play":
+        return session.play_file(Path(request["path"]))
+    if op == "stop":
+        return session.stop_file()
+    if op == "status":
+        return session.audition_status()
     raise RuntimeError(f"unknown request {op!r}")
 
 
-def _patches(request: dict[str, Any]) -> dict[int, bytes]:
-    return {
-        int(offset): base64.b64decode(data)
-        for offset, data in request.get("patches", {}).items()
-    }
+#: The one request that is not answered: ``{"op": "buttons", "buttons": n}``
+#: is applied by the reading thread the moment it is read and never reaches
+#: the serving loop, so nothing is written back for it and the request after
+#: it still gets the next reply. See :meth:`_Session.hold_buttons`.
+BUTTONS_OP = "buttons"
+
+
+def _read_requests(
+    stdin: BinaryIO, session: _Session, inbox: queue.SimpleQueue
+) -> None:
+    """Read the pipe until it closes, handing every request on but one.
+
+    The serving thread is inside a pump for most of a run -- a reply held
+    open until the next frame -- so it cannot also be the one that notices a
+    press. This thread does nothing but read: a buttons request is applied
+    here and dropped, everything else is queued for the serving thread in
+    the order it arrived, and the end of the stream is queued as ``None``.
+    """
+    while True:
+        try:
+            request, _ = protocol.read_message(stdin)
+        except protocol.ProtocolError:
+            inbox.put(None)  # the parent went away; that is a normal shutdown
+            return
+        if request.get("op") == BUTTONS_OP:
+            try:
+                session.hold_buttons(int(request.get("buttons", 0)))
+            except Exception:  # noqa: BLE001 - a press is not worth a dead worker
+                _log.debug("a buttons request could not be applied", exc_info=True)
+            continue
+        inbox.put(request)
 
 
 def main() -> int:
@@ -570,12 +644,18 @@ def main() -> int:
     configure_logging()
 
     session = _Session()
+    inbox: queue.SimpleQueue = queue.SimpleQueue()
+    threading.Thread(
+        target=_read_requests,
+        args=(stdin, session, inbox),
+        daemon=True,
+        name="emu-stdin",
+    ).start()
     try:
         while True:
-            try:
-                request, _ = protocol.read_message(stdin)
-            except protocol.ProtocolError:
-                return 0  # the parent went away; that is a normal shutdown
+            request = inbox.get()
+            if request is None:
+                return 0
             try:
                 header, blobs = _dispatch(session, request)
             except Exception as exc:  # noqa: BLE001 - the boundary reports everything

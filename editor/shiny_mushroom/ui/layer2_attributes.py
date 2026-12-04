@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shiny_mushroom.tilemap_word import word_of
 from shiny_mushroom.ui.palette_grid import Swatch, SwatchGrid
 from shiny_mushroom.ui.tips import wrap_tip
 
@@ -35,19 +36,6 @@ SWATCH_CELL = 12
 
 #: How many palette rows a Layer 2 word can name.
 PALETTE_ROWS = 8
-
-
-def layer2_word_of(
-    char: int, palette_row: int, x_flip: bool, y_flip: bool, priority: bool
-) -> int:
-    """The 16-bit entry these attribute choices spell."""
-    return (
-        (char & 0x3FF)
-        | ((palette_row & 0x07) << 10)
-        | (0x2000 if priority else 0)
-        | (0x4000 if x_flip else 0)
-        | (0x8000 if y_flip else 0)
-    )
 
 
 class Layer2Attributes(QWidget):
@@ -111,7 +99,7 @@ class Layer2Attributes(QWidget):
 
     def composed(self, char: int) -> int:
         """``char`` under the settings as they stand, as a Layer 2 word."""
-        return layer2_word_of(
+        return word_of(
             char,
             self._palette_row.value(),
             self._x_flip.isChecked(),
@@ -125,7 +113,7 @@ class Layer2Attributes(QWidget):
 
         ``word`` is anything answering ``palette_row``, ``x_flip``,
         ``y_flip`` and ``priority`` -- a
-        :class:`~shiny_mushroom.ui.tile_palette.Layer2Word`.
+        :class:`~shiny_mushroom.tilemap_word.Layer2Word`.
         """
         for control, value in (
             (self._palette_row, word.palette_row),
@@ -182,5 +170,4 @@ __all__ = [
     "PALETTE_ROWS",
     "SWATCH_CELL",
     "Layer2Attributes",
-    "layer2_word_of",
 ]

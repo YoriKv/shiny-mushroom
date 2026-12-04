@@ -108,14 +108,14 @@ class FloatingSelection[T]:
 
     A **lift** additionally owes :attr:`holes`: the spots its tiles came
     from, held blank while the float is in the air. Deleting a float is the
-    one gesture that reaches for ``base`` -- it writes only the hole a move
+    one gesture that reaches for ``baseline`` -- it writes only the hole a move
     owed, so a deleted paste puts back what was beneath and a deleted lift
     stays the deletion it looks like.
     """
 
     #: The document before the float existed -- what a drag re-derives each
     #: move from, and what deleting the float writes its holes over.
-    base: T
+    baseline: T
     #: The document as the float last wrote it. The float only owns the top
     #: of the stack while this *is* the present; an edit from anywhere else
     #: -- there should be none, but the check is what makes that a fact --
@@ -126,7 +126,7 @@ class FloatingSelection[T]:
     entries: tuple[tuple[int, int, int], ...]
     #: Where the corner currently sits, in the caller's grid.
     anchor: tuple[int, int]
-    #: Whether ``doc`` differs from ``base`` at all. A paste of values onto
+    #: Whether ``doc`` differs from ``baseline`` at all. A paste of values onto
     #: their own kind commits nothing, and a float over nothing has no step
     #: to rewrite -- its first real move commits one.
     committed: bool
@@ -234,6 +234,15 @@ def landing(
     return placed
 
 
+#: What a float's steps are called. A paste names its own step when it
+#: lands, and every drag after refines that one; a float starts a step itself
+#: only on a lift's first move, the delete of a lift that never moved, and
+#: the first move of a paste an undo put back into hand -- the paste again.
+MOVE_LABEL = "Move Tiles"
+DELETE_LABEL = "Delete Tiles"
+PASTE_LABEL = "Paste Tiles"
+
+
 class FloatStep(Enum):
     """What a settle or a cancel did with the float's one history step --
     all the editor needs back to say what happened."""
@@ -335,9 +344,15 @@ class FloatController[S, T](ABC):
 
     @abstractmethod
     def commit(
-        self, held: FloatingSelection[T], document: T, mark: SelectionMark[S]
+        self,
+        held: FloatingSelection[T],
+        document: T,
+        mark: SelectionMark[S],
+        *,
+        label: str,
     ) -> bool:
-        """Start the float's step at ``document``, reporting whether it took."""
+        """Start the float's step at ``document``, called ``label``, reporting
+        whether it took."""
 
     @abstractmethod
     def abandon(self, previous: T) -> None:
@@ -358,7 +373,7 @@ class FloatController[S, T](ABC):
     def moved(self, held: FloatingSelection[T], anchor: tuple[int, int]) -> T:
         """The document a settle at ``anchor`` writes. Overridden by an
         editor with tables to carry beside the tiles."""
-        return self.place(held.base, floated(held, anchor, self.spot))
+        return self.place(held.baseline, floated(held, anchor, self.spot))
 
     def finished(  # noqa: B027 - optional
         self, held: FloatingSelection[T], anchor: tuple[int, int], previous: T
@@ -374,10 +389,15 @@ class FloatController[S, T](ABC):
         self.replace(held, document, mark)
 
     def write(
-        self, held: FloatingSelection[T], document: T, mark: SelectionMark[S]
+        self,
+        held: FloatingSelection[T],
+        document: T,
+        mark: SelectionMark[S],
+        *,
+        label: str,
     ) -> None:
-        """Start a step at ``document`` for a cancel."""
-        self.commit(held, document, mark)
+        """Start a step at ``document``, called ``label``, for a cancel."""
+        self.commit(held, document, mark, label=label)
 
     # -- the gestures ---------------------------------------------------------
 
@@ -457,16 +477,16 @@ class FloatController[S, T](ABC):
 
     def carry(
         self,
-        base: T,
+        baseline: T,
         entries: tuple[tuple[int, int, int], ...],
         anchor: tuple[int, int],
         mark: SelectionMark[S],
     ) -> None:
-        """Take a landed paste into hand: committed -- ``base`` is what it
+        """Take a landed paste into hand: committed -- ``baseline`` is what it
         landed on -- but floating, the one edit a drag may still move."""
         document = self.document()
         self.held = FloatingSelection(
-            base, document, entries, anchor, document is not base, mark=mark
+            baseline, document, entries, anchor, document is not baseline, mark=mark
         )
 
     def hover(self, x: int, y: int) -> None:
@@ -482,7 +502,7 @@ class FloatController[S, T](ABC):
         if anchor == self.anchor:
             return
         self.anchor = anchor
-        display = self.place(held.base, floated(held, anchor, self.spot))
+        display = self.place(held.baseline, floated(held, anchor, self.spot))
         previous = self._showing()
         if display is not previous:
             self.show(previous, display)
@@ -523,18 +543,20 @@ class FloatController[S, T](ABC):
             # can, but rewriting a stranger's step is worse than landing,
             # and the check is what makes "no gesture can" a fact.
             return self._give_up(previous)
-        elif document is not held.base and not self.commit(held, document, mark):
+        elif document is not held.baseline and not self.commit(
+            held, document, mark, label=MOVE_LABEL if held.holes else PASTE_LABEL
+        ):
             # The float had changed nothing until this move, and the write of
             # the move was refused: put the hover's pixels back.
             return self._give_up(previous)
         self.finished(held, anchor, previous)
         now = self.document()
         self.held = FloatingSelection(
-            held.base,
+            held.baseline,
             now,
             held.entries,
             anchor,
-            now is not held.base,
+            now is not held.baseline,
             holes=held.holes,
             mark=mark,
         )
@@ -552,7 +574,7 @@ class FloatController[S, T](ABC):
             return FloatStep.NOTHING
         self.select(self.nothing())
         target = self.place(
-            held.base,
+            held.baseline,
             dict.fromkeys(
                 (
                     index
@@ -571,10 +593,10 @@ class FloatController[S, T](ABC):
             # is claimed -- `settle` refuses on the same test.
             self.abandon(previous)
             return FloatStep.LANDED
-        elif target is not held.base:
+        elif target is not held.baseline:
             # A lift that never moved: deleting it is the plain delete it
             # looks like, one step of its own.
-            self.write(held, target, held.mark)
+            self.write(held, target, held.mark, label=DELETE_LABEL)
         return FloatStep.WRITTEN
 
     def _showing(self) -> T:

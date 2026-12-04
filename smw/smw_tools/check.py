@@ -2,9 +2,11 @@
 
 Two independent comparisons, and they answer different questions:
 
-1. Against the hashes in rom_versions.py. This is the gate. It decides
-   pass/fail, needs no files on disk beyond the source tree, and works for all
-   five releases. Never weaken it.
+1. Against what the target itself expects of its bytes -- the No-Intro hashes
+   in rom_versions.py for a shipped release, a base's own pin for a derived
+   one (:mod:`bases`, ``target.expectation``). This is the gate. It decides
+   pass/fail and needs no files on disk beyond the source tree. Never weaken
+   it.
 2. Against a reference dump on disk, when one is supplied. This is a diagnostic,
    not a gate -- a dump can be headered, a bad rip, or a hack base, and none of
    those make the build wrong. A mismatch here prints where the two differ so

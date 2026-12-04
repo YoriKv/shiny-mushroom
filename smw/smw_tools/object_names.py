@@ -106,11 +106,28 @@ def _table(text: str, label: str) -> dict[int, str]:
     contiguous, and reading past one means reading the next table's names into
     it. A `dl` that is not a named routine is skipped rather than ending the
     run, so a table with a raw hole in it keeps the entries after the hole.
+
+    A feature's arm inside the table -- an ``if !Define_...`` whose entries
+    point an object at the feature's own routine, with the stock entries in
+    the ``else`` arm -- is read for the stock names: the feature's arm is
+    skipped and the directives are not entries.
     """
     lines = text.splitlines()
     start = next(n for n, line in enumerate(lines) if line.startswith(f"{label}:"))
     entries: dict[int, str] = {}
+    skipping = False
     for line in lines[start + 1 :]:
+        word = line.split(";")[0].strip()
+        if word.startswith("if "):
+            skipping = True
+            continue
+        if word == "else":
+            skipping = False
+            continue
+        if word == "endif":
+            continue
+        if skipping:
+            continue
         if not line.lstrip().startswith("dl "):
             break
         match = _ENTRY.match(line)

@@ -1,7 +1,10 @@
 """The level graphics editor: a modal over the level's own graphics row.
 
-Which file each of the eight VRAM slots loads, over what the level header's
-two tilesets would load (:mod:`shiny_mushroom.level_graphics`). Modal for
+Which file each of the sixteen slots loads -- the Layer 1 and 2 tiles, the
+sprite tiles, the animated tiles and Layer 3's tiles and tilemap, grouped
+under those headings and named in the model's words
+(:data:`~shiny_mushroom.level_graphics.SLOT_GROUPS`) -- over what the level
+header's two tilesets would load (:mod:`shiny_mushroom.level_graphics`). Modal for
 the header dialog's reason -- a small, self-contained set of decisions about
 the level as a whole, with nothing on the canvas to point at while making
 them -- and a dialog of its own rather than a page of that one because the
@@ -23,19 +26,19 @@ accept offers when the row first names a file.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -43,22 +46,42 @@ from PySide6.QtWidgets import (
 )
 
 from shiny_mushroom.graphics import CGRAM_ROWS, row_name
+from shiny_mushroom.header import field_value
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.level_graphics import (
+    ADDED_FILE,
+    ANIMATED_FILES,
     ANIMATED_TILES,
+    BACKGROUND_FILES,
+    CATALOGUE_OF_SLOT,
+    EDITED_SLOTS,
     INHERIT_ROW,
+    LAYER3_FILES,
     LAYER_ROW,
-    OTHER_VRAM,
-    SLOT_WORDS,
+    SLOT_FILES,
+    SLOT_GROUPS,
     SPRITE_ROW,
+    TILEMAP_COVERS,
+    TILEMAP_FILES,
     animated_file,
+    compact_files,
+    file_of,
+    is_compact,
     is_inherit,
+    other_vram,
+    slot_file,
+    slot_label,
     slot_sheets,
+    slot_title,
     takes_a_row,
+    tilemap_sizes_for,
+    tilemap_word_for,
+    vram_bands,
+    with_files,
 )
 from shiny_mushroom.level_tiles import Area, surface_of_file, tiles_of_file
 from shiny_mushroom.pixel_edit import Surface
-from shiny_mushroom.ui.dialogs import ChoiceBox
+from shiny_mushroom.ui.dialogs import ChoiceBox, WheelNeedsFocus, ok_cancel, warn
 from shiny_mushroom.ui.level_tiles_pane import (
     LevelTilesPane,
     TilesHost,
@@ -68,12 +91,35 @@ from shiny_mushroom.ui.level_tiles_pane import (
 )
 from shiny_mushroom.ui.pixel_editor import PixelEditor
 from shiny_mushroom.ui.render import raster_to_image
+from shiny_mushroom.ui.searchable_combo import SearchableComboBox
 from shiny_mushroom.ui.tables import style_note
 from shiny_mushroom.ui.tips import wrap_tip
-from shiny_mushroom.ui.vram_slots import ROW_GAP, Region, Slot, VramSlots
+from shiny_mushroom.ui.vram_slots import ROW_GAP, Slot, VramRun, VramSlots
 from shiny_mushroom.ui.zooming import ZoomedArea, ZoomPicker
-from smw_tools.graphics import FILE_NUMBERS, GraphicsError, fits_a_slot
-from smw_tools.level_graphics import INHERIT, LAYER_SLOTS, SLOTS, UPLOAD_SLOTS
+from smw_tools.graphics import FILE_NUMBERS, GraphicsError, fits_a_slot, name_for
+from smw_tools.graphics_memory import FORMAT_4BPP
+from smw_tools.level_graphics import (
+    COMPACT_MODES,
+    COMPACT_SLOTS,
+    LAYER_SLOTS,
+    TILEMAP_SIZES,
+    UPLOAD_SLOTS,
+    tilemap_layout,
+    tilemap_word,
+)
+
+#: The slots the dialog edits, in its order: the eight VRAM slots, the
+#: animated tiles, then BG2, BG3, the four Layer 3 graphics slots and the
+#: Layer 3 tilemap -- all sixteen of the row.
+SLOTS = EDITED_SLOTS
+
+#: The slot the picture behind the dialog cannot follow as it is picked:
+#: the animated tiles, which reach VRAM out of a WRAM buffer no capture
+#: holds. The eight upload slots, BG2 and BG3 and the five Layer 3 slots are
+#: written into the capture (:func:`shiny_mushroom.cart_image.
+#: vram_with_graphics`, :func:`~shiny_mushroom.cart_image.vram_with_compact`,
+#: :func:`~shiny_mushroom.cart_image.vram_with_layer3`).
+UNPREVIEWED = ("AN2",)
 
 TITLE = "Level Graphics"
 
@@ -117,6 +163,68 @@ ANIMATED_NOTE = (
     "them, where the other eight are shown as you pick them."
 )
 
+#: Said while BG2 or BG3 names a file in a level mode that is never laid out
+#: compactly (:data:`smw_tools.level_graphics.COMPACT_MODES`): the cartridge
+#: loads the level as though neither slot named anything.
+UNLOADED_COMPACT_NOTE = (
+    "Level mode {mode:02X} never loads BG2 or BG3: only a level that can be "
+    "laid out compactly has room for tiles $200-$2FF, and this one is loaded "
+    "as though neither slot named a file."
+)
+
+#: The headings a slot's list falls into: what the row names that the
+#: choices do not, the game's own files and the project's.
+NAMED_HEADING = "Named by this level"
+STOCK_HEADING = "The game's files"
+ADDED_HEADING = "The project's files"
+
+#: LT3's two layout controls.
+COVERS_TIP = (
+    "How much of Layer 3's 64x64 tilemap the file is uploaded over: only "
+    "sizes the file holds are offered."
+)
+STATUS_BAR_BOX = "Keep the status bar's rows"
+STATUS_BAR_TIP = (
+    "Leave the top five rows of the map to the status bar, uploading the file "
+    "from row 5 and skipping its own first five rows; clear, the file is "
+    "uploaded from the first row, over the status bar's."
+)
+
+
+class FileChoiceBox(WheelNeedsFocus, SearchableComboBox):
+    """A slot's list of files: searchable by number and by name, since a
+    project that imported a hack's graphics offers two or three hundred, and
+    headed by whose files they are."""
+
+
+def _fill_files(pick: SearchableComboBox, catalogue: Sequence[tuple[int, str, str]]):
+    """Add ``catalogue``'s files to ``pick`` under a heading for the game's
+    and one for the project's -- an added file is any number past the set's."""
+    heading = None
+    for number, name, purpose in catalogue:
+        wanted = STOCK_HEADING if number in FILE_NUMBERS else ADDED_HEADING
+        if wanted != heading:
+            pick.add_heading(wanted)
+            heading = wanted
+        pick.addItem(f"{name} - {purpose}", number)
+
+
+def _row_label(slot: str) -> QWidget:
+    """A row's label: what the slot is under its heading, and Lunar Magic's
+    abbreviation beside it in the note ink."""
+    widget = QWidget()
+    row = QHBoxLayout(widget)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.addWidget(QLabel(f"{slot_label(slot)}:"))
+    abbreviation = QLabel(slot)
+    style_note(abbreviation)
+    abbreviation.setWordWrap(False)
+    row.addWidget(abbreviation)
+    row.addStretch(1)
+    widget.setToolTip(wrap_tip(_slot_tip(SLOTS.index(slot))))
+    return widget
+
+
 #: Said over disabled slots when the level's mode is one the game prepares as
 #: a Mode 7 boss scene: the uploader takes the boss path before the feature's
 #: hooks, so the row would never be read
@@ -135,6 +243,20 @@ TILESET_UNKNOWN = "Tileset's file"
 #: the file every level loads unless it says otherwise, named outright
 #: because it is the same file on every cartridge.
 ANIMATED_ENTRY = "The game's: GFX33"
+
+#: The other slots' first entries, which no tileset fills either: BG2 and
+#: BG3 load nothing unless a level names a file, LG1-LG4 hold the game's
+#: own Layer 3 files, and LT3 leaves the tileset's Layer 3 image.
+FIRST_ENTRIES: dict[str, str] = {
+    "AN2": ANIMATED_ENTRY,
+    "BG2": "Nothing",
+    "BG3": "Nothing",
+    "LG1": "The game's: GFX28",
+    "LG2": "The game's: GFX29",
+    "LG3": "The game's: GFX2A",
+    "LG4": "The game's: GFX2B",
+    "LT3": "The tileset's Layer 3 image",
+}
 
 #: The window's reader for a header's two tileset rows -- the four files
 #: ``SpriteGFXList`` names for its sprite tileset and the four
@@ -177,19 +299,30 @@ VRAM_TIP = (
 VRAM_BAND_NAMES = {"FG1": "FG1 + Anims"}
 
 
-def _regions_after(index: int) -> tuple[Region, ...]:
-    """The VRAM between slot ``index`` and the next one, as lines for the
-    panel to write under that slot's band -- the tilemaps and the 2bpp
-    Layer 3 tiles of :data:`~shiny_mushroom.level_graphics.OTHER_VRAM`,
-    placed by their word addresses rather than pinned to FG3 by hand, so a
-    base that moves a slot moves the lines with it."""
-    below = SLOT_WORDS[index]
-    above = SLOT_WORDS[index + 1] if index + 1 < len(SLOT_WORDS) else None
+def _runs_after(
+    bands: Sequence[tuple[str, int]], index: int, compact: bool
+) -> tuple[VramRun, ...]:
+    """The VRAM between band ``index`` of ``bands`` and the next one, as
+    lines for the panel to write under that band -- the tilemaps and the
+    2bpp Layer 3 tiles of :func:`~shiny_mushroom.level_graphics.other_vram`
+    for the layout, placed by their word addresses rather than pinned to a
+    band by hand, so a layout that moves a slot moves the lines with it."""
+    below = bands[index][1] // 2
+    above = bands[index + 1][1] // 2 if index + 1 < len(bands) else None
     return tuple(
-        Region(name=what, address=hexnum(at, 4))
-        for at, what in OTHER_VRAM
+        VramRun(name=what, address=hexnum(at, 4))
+        for at, what in other_vram(compact)
         if below < at and (above is None or at < above)
     )
+
+
+def _spoken_for(slot: str) -> frozenset[int]:
+    """The tiles of ``slot``'s band the animated tiles own
+    (:data:`~shiny_mushroom.level_graphics.ANIMATED_TILES`): none of BG2's
+    or BG3's."""
+    if slot not in SLOTS[:UPLOAD_SLOTS]:
+        return frozenset()
+    return ANIMATED_TILES[SLOTS.index(slot)]
 
 
 @dataclass(frozen=True)
@@ -257,11 +390,6 @@ class _VramPane:
         )
 
 
-#: How a file the project added is described on a slot's list, the phrase
-#: :func:`shiny_mushroom.level_graphics.choices` uses.
-ADDED_FILE = "added file"
-
-
 class LevelGraphicsDialog(QDialog):
     """Edit a level's graphics row. :attr:`graphics` is the edited copy."""
 
@@ -285,6 +413,10 @@ class LevelGraphicsDialog(QDialog):
         vram: VramFor | None = None,
         tiles: TilesHost | None = None,
         area: Area | None = None,
+        layer3: Sequence[tuple[int, str, str]] = (),
+        tilemaps: Sequence[tuple[int, str, str]] = (),
+        tilemap_sizes: Mapping[int, int] | None = None,
+        backgrounds: Sequence[tuple[int, str, str]] = (),
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(TITLE)
@@ -306,6 +438,17 @@ class LevelGraphicsDialog(QDialog):
         #: are expanded out of
         #: (:func:`shiny_mushroom.level_graphics.animated_choices`).
         self._animated = tuple(animated)
+        #: And the Layer 3 slots' two
+        #: (:func:`shiny_mushroom.level_graphics.slot_choices`).
+        self._layer3 = tuple(layer3)
+        self._tilemaps = tuple(tilemaps)
+        #: What BG2 and BG3 may: the project's 4bpp files
+        #: (:data:`~shiny_mushroom.level_graphics.BACKGROUND_FILES`), which
+        #: is also what says whether the row as it stands lays the level out
+        #: compactly.
+        self._backgrounds = tuple(backgrounds)
+        #: Each tilemap file's length, which LT3's word records beside it.
+        self._tilemap_sizes = dict(tilemap_sizes or {})
         self._tileset_rows = tileset_rows
         self._slots: dict[str, QComboBox] = {}
         #: Each upload slot's Edit and Clone, and the tiles host they act
@@ -350,30 +493,40 @@ class LevelGraphicsDialog(QDialog):
             QShortcut(QKeySequence.StandardKey.Paste, self, self._paste_tiles)
         left = QVBoxLayout()
         panes.addLayout(left)
-        form = QFormLayout()
         held = self._graphics or INHERIT_ROW
+        offered = {
+            number
+            for catalogue in (
+                self._choices,
+                self._backgrounds,
+                self._animated,
+                self._layer3,
+                self._tilemaps,
+            )
+            for number, _name, _purpose in catalogue
+        }
+        fields: dict[str, QWidget] = {}
         for index, slot in enumerate(SLOTS):
-            animates = index >= UPLOAD_SLOTS
-            pick = ChoiceBox()
-            pick.addItem(ANIMATED_ENTRY if animates else TILESET_UNKNOWN, None)
-            for number, name, purpose in self._animated if animates else self._choices:
-                pick.addItem(f"{name} - {purpose}", number)
-            file = None if held[index] == INHERIT else held[index]
-            # A slot naming a file the choices do not list -- an added file
-            # the project has since dropped, or one no slot can take -- keeps
-            # it as a row of its own, so a dialog opened and accepted over
-            # such a level hands the same row back rather than quietly moving
-            # the slot.
-            if file is not None and self._offered_file(pick, file) < 0:
-                pick.addItem(f"GFX{file:02X} - {_unoffered(file)}", file)
+            uploads = index < UPLOAD_SLOTS
+            pick = FileChoiceBox()
+            pick.addItem(FIRST_ENTRIES.get(slot, TILESET_UNKNOWN), None)
+            file = file_of(slot_file(held, slot), slot)
+            # A slot naming a file the choices do not list -- one the project
+            # does not have, or one of a shape the slot cannot take -- keeps
+            # it as a row of its own that says which, so a dialog opened and
+            # accepted over such a level hands the same row back rather than
+            # quietly moving the slot.
+            catalogue = self._catalogue(slot)
+            if file is not None and all(file != n for n, _a, _b in catalogue):
+                pick.add_heading(NAMED_HEADING)
+                pick.addItem(f"{name_for(file)} - {_unoffered(file, offered)}", file)
+            _fill_files(pick, catalogue)
             pick.setCurrentIndex(self._offered_file(pick, file))
-            pick.setToolTip(wrap_tip(GRAPHICS_NOTE))
+            pick.setToolTip(wrap_tip(_slot_tip(index)))
             pick.currentIndexChanged.connect(self._slot_moved)
             self._slots[slot] = pick
-            label = QLabel(f"{slot}:")
-            label.setToolTip(_slot_tip(index))
             field: QWidget = pick
-            if tiles is not None and not animates:
+            if tiles is not None and uploads:
                 # The file the slot holds, painted in the pixel editor, or
                 # copied into a file of the project's own that the slot then
                 # names -- the two things a row is for beyond choosing.
@@ -404,8 +557,39 @@ class LevelGraphicsDialog(QDialog):
                 row.addWidget(clone_button)
                 self._edit_buttons[slot] = edit_button
                 self._clone_buttons[slot] = clone_button
-            form.addRow(label, field)
-        left.addLayout(form)
+            fields[slot] = field
+
+        # LT3's word is a layout as well as a file: how much of the 64x64
+        # map the file covers, and whether the status bar's rows are left
+        # standing (:func:`smw_tools.level_graphics.tilemap_word`).
+        self._covers = ChoiceBox()
+        self._covers.setToolTip(wrap_tip(COVERS_TIP))
+        self._covers.currentIndexChanged.connect(lambda _i: self._layout_moved())
+        self._status_bar = QCheckBox(STATUS_BAR_BOX)
+        self._status_bar.setToolTip(wrap_tip(STATUS_BAR_TIP))
+        self._status_bar.toggled.connect(lambda _on: self._layout_moved())
+        lt3 = slot_file(held, "LT3")
+        lt3_file = file_of(lt3, "LT3")
+        #: LT3's whole word as the dialog stands, layout and all -- held to a
+        #: size the file has, from the moment the dialog opens.
+        self._lt3_word = (
+            None
+            if lt3_file is None
+            else tilemap_word_for(lt3_file, self._tilemap_length(lt3_file), lt3)
+        )
+
+        #: The headings the rows stand under, by heading.
+        self._groups: dict[str, QGroupBox] = {}
+        for heading, members in SLOT_GROUPS:
+            box = QGroupBox(heading)
+            form = QFormLayout(box)
+            for slot in members:
+                form.addRow(_row_label(slot), fields[slot])
+                if slot == "LT3":
+                    form.addRow(QLabel("Covers:"), self._covers)
+                    form.addRow(QLabel(""), self._status_bar)
+            self._groups[heading] = box
+            left.addWidget(box)
 
         self._mode7_note = QLabel(MODE7_NOTE)
         self._mode7_note.setWordWrap(True)
@@ -415,6 +599,11 @@ class LevelGraphicsDialog(QDialog):
         self._animated_note.setWordWrap(True)
         style_note(self._animated_note)
         left.addWidget(self._animated_note)
+
+        self._compact_note = QLabel()
+        self._compact_note.setWordWrap(True)
+        style_note(self._compact_note)
+        left.addWidget(self._compact_note)
 
         note = QLabel(GRAPHICS_NOTE)
         note.setWordWrap(True)
@@ -429,14 +618,10 @@ class LevelGraphicsDialog(QDialog):
             )
             panes.addWidget(self._vram_pane.widget, 1)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(ok_cancel(self))
 
         self._refresh_tileset_files()
+        self._sync_tilemap_layout()
         self._weigh_the_mode()
         self._weigh_the_animated_tiles()
         self._show_vram()
@@ -447,17 +632,106 @@ class LevelGraphicsDialog(QDialog):
 
     @property
     def graphics(self) -> bytes:
-        """The edited graphics row: eight bytes, or empty when every slot
-        keeps its tileset's file -- which is a level with no row."""
-        row = bytes(
-            INHERIT if (file := self._slots[slot].currentData()) is None else file
-            for slot in SLOTS
+        """The edited graphics row, or empty when every slot keeps its
+        tileset's file -- which is a level with no row. The slots the dialog
+        does not show keep what the opened row held."""
+        row = with_files(
+            self._graphics,
+            {slot: self._word(slot) for slot in SLOTS},
         )
         return b"" if is_inherit(row) else row
 
+    def _word(self, slot: str) -> int | None:
+        """What the row holds for ``slot`` as the dialog stands: the file
+        picked, and for LT3 the tilemap's word over it, its layout kept from
+        the row that came in (:func:`~shiny_mushroom.level_graphics.
+        tilemap_word_for`)."""
+        file = self._slots[slot].currentData()
+        if slot != "LT3" or file is None:
+            return file
+        return self._lt3_word
+
+    def _tilemap_length(self, file: int) -> int:
+        """How long tilemap file ``file`` is, or the whole map's length for
+        one the project does not hold, whose word is then kept as it is."""
+        return self._tilemap_sizes.get(file, TILEMAP_SIZES[0])
+
+    @property
+    def tilemap_layout(self) -> tuple[int, bool] | None:
+        """LT3's layout as the dialog stands -- its size in bytes and whether
+        it keeps the status bar's rows -- or ``None`` with no tilemap."""
+        if self._lt3_word is None or self._slots["LT3"].currentData() is None:
+            return None
+        _file, size, whole = tilemap_layout(self._lt3_word)
+        return size, not whole
+
+    def set_tilemap_layout(self, size: int, keep_status_bar: bool) -> None:
+        """Drive the two layout controls, as a reader would."""
+        self._covers.setCurrentIndex(max(0, self._covers.findData(size)))
+        self._status_bar.setChecked(keep_status_bar)
+
+    def _sync_tilemap_layout(self) -> None:
+        """Offer the sizes LT3's file holds, and show its word's layout."""
+        file = self._slots["LT3"].currentData()
+        word = self._lt3_word if file is not None else None
+        self._covers.blockSignals(True)
+        self._status_bar.blockSignals(True)
+        try:
+            self._covers.clear()
+            sizes = (
+                TILEMAP_SIZES
+                if file is None
+                else tilemap_sizes_for(self._tilemap_sizes.get(file))
+            )
+            for size in sizes:
+                self._covers.addItem(f"{TILEMAP_COVERS[size]} (${size:X} bytes)", size)
+            if word is not None:
+                _file, size, whole = tilemap_layout(word)
+                self._covers.setCurrentIndex(max(0, self._covers.findData(size)))
+                self._status_bar.setChecked(not whole)
+            reads = takes_a_row(self._header)
+            self._covers.setEnabled(word is not None and reads)
+            self._status_bar.setEnabled(word is not None and reads)
+        finally:
+            self._covers.blockSignals(False)
+            self._status_bar.blockSignals(False)
+
+    def _layout_moved(self) -> None:
+        """A layout control moved: LT3's word follows, and the picture."""
+        file = self._slots["LT3"].currentData()
+        size = self._covers.currentData()
+        if file is None or size is None:
+            return
+        self._lt3_word = tilemap_word(
+            file, size=size, whole=not self._status_bar.isChecked()
+        )
+        self._announce()
+
+    def _catalogue(self, slot: str) -> tuple[tuple[int, str, str], ...]:
+        """What ``slot`` may name, by the catalogue its shape is
+        (:data:`~shiny_mushroom.level_graphics.CATALOGUE_OF_SLOT`)."""
+        return {
+            SLOT_FILES: self._choices,
+            BACKGROUND_FILES: self._backgrounds,
+            ANIMATED_FILES: self._animated,
+            LAYER3_FILES: self._layer3,
+            TILEMAP_FILES: self._tilemaps,
+        }[CATALOGUE_OF_SLOT[slot]]
+
     def _slot_moved(self) -> None:
         """A slot was pointed somewhere else: say what the row now is, and
-        show it."""
+        show it. A tilemap picked is laid out at its own length, keeping
+        whether the status bar stands (:func:`~shiny_mushroom.level_graphics.
+        tilemap_word_for`)."""
+        file = self._slots["LT3"].currentData()
+        if file is not None and file_of(self._lt3_word, "LT3") != file:
+            self._lt3_word = tilemap_word_for(
+                file, self._tilemap_length(file), self._lt3_word
+            )
+        self._sync_tilemap_layout()
+        self._announce()
+
+    def _announce(self) -> None:
         self.changed.emit(self.graphics)
         self._show_vram()
         self._weigh_the_animated_tiles()
@@ -516,6 +790,11 @@ class LevelGraphicsDialog(QDialog):
         offsets = colour_offsets_of(host)
 
         def save(painted: Surface) -> str:
+            # Against what was last saved, not what was first opened: a
+            # second save after a recolour or a stroke would otherwise
+            # report the same colours changed, write them again, and write
+            # the whole file again for nothing.
+            nonlocal baseline, held
             said = []
             colours = colour_edits(painted, baseline, offsets)
             if colours and host.save_colours is not None:
@@ -529,6 +808,8 @@ class LevelGraphicsDialog(QDialog):
             else:
                 note = host.save({number: tiles})
                 said.append(f"GFX{number:02X} written" + (f". {note}" if note else ""))
+            baseline = painted.palette
+            held = replace(held, tiles=tuple(tiles))
             return "; ".join(said)
 
         editor = PixelEditor(
@@ -552,7 +833,7 @@ class LevelGraphicsDialog(QDialog):
     def _warn(self, message: str) -> None:
         """Say that something did not work -- the seam the tests answer
         through, since a message box never returns offscreen."""
-        QMessageBox.warning(self, TITLE, message)
+        warn(self, message, title=TITLE)
 
     def clone_slot(self, index: int) -> int | None:
         """Copy the file slot ``index`` holds into a file of the project's
@@ -577,13 +858,21 @@ class LevelGraphicsDialog(QDialog):
 
     def _offer_added_file(self, number: int) -> None:
         """List ``number`` on every upload slot as an added file, where it
-        is not listed yet."""
-        entry = (number, f"GFX{number:02X}", ADDED_FILE)
+        is not listed yet, by the project's name for it and its format where
+        the host can say (:attr:`TilesHost.purpose`)."""
+        host = self._tiles_host
+        purpose = host.purpose(number) if host is not None and host.purpose else ""
+        entry = (number, name_for(number), purpose or ADDED_FILE)
         if entry not in self._choices:
             self._choices = (*self._choices, entry)
         for slot in SLOTS[:UPLOAD_SLOTS]:
             pick = self._slots[slot]
             if self._offered_file(pick, number) < 0:
+                if not any(
+                    pick.itemText(row) == ADDED_HEADING and pick.is_heading(row)
+                    for row in range(pick.count())
+                ):
+                    pick.add_heading(ADDED_HEADING)
                 pick.addItem(f"{entry[1]} - {entry[2]}", number)
 
     # -- the tiles page ---------------------------------------------------------
@@ -632,6 +921,32 @@ class LevelGraphicsDialog(QDialog):
         """
         opened = animated_file(self._graphics)
         self._animated_note.setVisible(animated_file(self.graphics) != opened)
+        self._weigh_the_compact_slots()
+
+    def _weigh_the_compact_slots(self) -> None:
+        """Say so while BG2 or BG3 names a file the level's mode will not
+        load (:data:`UNLOADED_COMPACT_NOTE`)."""
+        mode = field_value(self._header, "level_mode")
+        row = self.graphics or INHERIT_ROW
+        named = any(slot_file(row, slot) is not None for slot in COMPACT_SLOTS)
+        unloaded = named and mode not in COMPACT_MODES and takes_a_row(self._header)
+        self._compact_note.setText(UNLOADED_COMPACT_NOTE.format(mode=mode))
+        self._compact_note.setVisible(unloaded)
+
+    def _format_of(self, number: int) -> int | None:
+        """A file's format as far as the dialog's catalogues say: 4bpp for
+        one BG2 and BG3 are offered, and nothing a compact level asks about
+        otherwise."""
+        offered = any(number == one for one, _name, _purpose in self._backgrounds)
+        return FORMAT_4BPP if offered else None
+
+    @property
+    def compact(self) -> bool:
+        """Whether the row as it stands lays the level out compactly --
+        BG2 and BG3 in VRAM words ``$2000``-``$2FFF``, the layer tilemaps
+        moved up past them (:func:`~shiny_mushroom.level_graphics.
+        is_compact`)."""
+        return is_compact(self._header, self.graphics, self._format_of)
 
     # -- what VRAM holds ------------------------------------------------------
 
@@ -682,30 +997,46 @@ class LevelGraphicsDialog(QDialog):
         if pane is None:
             return
         held = pane.read(self.graphics)
-        files = self._effective_files()
+        compact = self.compact
+        eight = self._effective_files()
+        files = dict(zip(SLOTS[:UPLOAD_SLOTS], eight, strict=True))
+        if compact:
+            files.update(
+                zip(
+                    COMPACT_SLOTS,
+                    compact_files(self.graphics, eight, self._format_of),
+                    strict=True,
+                )
+            )
+        layer = [files[slot] for slot in SLOTS[:LAYER_SLOTS]]
+        if compact:
+            layer += [files[slot] for slot in COMPACT_SLOTS]
         if self._tiles_pane is not None:
             # The same capture, read as the tiles of one area under the row
             # as it stands -- so a slot moved on the other page moves what
             # file each of those tiles is written back into.
             vram, cgram = held if held is not None else (None, None)
-            self._tiles_pane.show_area(self._area, vram, cgram, files[:LAYER_SLOTS])
+            self._tiles_pane.show_area(self._area, vram, cgram, layer)
         try:
             sheets = (
-                () if held is None else slot_sheets(*held, pane.palette.currentData())
+                ()
+                if held is None
+                else slot_sheets(*held, pane.palette.currentData(), compact=compact)
             )
         except GraphicsError:
             sheets = ()
+        bands = vram_bands(compact)
         pane.view.set_slots(
             [
                 Slot(
                     name=VRAM_BAND_NAMES.get(slot, slot),
-                    file="" if files[index] is None else f"GFX{files[index]:02X}",
-                    address=hexnum(SLOT_WORDS[index], 4),
+                    file="" if files[slot] is None else f"GFX{files[slot]:02X}",
+                    address=hexnum(at // 2, 4),
                     sheet=raster_to_image(sheets[index]),
-                    spoken_for=ANIMATED_TILES[index],
-                    regions=_regions_after(index),
+                    spoken_for=_spoken_for(slot),
+                    runs=_runs_after(bands, index, compact),
                 )
-                for index, slot in enumerate(SLOTS[:UPLOAD_SLOTS])
+                for index, (slot, at) in enumerate(bands)
             ]
             if sheets
             else []
@@ -753,6 +1084,7 @@ class LevelGraphicsDialog(QDialog):
         reads = takes_a_row(self._header)
         for pick in self._slots.values():
             pick.setEnabled(reads)
+        self._sync_tilemap_layout()
         self._mode7_note.setVisible(not reads)
 
     @classmethod
@@ -769,6 +1101,10 @@ class LevelGraphicsDialog(QDialog):
         preview: Callable[[bytes], None] | None = None,
         tiles: TilesHost | None = None,
         area: Area | None = None,
+        layer3: Sequence[tuple[int, str, str]] = (),
+        tilemaps: Sequence[tuple[int, str, str]] = (),
+        tilemap_sizes: Mapping[int, int] | None = None,
+        backgrounds: Sequence[tuple[int, str, str]] = (),
     ) -> bytes | AreaPick | None:
         """Show the dialog; return the edited row, ``None`` if cancelled, or
         an :class:`AreaPick` when the tiles page asked the window to sweep
@@ -786,7 +1122,9 @@ class LevelGraphicsDialog(QDialog):
         for the panel that shows it (:data:`VramFor`); left out, the dialog
         is the decisions alone. ``choices`` is what each of the eight VRAM
         slots may name and ``animated`` what the ninth byte may
-        (:func:`shiny_mushroom.level_graphics.animated_choices`). ``tiles``
+        (:func:`shiny_mushroom.level_graphics.animated_choices`), and
+        ``layer3`` and ``tilemaps`` what LG1-LG4 and LT3 may, and
+        ``backgrounds`` what BG2 and BG3 may. ``tiles``
         is the window's side of the tiles page
         (:class:`~shiny_mushroom.ui.level_tiles_pane.TilesHost`); left out,
         there is no such page. ``area`` opens it on an area already picked.
@@ -801,6 +1139,10 @@ class LevelGraphicsDialog(QDialog):
             vram=vram,
             tiles=tiles,
             area=area,
+            layer3=layer3,
+            tilemaps=tilemaps,
+            tilemap_sizes=tilemap_sizes,
+            backgrounds=backgrounds,
         )
         if preview is not None:
             dialog.changed.connect(preview)
@@ -826,31 +1168,49 @@ def _takes_a_slot(file: int) -> bool:
     return file not in FILE_NUMBERS or fits_a_slot(file)
 
 
-def _unoffered(file: int) -> str:
-    """Why a file a slot names is not among the choices: one of the ten the
-    uploader never writes into a slot (:func:`smw_tools.graphics.fits_a_slot`),
-    or an added file the project no longer holds."""
-    if file in FILE_NUMBERS:
-        return "not a file a slot takes"
-    return "not in this project"
+def _unoffered(file: int, offered: set[int]) -> str:
+    """Why a file a slot names is not among its choices: a file of a shape
+    the slot cannot take -- one of the game's that is uploaded some other
+    way, or one the project has in another catalogue -- or a number the
+    project has no file under at all, which the cartridge loads as nothing
+    and an import of the hack's graphics would bring in."""
+    if file in FILE_NUMBERS or file in offered:
+        return "not a file this slot takes"
+    return "missing: the project has no such file"
 
 
 def _slot_tip(index: int) -> str:
-    """What a slot is, for the tooltip: which list fills it on a stock
-    cartridge, and which of that list's four entries -- or, for the ninth,
-    that it is not one of the eight at all."""
-    if index >= UPLOAD_SLOTS:
+    """What a slot is, for the tooltip: its name in full, which list fills it
+    on a stock cartridge and which of that list's entries -- or, for the
+    slots no tileset fills, what the cartridge does with them."""
+    slot = SLOTS[index]
+    title = f"{slot_title(slot)} ({slot})"
+    if slot == "AN2":
         return (
-            f"{SLOTS[index]}: the 384 tiles the animated blocks, lava, coins "
-            f"and conveyors are DMA'd out of. Decompressed and expanded into "
-            f"WRAM on the way into the level, not uploaded to a VRAM slot."
+            f"{title}: the file the animated blocks, lava, coins and conveyors "
+            f"are copied out of. Decompressed and expanded into WRAM on the way "
+            f"into the level, not uploaded to a VRAM slot. Not the level's own "
+            f"animations, whose frames name their files themselves: those are "
+            f"Level > Animations."
+        )
+    if slot in COMPACT_SLOTS:
+        return (
+            f"{title}: 128 more 4bpp tiles for Layer 1 and 2, Lunar Magic's. A "
+            f"level naming a file here is laid out compactly to make room for "
+            f"them -- its two layer tilemaps move up to $3000-$3FFF -- in any "
+            f"level mode but the boss rooms and the unusable ones. Naming "
+            f"nothing here copies in the slot before it."
+        )
+    if slot == "LT3":
+        return f"{title}: a Layer 3 tilemap file, drawn in place of the tileset's."
+    if slot.startswith("LG"):
+        return (
+            f"{title}: 2bpp tiles; the game's own GFX{0x27 + int(slot[2]):02X} "
+            f"where a level names none."
         )
     if index < LAYER_SLOTS:
-        return (
-            f"Layer slot {SLOTS[index]}: entry {index} of the FG/BG tileset's "
-            f"row of FGAndBGGFXList."
-        )
+        return f"{title}: entry {index} of the FG/BG tileset's row of FGAndBGGFXList."
     return (
-        f"Sprite slot {SLOTS[index]}: entry {index - LAYER_SLOTS} of the sprite "
-        f"tileset's row of SpriteGFXList."
+        f"{title}: entry {index - LAYER_SLOTS} of the sprite tileset's row of "
+        f"SpriteGFXList."
     )

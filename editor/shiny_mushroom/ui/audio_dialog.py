@@ -27,8 +27,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPalette
+from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -48,7 +48,8 @@ from PySide6.QtWidgets import (
 from shiny_mushroom.audio import AudioMap, MusicBank, Segment
 from shiny_mushroom.hexnum import hexnum
 from shiny_mushroom.project_music import ImportedSong
-from shiny_mushroom.ui.tables import PickedCells, style_note, style_table
+from shiny_mushroom.ui.scale_bar import BLUE, GREEN, ORANGE, PURPLE, ScaleBar, ground
+from shiny_mushroom.ui.tables import PickedCells, plain_table, style_note
 from shiny_mushroom.ui.theme import blended
 from shiny_mushroom.ui.tips import wrap_tip
 from smw_tools import audio
@@ -121,9 +122,14 @@ PORT_ROLE = Qt.ItemDataRole.UserRole + 1
 #: ARAM with one value handed to the engine, so it needs no rebuild -- and it
 #: is the *built* cartridge, so an edit not yet built is not in it.
 PREVIEW_TIP = (
-    "Hear this now, in the external emulator named in File > Settings. "
+    "Hear this now, through the editor's own sound chip. "
     "Plays what the cartridge was last built with."
 )
+
+#: What every Stop button says. A song loops as the engine loops it, so it
+#: plays until something stops it; an effect is a moment of sound and ends on
+#: its own, and stopping one early is the same button.
+STOP_TIP = "Stop what is playing. A song loops until it is stopped."
 
 _SONG_NOTES = {
     "Value": "What the game writes to the music mailbox to ask for this song.",
@@ -198,58 +204,37 @@ _SLOT_NOTES = {
     "Levels": "Every level in the cartridge whose header picks this row.",
 }
 
-#: How tall one ARAM bar is, and the gap under it -- the memory map's bank bar,
-#: which these are meant to read as.
-BAR_HEIGHT = 26
 
 #: How tall the mapping tab's upload table is allowed to get: its header and
 #: the four rows it will always have, and no share of the height beyond that.
 UPLOADS_HEIGHT = 140
 
-#: The narrowest a run may be painted. The engine's own variables are 1,280 of
-#: 65,536 bytes, and the warm-boot marker a quarter of that; they are part of
-#: the point, so they get a mark wide enough to have a colour.
-MINIMUM_WIDTH = 3
-
-#: How far the flat ground sits from the surface behind it, and how far a run
-#: the engine merely keeps is washed toward that ground. The same two numbers
-#: the memory map uses, for the same reason.
-GROUND_GREY = 0.22
+#: How far a run the engine merely keeps is washed toward the bar's ground.
 KEPT_WASH = 0.55
 
 #: The hues, on the memory map's one rule: what holds bytes you put there is
 #: coloured, what is free is green, and what is not yours is grey. Keyed by the
 #: blob that wrote the run, since that is what a reader would change.
 BLOB_COLORS = {
-    audio.ENGINE_BLOB: QColor(0xC2, 0x7B, 0x2E),
-    audio.SAMPLES_BLOB: QColor(0x8E, 0x5B, 0xC4),
-    audio.LEVEL_MUSIC_BLOB: QColor(0x3D, 0x7F, 0xC8),
-    audio.OVERWORLD_MUSIC_BLOB: QColor(0x3D, 0x7F, 0xC8),
-    audio.CREDITS_MUSIC_BLOB: QColor(0x3D, 0x7F, 0xC8),
+    audio.ENGINE_BLOB: ORANGE,
+    audio.SAMPLES_BLOB: PURPLE,
+    audio.LEVEL_MUSIC_BLOB: BLUE,
+    audio.OVERWORLD_MUSIC_BLOB: BLUE,
+    audio.CREDITS_MUSIC_BLOB: BLUE,
 }
 
-FREE_COLOR = QColor(0x46, 0x9E, 0x5E)
+FREE_COLOR = GREEN
 
 
 def segment_color(segment: Segment, palette: QPalette) -> QColor:
-    """The colour one run of ARAM is painted in.
-
-    The ground is derived rather than written down, for the memory map's
-    reason: it is the surface seen from a little way off, and a literal grey
-    that reads right against the light window is a smear against the dark one.
-    """
-    ground = blended(
-        palette.color(QPalette.ColorRole.WindowText),
-        palette.color(QPalette.ColorRole.Base),
-        GROUND_GREY,
-    )
+    """The colour one run of ARAM is painted in."""
     if segment.free:
         return FREE_COLOR
     if segment.blob is not None:
-        return BLOB_COLORS.get(segment.blob, ground)
+        return BLOB_COLORS.get(segment.blob, ground(palette))
     # A run the engine keeps at runtime: nothing was uploaded into it, so it is
     # the ground washed toward the surface rather than a colour of its own.
-    return blended(palette.color(QPalette.ColorRole.Base), ground, KEPT_WASH)
+    return blended(palette.color(QPalette.ColorRole.Base), ground(palette), KEPT_WASH)
 
 
 def describe(segment: Segment) -> str:
@@ -258,83 +243,33 @@ def describe(segment: Segment) -> str:
     return f"{where}   ·   {segment.name}   ·   {segment.size:,} bytes"
 
 
-class AramBar(QWidget):
+class AramBar(ScaleBar):
     """One reading of ARAM, painted to scale, with the run under the cursor
     pickable."""
-
-    #: A run was hovered, or ``None`` when the cursor left the bar.
-    hovered = Signal(object)
 
     def __init__(
         self, segments: Sequence[Segment] = (), parent: QWidget | None = None
     ) -> None:
         super().__init__(parent)
         self._segments: tuple[Segment, ...] = tuple(segments)
-        self.setMouseTracking(True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumHeight(BAR_HEIGHT)
-
-    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
-        return QSize(480, BAR_HEIGHT)
 
     def show_segments(self, segments: Sequence[Segment]) -> None:
         self._segments = tuple(segments)
         self.update()
 
-    def segment_at(self, x: int) -> Segment | None:
-        """Which run a point along the bar is in.
+    def _extent(self) -> int:
+        return audio.ARAM_SIZE
 
-        Off the *address* rather than off the painted rectangles, so a run too
-        narrow to have been drawn at its true width is still picked where it
-        really is -- the picture rounds, and this must not.
-        """
-        if not self._segments:
-            return None
-        width = max(self.width(), 1)
-        at = min(int(x * audio.ARAM_SIZE / width), audio.ARAM_SIZE - 1)
-        for one in self._segments:
-            if one.start <= at < one.end:
-                return one
-        return None
+    def _spans(self) -> list[tuple[Segment, int, int]]:
+        return [(one, one.start, one.end) for one in self._segments]
 
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt override
-        painter = QPainter(self)
-        palette = self.palette()
-        area = self.rect()
-        ground = blended(
-            palette.color(QPalette.ColorRole.WindowText),
-            palette.color(QPalette.ColorRole.Base),
-            GROUND_GREY,
-        )
-        painter.fillRect(area, ground)
-        for one, box in self._boxes(area):
-            painter.fillRect(box, segment_color(one, palette))
-        painter.setPen(ground.darker(140))
-        painter.drawRect(area.adjusted(0, 0, -1, -1))
+    def _describe(self, run: Segment) -> str:
+        return describe(run)
 
-    def _boxes(self, area: QRect) -> list[tuple[Segment, QRect]]:
-        """Every run and the rectangle it gets.
-
-        Both edges are rounded from the run's own address, so neighbours share
-        an edge exactly and the bar has no seams; a run that rounds to nothing
-        is widened rather than dropped.
-        """
-        made = []
-        for one in self._segments:
-            left = round(one.start * area.width() / audio.ARAM_SIZE)
-            right = round(one.end * area.width() / audio.ARAM_SIZE)
-            width = max(right - left, MINIMUM_WIDTH)
-            made.append((one, QRect(left, area.top(), width, area.height())))
-        return made
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
-        found = self.segment_at(event.position().toPoint().x())
-        self.setToolTip(describe(found) if found is not None else "")
-        self.hovered.emit(found)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
-        self.hovered.emit(None)
-        super().leaveEvent(event)
+    def _paint_run(
+        self, painter: QPainter, run: Segment, box: QRect, palette: QPalette
+    ) -> None:
+        painter.fillRect(box, segment_color(run, palette))
 
 
 class AudioDialog(QDialog):
@@ -363,6 +298,8 @@ class AudioDialog(QDialog):
     #: One sound effect should be heard: the mailbox that asks for it, and the
     #: value written there.
     effect_preview_asked = Signal(int, int)
+    #: Whatever is playing should stop.
+    stop_asked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -376,6 +313,10 @@ class AudioDialog(QDialog):
         #: residency that reading assumes.
         self._bars: dict[str, AramBar] = {}
         self._captions: dict[str, QLabel] = {}
+        #: One Stop per tab that can start something, enabled together while
+        #: anything plays -- what is playing is not the tab's, so every tab
+        #: offers to stop it.
+        self._stops: list[QPushButton] = []
 
         self._tabs = QTabWidget(self)
         self._tabs.addTab(self._build_music(), MUSIC_TAB)
@@ -393,20 +334,9 @@ class AudioDialog(QDialog):
     # -- building --------------------------------------------------------------
 
     def _table(self, columns: Sequence[str], notes: dict[str, str]) -> QTableWidget:
-        """A read-only table in the look every table in the editor shares."""
-        table = QTableWidget(0, len(columns), self)
-        table.setHorizontalHeaderLabels(list(columns))
-        for column, name in enumerate(columns):
-            held = notes.get(name)
-            if held is not None and table.horizontalHeaderItem(column) is not None:
-                table.horizontalHeaderItem(column).setToolTip(wrap_tip(held))
-        table.verticalHeader().setVisible(False)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        # Read-only unless the caller arms a column; the two that are editable
-        # say so for themselves.
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        style_table(table)
-        return table
+        """A read-only table in the look every table in the editor shares;
+        the two that are editable arm their own column after."""
+        return plain_table(columns, notes, parent=self)
 
     def _page(self, hint: str, *widgets: QWidget) -> QWidget:
         page = QWidget(self)
@@ -455,7 +385,7 @@ class AudioDialog(QDialog):
             row,
             self._songs,
             self._bank_note,
-            self._buttons(self._song_preview),
+            self._buttons(self._song_preview, self._stop_button()),
         )
 
     def _build_sfx(self) -> QWidget:
@@ -472,7 +402,7 @@ class AudioDialog(QDialog):
             SFX_HINT,
             self._effects,
             self._sfx_note,
-            self._buttons(self._effect_preview),
+            self._buttons(self._effect_preview, self._stop_button()),
         )
 
     def _build_aram(self) -> QWidget:
@@ -514,19 +444,13 @@ class AudioDialog(QDialog):
         self._preview = QPushButton("&Preview", self)
         self._preview.setToolTip(
             wrap_tip(
-                "Hear the selected song now, in the external emulator named "
-                "in File > Settings. No rebuild is needed."
+                "Hear the selected song now, through the editor's own sound "
+                "chip. No rebuild is needed."
             )
         )
         self._preview.setEnabled(False)
         self._preview.clicked.connect(self._preview_picked)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(self._import)
-        row.addWidget(self._preview)
-        row.addStretch(1)
-        holder = QWidget(self)
-        holder.setLayout(row)
+        holder = self._buttons(self._import, self._preview, self._stop_button())
         self._imports_note = QLabel(self)
         self._imports_note.setWordWrap(True)
         style_note(self._imports_note)
@@ -817,6 +741,25 @@ class AudioDialog(QDialog):
         button.setEnabled(False)
         button.clicked.connect(picked)
         return button
+
+    def _stop_button(self) -> QPushButton:
+        """A Stop button, disabled until something plays -- see :meth:`set_playing`."""
+        button = QPushButton("&Stop", self)
+        button.setToolTip(wrap_tip(STOP_TIP))
+        button.setEnabled(False)
+        button.clicked.connect(self.stop_asked)
+        self._stops.append(button)
+        return button
+
+    def set_playing(self, playing: bool) -> None:
+        """Say whether anything is playing, which is what Stop is for."""
+        for button in self._stops:
+            button.setEnabled(playing)
+
+    @property
+    def playing(self) -> bool:
+        """Whether the window was last told something is playing."""
+        return bool(self._stops) and self._stops[0].isEnabled()
 
     def _buttons(self, *held: QWidget) -> QWidget:
         """A row of buttons, left-aligned under whatever it follows."""

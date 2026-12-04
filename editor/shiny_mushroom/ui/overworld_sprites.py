@@ -16,7 +16,10 @@ layers, and a drag moves them without repainting anything.
 
 :class:`SpriteDrag` is the one piece of state a drag needs -- which slot was
 grabbed, where on the marker, and where it is now -- kept here so the mode
-commits a single move when the button comes up.
+commits a single move when the button comes up. It answers the mode's
+:class:`~shiny_mushroom.ui.overworld_events.RecordDrag` questions like every
+other record's drag, in the slot's own unit: map pixels, held to the range
+the position fields take.
 """
 
 from __future__ import annotations
@@ -28,21 +31,15 @@ from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QImage
 
 from shiny_mushroom import glyphs
-from shiny_mushroom.level import BLOCK
-from shiny_mushroom.overworld import OverworldSprite, WorldMap, sprite_markers
-from shiny_mushroom.overworld import sprite_spots as _spots
-from shiny_mushroom.rom_patches import PlayerPosition
+from shiny_mushroom.hexnum import hexspot
+from shiny_mushroom.level_geometry import BLOCK, PlayerPosition
+from shiny_mushroom.overworld import WorldMap
+from shiny_mushroom.overworld_fields import SPRITE_MAX, SPRITE_MIN
+from shiny_mushroom.overworld_sprite_table import OverworldSprite, sprite_markers
+from shiny_mushroom.overworld_sprite_table import sprite_spots as _spots
 from shiny_mushroom.sprite_art import PlayerArt, SpriteTile
-from shiny_mushroom.sprites import (
-    Bounds,
-    Sprite,
-    SpritePlane,
-    artwork,
-    bounds,
-    plane,
-    player_bounds,
-    player_plane,
-)
+from shiny_mushroom.sprite_plane import SpritePlane, plane, player_bounds, player_plane
+from shiny_mushroom.sprites import Bounds, Sprite, artwork, bounds
 
 #: How see-through an empty slot's marker is. Present enough to find, faint
 #: enough that the thirteen do not read as thirteen sprites.
@@ -77,7 +74,7 @@ def sprite_art_image(
     """One captured sprite as a transparent image, and where its top-left
     corner sits relative to the sprite's own position.
 
-    Through :func:`~shiny_mushroom.sprites.plane`, the same decoder that
+    Through :func:`~shiny_mushroom.sprite_plane.plane`, the same decoder that
     draws a level's sprites -- but composed into an ARGB image rather than
     runs over a picture, because a marker is a canvas overlay and moves
     without repainting the map. ``None`` where the capture has nothing --
@@ -108,7 +105,7 @@ def player_marker_image(art: PlayerArt) -> tuple[QImage, QPoint] | None:
     corner sits relative to the position he stands at.
 
     :func:`sprite_art_image`'s treatment for the one figure that is not a
-    sprite record: laid out by :func:`~shiny_mushroom.sprites.player_plane`,
+    sprite record: laid out by :func:`~shiny_mushroom.sprite_plane.player_plane`,
     against the VRAM and CGRAM that travelled with the capture. ``None`` when
     the capture answered nothing drawable, so the caller keeps whatever it
     showed without one.
@@ -236,3 +233,19 @@ class SpriteDrag:
             point.x() - self.anchor.x(),
             point.y() - self.anchor.y(),
         )
+
+    def said(self, document: WorldMap) -> str:
+        sprite = document.sprite(self.slot)
+        spot = hexspot(clamped_pixel(self.x), clamped_pixel(self.y), 3)
+        return f"slot {sprite.slot}  {sprite.name}  {spot}"
+
+    def applied(self, document: WorldMap) -> WorldMap:
+        return document.sprite_moved(
+            self.slot, clamped_pixel(self.x), clamped_pixel(self.y)
+        )
+
+
+def clamped_pixel(value: int) -> int:
+    """A dragged, nudged or pasted sprite coordinate, kept inside the range
+    the position fields take."""
+    return max(SPRITE_MIN, min(SPRITE_MAX, value))
