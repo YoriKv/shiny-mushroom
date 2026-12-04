@@ -75,6 +75,8 @@ from PySide6.QtWidgets import (
 from shiny_mushroom import (
     APP_NAME,
     cart_patches,
+    patch_conflicts,
+    patches,
     secondary_entrances,
     source_files,
 )
@@ -3717,7 +3719,7 @@ class MainWindow(
             self._source_stamps = {}
             self._build_current = False
             return True
-        built = self._run_build(project) if build else None
+        built = self._run_build(project, loading=True) if build else None
         if built is not None:
             project = self._project
         if build and built is None:
@@ -3758,10 +3760,12 @@ class MainWindow(
         # one's.
         self._check_disassembly()
         self._sync_rebuild_action()
+        if getattr(built, "rebuilt", False):
+            self._say_patch_conflicts(project)
         self._say_build_problems(getattr(built, "problems", ()))
         return True
 
-    def _run_build(self, project: Project) -> object | None:
+    def _run_build(self, project: Project, loading: bool = False) -> object | None:
         """Build ``project`` in the build dialog, and hold the project the
         build handed back -- the one door every build the window makes goes
         through. :func:`~shiny_mushroom.build.build` grows the cartridge to
@@ -3769,7 +3773,11 @@ class MainWindow(
         every level saved past the level bank), and :class:`Project` is
         frozen, so the grown one replaces the window's here, said in the
         status bar. ``None`` where the build failed; the dialog has said
-        why."""
+        why.
+
+        A build that ran says which patches it found writing the same bytes;
+        ``loading`` is a caller about to open the cartridge, whose own
+        readout would land on top, and which says it after the load."""
         built = BuildDialog.run(project, self)
         grown = getattr(built, "project", None)
         if grown is not None and grown.rom_size_id != project.rom_size_id:
@@ -3781,7 +3789,30 @@ class MainWindow(
         if grown is not None and self._project is project:
             self._adopt_project(grown)
             self._update_title()
+        if getattr(built, "rebuilt", False) and not loading:
+            self._say_patch_conflicts(grown or project)
         return built
+
+    def _say_patch_conflicts(self, project: Project) -> None:
+        """Say, once per build, that two enabled patches wrote the same bytes
+        (:mod:`shiny_mushroom.patch_conflicts`): the first and the count, and
+        where the rest are listed."""
+        report = patch_conflicts.last_build(project)
+        if report is None or not report.current or not report.conflicts:
+            return
+        names = {patch.id: patch.name for patch in patches.user_patches(project)}
+        first = report.conflicts[0]
+        more = (
+            f" (and {len(report.conflicts) - 1} more)"
+            if len(report.conflicts) > 1
+            else ""
+        )
+        self.statusBar().showMessage(
+            f"Built, but patches {' and '.join(names[i] for i in first.patches)} "
+            f"write the same bytes at {first.place}{more}. Project > Patches "
+            f"marks them.",
+            20000,
+        )
 
     def _say_build_problems(self, problems: Sequence[str]) -> None:
         """Say what the build assembled that the cartridge will not do as

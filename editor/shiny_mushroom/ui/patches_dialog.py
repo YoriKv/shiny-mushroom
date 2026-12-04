@@ -7,13 +7,20 @@ the window needs to know afterwards is :attr:`PatchesDialog.applied_changed`:
 whether anything that reaches the *built cartridge* moved, which is what makes
 closing the dialog a rebuild. Adding a patch disabled, or reordering two that
 are off, changes nothing a build would notice and is deliberately not counted.
+
+**Which patches write the same bytes is the last build's answer**
+(:mod:`shiny_mushroom.patch_conflicts`): a marked row and, for the selected
+patch, where. Once the dialog changes what applies -- or the project already
+had, since that build -- the answer describes another cartridge, so it is
+withdrawn until the rebuild rather than shown as current.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon, QPalette
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -28,11 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shiny_mushroom import patches
+from shiny_mushroom import patch_conflicts, patches
 from shiny_mushroom.asm_import import convert_import, uses_freespace
 from shiny_mushroom.build import symbol_file
 from shiny_mushroom.project import Project
 from shiny_mushroom.ui.dialogs import ask, close_box, inform, open_folder, warn
+from shiny_mushroom.ui.icon_font import palette_icon
+from shiny_mushroom.ui.icons import Icon
+from shiny_mushroom.words import counted
 from smw_tools.features import FeatureError, feature
 from smw_tools.rom_sizes import STOCK
 from smw_tools.symbols import SymbolTable, load_symbols
@@ -53,6 +63,13 @@ TEMPLATE = """\
 
 #: The item data slot holding the patch's id.
 _ID_ROLE = Qt.ItemDataRole.UserRole
+
+#: The conflict mark's box beside a row's name.
+_MARK_BOX = QSize(16, 16)
+
+#: What the overlap line says while the last build no longer describes what
+#: applies.
+UNCHECKED = "Which patches write the same bytes is checked again at the next build."
 
 
 class PatchesDialog(QDialog):
@@ -79,6 +96,12 @@ class PatchesDialog(QDialog):
         self._list.itemChanged.connect(self._toggled)
         self._list.currentRowChanged.connect(lambda _row: self._sync_buttons())
         layout.addWidget(self._list)
+
+        #: The last build's conflicts, ``None`` before a first build.
+        self._report = patch_conflicts.last_build(project)
+        self._overlaps = QLabel()
+        self._overlaps.setWordWrap(True)
+        layout.addWidget(self._overlaps)
 
         row = QHBoxLayout()
         new = QPushButton("&New...")
@@ -115,6 +138,9 @@ class PatchesDialog(QDialog):
         self._list.blockSignals(True)
         self._list.clear()
         _, enabled = self._project.patch_state
+        report = self._live_report()
+        marked = report.in_conflict if report is not None else frozenset()
+        mark = self._mark() if marked else QIcon()
         for patch in patches.user_patches(self._project):
             item = QListWidgetItem(patch.name)
             item.setData(_ID_ROLE, patch.id)
@@ -125,6 +151,8 @@ class PatchesDialog(QDialog):
                 else Qt.CheckState.Unchecked
             )
             item.setToolTip(self._describe(patch))
+            if patch.id in marked:
+                item.setIcon(mark)
             self._list.addItem(item)
             if patch.id == chosen:
                 self._list.setCurrentItem(item)
@@ -173,6 +201,60 @@ class PatchesDialog(QDialog):
         self._up.setEnabled(row > 0)
         self._down.setEnabled(0 <= row < self._list.count() - 1)
         self._remove.setEnabled(row >= 0)
+        self._sync_overlaps()
+
+    # -- what the last build found ---------------------------------------------
+
+    def _live_report(self) -> patch_conflicts.ConflictReport | None:
+        """The last build's report while it still describes what applies."""
+        report = self._report
+        if report is None or not report.current or self.applied_changed:
+            return None
+        return report
+
+    def _mark(self) -> QIcon:
+        return palette_icon(
+            Icon.CONFLICT,
+            self._list.palette(),
+            _MARK_BOX,
+            self.devicePixelRatioF() or 1.0,
+            QPalette.ColorRole.Text,
+        )
+
+    def _sync_overlaps(self) -> None:
+        """Say where the selected patch overlaps another, or that nobody
+        knows until the next build."""
+        report = self._live_report()
+        if report is None:
+            text = UNCHECKED if self._enabled_ids() else ""
+        else:
+            text = self._overlap_text(report, self._current_id())
+        self._overlaps.setText(text)
+        self._overlaps.setVisible(bool(text))
+
+    def _overlap_text(
+        self, report: patch_conflicts.ConflictReport, chosen: str | None
+    ) -> str:
+        if not report.conflicts:
+            return ""
+        found = report.involving(chosen) if chosen is not None else ()
+        if not found:
+            return "Marked patches write the same bytes; select one to see where."
+        names = {patch.id: patch.name for patch in patches.user_patches(self._project)}
+        lines = ["Writes bytes another patch also writes:"]
+        for conflict in found:
+            others = [names[i] for i in conflict.patches if i != chosen]
+            last = conflict.patches[-1]
+            wins = (
+                "this patch's bytes are built"
+                if last == chosen
+                else f"{names[last]}'s bytes are built"
+            )
+            lines.append(
+                f"{conflict.place}, {counted(conflict.length, 'byte')}, with "
+                f"{', '.join(others)}: {wins}"
+            )
+        return "\n".join(lines)
 
     # -- what the buttons do ---------------------------------------------------
 

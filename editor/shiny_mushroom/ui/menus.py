@@ -77,6 +77,9 @@ class Actions:
     #: is wanted is a property of where the file is going.
     export: QAction
     export_headered: QAction
+    #: The same build as the difference from the clean cartridge, which is
+    #: how a hack is shared. Greyed on the exports' question.
+    export_bps: QAction
 
     #: Play the whole cartridge in the editor's own emulator, from its title
     #: screen. Greyed out until there is a cartridge open, which is all this
@@ -401,6 +404,10 @@ def build(window: MainWindow) -> Actions:
     file_menu.addSeparator()
     export = action(file_menu, window, "&Export ROM...", None, window.export_rom)
     export.setEnabled(False)
+    export_bps = action(
+        file_menu, window, "Export &BPS Patch...", None, window.export_bps
+    )
+    export_bps.setEnabled(False)
     export_headered = action(
         file_menu,
         window,
@@ -1097,6 +1104,7 @@ def build(window: MainWindow) -> Actions:
         open_projects=open_projects,
         export=export,
         export_headered=export_headered,
+        export_bps=export_bps,
         save=save,
         revert=revert,
         cartridge=cartridge,

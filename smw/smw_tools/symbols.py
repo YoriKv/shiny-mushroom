@@ -53,16 +53,37 @@ class SymbolTable:
     by_addr: list[Symbol] = field(default_factory=list)
 
 
-def parse_wla_symbols(text: str) -> list[Symbol]:
-    """Every label in a WLA symbol file, flagged when a foreign file emitted it.
+@dataclass(frozen=True)
+class MappedLine:
+    """One entry of a WLA ``[addr-to-line mapping]``: a statement that emitted
+    bytes, and where its first byte landed.
 
-    The ``[labels]`` section carries no file; the ``[addr-to-line mapping]``
-    does, through ``[source files]``, so the two are read first and a label's
-    address looked up -- a label an ``incsrc``'d vendored tree placed maps to
-    a path outside the source tree.
+    What asar writes, measured on a build: one entry per *statement* that
+    emits -- each ``:``-separated statement of a line has its own, a ``db``
+    of any length one, an ``incbin`` or a ``fill`` one, a ``freecode`` one
+    for its RATS tag -- and none for a line that emits nothing (``org``,
+    ``skip``, a label, a comment). The entries are in **emission order**, not
+    address order, and the lines are 1-based. A macro body's entries name the
+    file and line that define the macro, not the call, and lag one line behind
+    the source; an ``incsrc``'d file's entries name that file. The mapping
+    holds no lengths: a statement's reach is the distance to the next entry
+    only where the source shows nothing between the two moved the program
+    counter.
     """
+
+    #: 24-bit SNES address of the statement's first byte.
+    addr: int
+    #: The source file, as the assembler recorded it, with forward slashes.
+    file: str
+    #: asar's line number (written in hex in the file).
+    line: int
+
+
+def _mapping(text: str) -> tuple[dict[str, str], list[tuple[int, str, int]]]:
+    """``[source files]`` by file id, and the ``[addr-to-line mapping]``
+    entries as ``(addr, file id, line)`` in the order the file holds them."""
     files: dict[str, str] = {}
-    foreign_addrs: set[int] = set()
+    entries: list[tuple[int, str, int]] = []
     mode = ""
     for raw in text.split("\n"):
         line = raw.strip()
@@ -72,18 +93,41 @@ def parse_wla_symbols(text: str) -> list[Symbol]:
         if mode == "[source files]":
             parts = line.split(None, 2)
             if len(parts) == 3:
-                files[parts[0].lower()] = parts[2]
+                files[parts[0].lower()] = parts[2].replace("\\", "/")
         elif mode == "[addr-to-line mapping]":
             parts = line.split()
             if len(parts) == 2 and ":" in parts[0] and ":" in parts[1]:
                 bank, off = parts[0].split(":")
-                file_id = parts[1].split(":")[0].lower()
+                file_id, number = parts[1].split(":")
                 try:
                     addr = (int(bank, 16) << 16) | int(off, 16)
+                    entries.append((addr, file_id.lower(), int(number, 16)))
                 except ValueError:
                     continue
-                if files.get(file_id, "").replace("\\", "/").startswith(_FOREIGN):
-                    foreign_addrs.add(addr)
+    return files, entries
+
+
+def mapped_lines(text: str) -> list[MappedLine]:
+    """Every entry of a WLA symbol file's ``[addr-to-line mapping]``, in
+    emission order."""
+    files, entries = _mapping(text)
+    return [MappedLine(addr, files[file_id], line) for addr, file_id, line in entries]
+
+
+def parse_wla_symbols(text: str) -> list[Symbol]:
+    """Every label in a WLA symbol file, flagged when a foreign file emitted it.
+
+    The ``[labels]`` section carries no file; the ``[addr-to-line mapping]``
+    does, through ``[source files]``, so the two are read first and a label's
+    address looked up -- a label an ``incsrc``'d vendored tree placed maps to
+    a path outside the source tree.
+    """
+    files, entries = _mapping(text)
+    foreign_addrs = {
+        addr
+        for addr, file_id, _line in entries
+        if files.get(file_id, "").startswith(_FOREIGN)
+    }
     out: list[Symbol] = []
     in_labels = False
     for raw in text.split("\n"):

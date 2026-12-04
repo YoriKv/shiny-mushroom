@@ -44,8 +44,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shiny_mushroom import APP_NAME
-from shiny_mushroom.build import build
+from shiny_mushroom import APP_NAME, bps
+from shiny_mushroom.build import build, clean_cartridge
 from shiny_mushroom.project import NAME_PATTERN, Project, projects_root, valid_name
 from shiny_mushroom.setup import (
     SetupError,
@@ -715,6 +715,61 @@ class BuildDialog(_Threaded):
     def run(cls, project: Project, parent: QWidget | None = None) -> object | None:
         """Build ``project``; return what it produced, or None if it failed."""
         dialog = cls(project, parent)
+        dialog.start()
+        return dialog.outcome if dialog.exec() == QDialog.DialogCode.Accepted else None
+
+
+class _Differ(_Work):
+    """Writes the BPS patch from the clean cartridge to ``target`` off the
+    UI thread: the clean cartridge can be a stock build to run first."""
+
+    def __init__(self, project: Project, target: bytes) -> None:
+        super().__init__()
+        self._project = project
+        self._target = target
+
+    def work(self) -> object:
+        source = clean_cartridge(self._project, on_progress=self.progress.emit)
+        self.progress.emit("Comparing it with the clean cartridge...")
+        return bps.encode(source, self._target)
+
+
+class BpsDialog(_Threaded):
+    """Make the BPS patch that turns the clean cartridge into a project's.
+
+    Usually a second's comparison; the first time for a release it is also
+    the stock build of that release, which is half a minute of asar.
+    """
+
+    def __init__(
+        self, project: Project, target: bytes, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(QDialogButtonBox.StandardButton.Close, parent)
+        self.setWindowTitle(f"{APP_NAME} - BPS Patch of {project.name}")
+        self._project = project
+        self._target = target
+        self._status.setText("Finding the clean cartridge...")
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"Making {project.name}'s BPS patch."))
+        layout.addWidget(self._status)
+        layout.addWidget(self._progress)
+        layout.addWidget(self._buttons)
+
+    def start(self) -> None:
+        """Begin. Separate from construction so a test can inspect first."""
+        self._run(_Differ(self._project, self._target))
+
+    def _failure_text(self, message: str) -> str:
+        return f"The BPS patch could not be made.\n\n{message}"
+
+    @classmethod
+    def run(
+        cls, project: Project, target: bytes, parent: QWidget | None = None
+    ) -> bytes | None:
+        """The patch from the clean cartridge to ``target``, or None if it
+        could not be made -- the dialog has said why."""
+        dialog = cls(project, target, parent)
         dialog.start()
         return dialog.outcome if dialog.exec() == QDialog.DialogCode.Accepted else None
 

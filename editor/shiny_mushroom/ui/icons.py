@@ -78,6 +78,10 @@ class Icon(Enum):
     FILL = "\ue23a"  # format_color_fill
     EYEDROPPER = "\ue3b8"  # colorize
 
+    # Something the person should look at before trusting the result: two
+    # patches writing the same bytes.
+    CONFLICT = "\ue002"  # warning
+
 
 class PadIcon(Enum):
     """One SNES button's mark, in the bundled controller font.

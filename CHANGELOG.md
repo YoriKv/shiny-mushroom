@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.3 - 2026-12-04
+
+- File > Export BPS Patch
+- Project > Patches marks patches that write the same bytes and says where (conflict check)
+
 ## v0.2.2 - 2026-12-03
 
 - Level animations, compatible with ExAnimation under Level > Animations

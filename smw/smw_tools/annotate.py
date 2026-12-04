@@ -49,7 +49,7 @@ from .annotations import (
     wrap,
 )
 from .paths import BUILD_DIR, REFERENCE_DIR, SRC_DIR
-from .symbols import stale_sources
+from .symbols import mapped_lines, stale_sources
 
 #: The table as saved from its source page.
 DEFAULT_TSV = REFERENCE_DIR / "smwc-memory-map.tsv"
@@ -342,30 +342,10 @@ def _rom_targets(sym_path: Path) -> dict[tuple[str, int], list[Target]]:
     the rest.
     """
     sym_path = Path(sym_path)
-    text = sym_path.read_text(encoding="latin-1")
-    files: dict[str, str] = {}
-    addr_to_line: dict[int, tuple[str, int]] = {}
-    mode = ""
-    for raw in text.split("\n"):
-        line = raw.strip()
-        if line.startswith("["):
-            mode = line
-            continue
-        if mode == "[source files]":
-            parts = line.split(None, 2)
-            if len(parts) == 3:
-                files[parts[0].lower()] = parts[2]
-        elif mode == "[addr-to-line mapping]":
-            parts = line.split()
-            if len(parts) != 2 or ":" not in parts[0] or ":" not in parts[1]:
-                continue
-            bank, off = parts[0].split(":")
-            file_id, src_line = parts[1].split(":")
-            try:
-                addr = (int(bank, 16) << 16) | int(off, 16)
-                addr_to_line[addr] = (files.get(file_id.lower(), ""), int(src_line, 16))
-            except ValueError:
-                continue
+    addr_to_line = {
+        mapped.addr: (mapped.file, mapped.line)
+        for mapped in mapped_lines(sym_path.read_text(encoding="latin-1"))
+    }
 
     addr_to_line = _apply_line_offsets(addr_to_line)
 

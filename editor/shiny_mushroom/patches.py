@@ -35,6 +35,7 @@ reads and claim nothing.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -54,6 +55,10 @@ SOURCE_SUFFIX = ".asm"
 
 #: The optional metadata sibling: ``{"name": ..., "description": ...}``.
 META_SUFFIX = ".json"
+
+#: Where the generated hook ``incsrc``\ s a patch from, relative to the game's
+#: ``Custom/`` folder -- and so the path a build's symbol file names it by.
+TREE_FOLDER = "Patches/User"
 
 #: What a patch id may look like: the project-name rule itself, for the same
 #: reason -- it is a filename on every platform and a token in generated asm.
@@ -267,6 +272,21 @@ def reorder_patches(project: Project, order: Sequence[str]) -> None:
     project.set_patch_state(kept, list(enabled))
 
 
+#: What a build applied: each patch's id and :func:`source_digest`, in apply
+#: order. The build records it, and the fingerprint is a digest of it.
+Applied = tuple[tuple[str, str], ...]
+
+
+def source_digest(patch: AsmPatch) -> str:
+    """A digest of ``patch``'s source exactly as the build assembles it."""
+    return hashlib.sha256(patch.source.encode()).hexdigest()
+
+
+def applied(patches: Iterable[AsmPatch]) -> Applied:
+    """What a build of ``patches`` applies, as it records it."""
+    return tuple((patch.id, source_digest(patch)) for patch in patches)
+
+
 def hook_text(game_id: str, patches: Iterable[AsmPatch]) -> str:
     """The generated ``Asar_Patches_<GameID>.asm``: one include per patch.
 
@@ -280,7 +300,7 @@ def hook_text(game_id: str, patches: Iterable[AsmPatch]) -> str:
         f"macro {game_id}_InsertIntegratedPatches()",
     ]
     for patch in patches:
-        lines.append(f'incsrc "Patches/User/{patch.id}{SOURCE_SUFFIX}"')
+        lines.append(f'incsrc "{TREE_FOLDER}/{patch.id}{SOURCE_SUFFIX}"')
     lines += [
         "endmacro",
         "",

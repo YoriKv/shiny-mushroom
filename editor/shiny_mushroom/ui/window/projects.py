@@ -49,6 +49,7 @@ from shiny_mushroom.ui.features_dialog import FeaturesDialog
 from shiny_mushroom.ui.patches_dialog import PatchesDialog
 from shiny_mushroom.ui.project_dialog import (
     CART_FILTER,
+    BpsDialog,
     CartridgeDialog,
     ChooseProjectDialog,
     NameDialog,
@@ -79,6 +80,9 @@ PROJECT_KEY = "project/current"
 #: is nowhere near the projects folder, which is why the chooser cannot just
 #: open there.
 EXPORT_KEY = "export/folder"
+
+#: The chooser's filter for File > Export BPS Patch.
+BPS_FILTER = "BPS patches (*.bps);;All files (*)"
 
 
 def project_stamp(project: Project) -> int | None:
@@ -112,6 +116,41 @@ class Projects:
         else differs between the two, which is why this is one method behind
         two menu rows.
         """
+        built = self._built_for_export()
+        if built is None:
+            return
+        project, image = built
+        # `.smc` for the headered spelling and `.sfc` for the plain one: it is
+        # what the header meant when the two extensions were copier formats,
+        # and what every emulator's file chooser is still written to expect.
+        self._write_export(
+            f"Export {'Headered ' if with_header else ''}ROM",
+            f"{project.name}{'.smc' if with_header else '.sfc'}",
+            CART_FILTER,
+            headered(image) if with_header else image,
+        )
+
+    def export_bps(self) -> None:
+        """Build the open project's cartridge and write the BPS patch that
+        turns the clean cartridge into it.
+
+        The cartridge is the one :meth:`export_rom` writes, from the same
+        build; the clean one is its release's stock build
+        (:func:`~shiny_mushroom.build.clean_cartridge`). Both unheadered, as
+        the format expects.
+        """
+        built = self._built_for_export()
+        if built is None:
+            return
+        project, image = built
+        patch = BpsDialog.run(project, image, self)
+        if patch is None:
+            return
+        self._write_export("Export BPS Patch", f"{project.name}.bps", BPS_FILTER, patch)
+
+    def _built_for_export(self) -> tuple[Project, bytes] | None:
+        """The open project, built, and its cartridge unheadered -- or
+        ``None`` where there is none to export, said to the person."""
         project = self._project
         if project is None or not project.buildable:
             self._alert(
@@ -119,43 +158,42 @@ class Projects:
                 detail="An export is a copy of a project's built cartridge; "
                 "File > New Project makes one.",
             )
-            return
+            return None
         if not self._may_export():
-            return
+            return None
         if self._run_build(project) is None:
             # Nothing to add: the dialog stays up with asar's complaint on it,
             # which is the only thing that says why there is no cartridge.
-            return
+            return None
         try:
-            # Normalised on the way in, so the two branches below differ by
-            # exactly the header: a build writes a headerless image, and an
-            # export that assumed so would be wrong the day one does not.
-            image = headerless(rom_path(project).read_bytes())
+            # Normalised on the way in, so what an export adds is all that
+            # differs: a build writes a headerless image, and an export that
+            # assumed so would be wrong the day one does not.
+            return project, headerless(rom_path(project).read_bytes())
         except OSError as error:
             self._alert(
                 "The built cartridge could not be read.",
                 detail=error.strerror or str(error),
             )
-            return
-        # `.smc` for the headered spelling and `.sfc` for the plain one: it is
-        # what the header meant when the two extensions were copier formats,
-        # and what every emulator's file chooser is still written to expect.
-        suffix = ".smc" if with_header else ".sfc"
+            return None
+
+    def _write_export(
+        self, title: str, name: str, file_filter: str, written: bytes
+    ) -> None:
+        """Ask where ``written`` goes, offering ``name`` in the folder last
+        exported to, and write it there."""
+        suffix = Path(name).suffix
         folder = load_str_setting(EXPORT_KEY) or str(Path.home())
         chosen, _ = QFileDialog.getSaveFileName(
-            self,
-            f"{APP_NAME} - Export {'Headered ' if with_header else ''}ROM",
-            str(Path(folder) / f"{project.name}{suffix}"),
-            CART_FILTER,
+            self, f"{APP_NAME} - {title}", str(Path(folder) / name), file_filter
         )
         if not chosen:
             return
         destination = Path(chosen)
-        # A name typed without one. The filter offers both extensions, so which
-        # was meant is this row's answer rather than the chooser's.
+        # A name typed without one. A filter may offer several extensions, so
+        # which was meant is this row's answer rather than the chooser's.
         if not destination.suffix:
             destination = destination.with_suffix(suffix)
-        written = headered(image) if with_header else image
         try:
             destination.write_bytes(written)
         except OSError as error:
@@ -421,7 +459,7 @@ class Projects:
     def sync_file_menu(self) -> None:
         """Put the File menu's rows in step with what is open.
 
-        The two exports arm on whether there is a project to build -- not on
+        The exports arm on whether there is a project to build -- not on
         whether a cartridge is open. What an export writes is the *project's*
         build, and the image on the canvas may be a byte map or a file handed
         in on the command line, neither of which this offers to copy anywhere.
@@ -429,6 +467,7 @@ class Projects:
         exportable = self._project is not None and self._project.buildable
         self.menu_actions.export.setEnabled(exportable)
         self.menu_actions.export_headered.setEnabled(exportable)
+        self.menu_actions.export_bps.setEnabled(exportable)
         # The external run hands over what the exports copy, so it asks their
         # question and not a word more: which emulator is set is answered when
         # the row is used, since a row greyed for an unset preference is a row

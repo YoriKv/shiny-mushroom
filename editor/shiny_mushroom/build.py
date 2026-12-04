@@ -58,6 +58,7 @@ from shiny_mushroom.project import (
     RAW_NAME,
     Project,
     ProjectError,
+    cache_root,
     forget_readings,
 )
 from shiny_mushroom.project_files import _write_atomic
@@ -72,13 +73,14 @@ from smw_tools import (
 )
 from smw_tools import music as music_tools
 from smw_tools.asm_room import Run, run_for
-from smw_tools.bases import DEFAULT_BASE, RomBase
+from smw_tools.bases import DEFAULT_BASE, VANILLA, RomBase
 from smw_tools.bases import base as rom_base
-from smw_tools.build import build_rom
+from smw_tools.build import build_rom, stock_build
 from smw_tools.level_graphics import FRAGMENT as LEVEL_GRAPHICS_FRAGMENT
 from smw_tools.level_graphics import derived_fragment, rows_from_containers
 from smw_tools.levels import undecorated
 from smw_tools.paths import GLOBAL_DIR, asar_binary
+from smw_tools.rom_image import read_rom
 from smw_tools.rom_sizes import ROM_SIZES, STOCK
 from smw_tools.symbols import SymbolTable, load_symbols, stale_sources
 
@@ -122,6 +124,9 @@ class Merged:
     #: got, or one the slot cannot take
     #: (:func:`shiny_mushroom.level_graphics.unloadable`).
     problems: tuple[str, ...] = ()
+
+    #: The patches compiled into the tree, as the build records them.
+    patches: asm_patches.Applied = ()
 
 
 @dataclass(frozen=True)
@@ -249,7 +254,7 @@ def build(
     # must not be remembered as current, or the next attempt would skip the
     # assembly and this check with it.
     _verify_roles(project)
-    _record(project, merged.fingerprint, stream_banks)
+    _record(project, merged.fingerprint, stream_banks, merged.patches)
     return Build(
         rom=result.output_path,
         warnings=tuple(result.warnings),
@@ -266,6 +271,38 @@ def _grown(project: Project) -> Project:
         return project.grown_for()
     except ProjectError as error:
         raise BuildError(str(error)) from error
+
+
+def clean_cartridge(
+    project: Project, on_progress: Callable[[str], None] | None = None
+) -> bytes:
+    """The cartridge ``project`` is a hack of, unheadered: the stock build of
+    its release, byte-exact against the release's No-Intro hash.
+
+    Always the ``vanilla`` build, whatever the project's base, because that
+    is the cartridge a player owns. A derived base names its targets after
+    the release they are built from -- ``sa1/U`` is SA-1 Pack over ``U`` --
+    so the project's target is that release on ``vanilla`` as well.
+
+    Kept in the cache beside the projects (:func:`cache_root`): it is the same
+    for every project of a release, and rebuilt by
+    :func:`~smw_tools.build.stock_build` when what is there was built
+    otherwise. A build that does not match the hash raises
+    :class:`BuildError` rather than writing a patch nobody's cartridge takes.
+    """
+    target = VANILLA.target(project.target_id)
+    out = cache_root() / "stock"
+    built = stock_build(
+        VANILLA, target.id, symbols=False, output_dir=out, on_progress=on_progress
+    ) or build_rom(target.id, base=VANILLA, output_dir=out, on_progress=on_progress)
+    image = read_rom(built.output_path)
+    wrong = target.expectation.mismatches(image)
+    if wrong:
+        raise BuildError(
+            f"the stock {target.label} build is not the clean cartridge: "
+            f"{'; '.join(wrong)}"
+        )
+    return image.data
 
 
 def _assemble(
@@ -718,7 +755,10 @@ def _recorded_features(state: dict) -> tuple[str, ...]:
 
 
 def _record(
-    project: Project, fingerprint: str, stream_banks: int | None = None
+    project: Project,
+    fingerprint: str,
+    stream_banks: int | None = None,
+    patches: asm_patches.Applied = (),
 ) -> None:
     # The features go in beside the base: they are as much what the cartridge
     # *is* as the base is, and the only record of it -- a built ROM does not
@@ -734,6 +774,10 @@ def _record(
         # The count the build used, which a retry may have raised past the
         # one priced (:func:`build`).
         "level_stream_banks": stream_banks,
+        # The patches assembled in, with a digest of each source: what the
+        # conflict report checks it still describes
+        # (:func:`shiny_mushroom.patch_conflicts.last_build`).
+        "patches": [list(pair) for pair in patches],
         "fingerprint": fingerprint,
     }
     # Atomic, like every other file the project writes: a truncated state
@@ -817,6 +861,7 @@ def merge(
         assets=tree / ASSETS_NAME,
         fingerprint=_fingerprint(stamps, overlaid, applied),
         problems=problems,
+        patches=applied,
     )
 
 
@@ -1117,7 +1162,7 @@ def _derive_code(project: Project, tree: Path) -> None:
 def _fingerprint(
     stamps: dict[str, dict[Path, tuple[int, int]]],
     overlaid: dict[Path, tuple[int, int]],
-    patches: str = "",
+    patches: asm_patches.Applied = (),
 ) -> str:
     """A stable digest of everything the build reads.
 
@@ -1133,7 +1178,12 @@ def _fingerprint(
             digest.update(f"{name}/{relative.as_posix()}:{size}:{mtime}\n".encode())
     for relative, (size, mtime) in sorted(overlaid.items()):
         digest.update(f"overlay/{relative.as_posix()}:{size}:{mtime}\n".encode())
-    digest.update(f"patches:{patches}\n".encode())
+    # One line however many patches, and an empty one for none, so a project
+    # with no patches keeps the fingerprint it has always had.
+    held = hashlib.sha256()
+    for patch_id, source in patches:
+        held.update(f"{patch_id}\n{source}\n".encode())
+    digest.update(f"patches:{held.hexdigest() if patches else ''}\n".encode())
     return digest.hexdigest()
 
 
@@ -1245,7 +1295,7 @@ def _link_or_copy(source: str, destination: str) -> None:
         shutil.copy2(source, destination)
 
 
-def _apply_patches(project: Project, tree: Path) -> str:
+def _apply_patches(project: Project, tree: Path) -> asm_patches.Applied:
     """Compile the enabled patches into the merged tree, and say which.
 
     Three writes, all inside the tree and none of them when no patch is on:
@@ -1257,16 +1307,17 @@ def _apply_patches(project: Project, tree: Path) -> str:
     the source does not hold -- which is what keeps a project that turned its
     patches off assembling byte-exact again.
 
-    The returned token digests the applied set -- ids, order and contents --
-    for the fingerprint: enabling, reordering or editing a patch must be a
-    reason to rebuild, and none of those moves a file the stamps cover.
+    Returns what was applied (:func:`shiny_mushroom.patches.applied`): the
+    build records it, and the fingerprint digests it -- enabling, reordering
+    or editing a patch must be a reason to rebuild, and none of those moves a
+    file the stamps cover.
     """
     enabled = asm_patches.enabled_patches(project)
     if not enabled:
-        return ""
+        return ()
     base = rom_base(project.base_id)
     game = tree / project.base.name
-    user_dir = game / "Custom" / "Patches" / "User"
+    user_dir = game / "Custom" / asm_patches.TREE_FOLDER
     user_dir.mkdir(parents=True, exist_ok=True)
     for patch in enabled:
         source = user_dir / f"{patch.id}{asm_patches.SOURCE_SUFFIX}"
@@ -1290,10 +1341,7 @@ def _apply_patches(project: Project, tree: Path) -> str:
     rom_map.write_text(
         text.replace(off, "!Define_Global_ApplyAsarPatches = !TRUE", 1), "utf-8"
     )
-    digest = hashlib.sha256()
-    for patch in enabled:
-        digest.update(f"{patch.id}\n{patch.source}\n".encode())
-    return digest.hexdigest()
+    return asm_patches.applied(enabled)
 
 
 def _patches_fit(project: Project) -> None:

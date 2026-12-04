@@ -88,7 +88,7 @@ def main() -> int:
     if result.returncode != 0:
         return result.returncode
     size = args.output.stat().st_size
-    print(f"{args.output.relative_to(REPO)}: {len(unicodes)} marks, {size:,} bytes")
+    print(f"{args.output}: {len(unicodes)} marks, {size:,} bytes")
     return 0
 
 
